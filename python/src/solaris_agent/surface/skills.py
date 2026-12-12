@@ -10,6 +10,7 @@ from ..definitions.skill import (
     skill_canonical_descriptor,
 )
 from ..errors import ServiceError
+from .discovery import rank_discovery
 
 DEFAULT_CATALOG_BUDGET_TOKENS = DEFAULT_SKILL_CATALOG_BUDGET_TOKENS
 DEFAULT_SEARCH_SKILLS_LIMIT = 16
@@ -190,44 +191,19 @@ def search_surface_skills(
     on_demand_ids: tuple[str, ...] = disc["on_demand_ids"]
     server_skills = getattr(surface, "skills", None) or {}
 
-    candidates: list[tuple[str, Any]] = []
-    for sid in on_demand_ids:
-        if prefix is not None and not sid.startswith(prefix):
-            continue
-        sdef = server_skills.get(sid)
-        if sdef is not None:
-            candidates.append((sid, sdef))
-
-    scored: list[tuple[int, str, Any]] = []
-    if clean_query == "*":
-        for sid, sdef in candidates:
-            scored.append((1, sid, sdef))
-    else:
-        q_lower = clean_query.lower()
-        tokens = [t for t in q_lower.split() if t]
-        for sid, sdef in candidates:
-            eff_name = sdef.name if sdef.name is not None else sid.rsplit("/", 1)[-1]
-            id_low = sid.lower()
-            name_low = eff_name.lower()
-            desc_low = sdef.description.lower()
-            when_low = (sdef.when_to_use or "").lower()
-            compat_low = (sdef.compatibility or "").lower()
-            meta_low = " ".join(f"{k} {v}" for k, v in (sdef.metadata or {}).items()).lower()
-            hay = f"{id_low} {name_low} {desc_low} {when_low} {compat_low} {meta_low}"
-            score = 0
-            for tok in tokens:
-                if tok in id_low or tok in name_low:
-                    score += 3
-                elif tok in desc_low or tok in when_low:
-                    score += 2
-                elif tok in hay:
-                    score += 1
-            if score > 0:
-                scored.append((score, sid, sdef))
-
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    candidates = {
+        sid: server_skills[sid]
+        for sid in on_demand_ids
+        if prefix is None or sid.startswith(prefix)
+    }
+    ranked = rank_discovery(clean_query, (
+        (sid, sdef.name if sdef.name is not None else sid.rsplit("/", 1)[-1],
+         f"{sdef.description} {sdef.when_to_use or ''}")
+        for sid, sdef in candidates.items()
+    ))
     matches: list[dict[str, Any]] = []
-    for _sc, sid, sdef in scored[:eff_limit]:
+    for sid in ranked[:eff_limit]:
+        sdef = candidates[sid]
         item: dict[str, Any] = {
             "id": sid,
             "name": sdef.name if sdef.name is not None else sid.rsplit("/", 1)[-1],
@@ -239,7 +215,7 @@ def search_surface_skills(
 
     result: dict[str, Any] = {
         "query": clean_query,
-        "totalMatched": len(scored),
+        "totalMatched": len(ranked),
         "matches": matches,
     }
     if prefix is not None:

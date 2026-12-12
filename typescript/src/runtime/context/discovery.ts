@@ -10,10 +10,9 @@ import {
   SKILL_INLINE_RECEIPT_BYTES,
   type NormalizedSkill,
 } from '../../definitions/skill.js';
-import type { ToolDefinition } from '../../definitions/tool.js';
+import { DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND, type ToolDefinition } from '../../definitions/tool.js';
 import { ServiceError } from '../../errors/serviceError.js';
 import type { SkillCatalogEntry } from '../../surface/skills.js';
-import { toolFingerprint } from '../../surface/snapshot.js';
 import {
   alignUtf8Down,
   isJsonObject,
@@ -26,6 +25,8 @@ import type { CallContinuation, CallEvidence } from '../tools/records.js';
 
 export type { SkillCatalogEntry };
 
+const DEFAULT_SEARCH_TOOLS_LIMIT = 10;
+const MAX_SEARCH_TOOLS_LIMIT = 20;
 const DEFAULT_SEARCH_SKILLS_LIMIT = 16;
 const MAX_SEARCH_SKILLS_LIMIT = 50;
 
@@ -33,45 +34,124 @@ function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export type DiscoveryMatch = {
-  readonly name: string;
-  readonly description: string;
-  readonly fingerprint: string;
-};
-
-/** Parse and validate `search_tools({ query })` arguments. */
-export function parseSearchToolsArguments(value: unknown): { query: string } {
-  if (!isJsonObject(value) || typeof value.query !== 'string' || value.query.trim().length === 0) {
-    throw new ServiceError('invalid-arguments');
-  }
-  return { query: value.query.trim() };
+function asciiFold(text: string): string {
+  return text.replace(/[A-Z]/g, ch => ch.toLowerCase());
 }
 
-/** Lexical search over allowed deferred domain tools for the current conversation. */
-export function searchDeferredTools(
+function rankDiscovery<T>(
   query: string,
-  deferredPool: readonly ToolDefinition[],
-  limit = 16,
-): DiscoveryMatch[] {
-  const lowered = query.toLowerCase();
-  const tokens = lowered.split(/[^a-z0-9_\u4e00-\u9fff]+/i).filter(t => t.length > 0);
-  const scored: { tool: ToolDefinition; score: number; order: number }[] = [];
-  for (const [order, tool] of deferredPool.entries()) {
-    const haystack = `${tool.name} ${tool.description}`.toLowerCase();
-    let score = 0;
-    if (haystack.includes(lowered)) score += 100;
-    for (const token of tokens) {
-      if (tool.name.toLowerCase().includes(token)) score += 20;
-      else if (tool.description.toLowerCase().includes(token)) score += 10;
+  entries: readonly T[],
+  describe: (entry: T) => { id: string; name: string; metadata: string },
+): T[] {
+  const folded = asciiFold(query);
+  const terms = [...new Set(folded.split(/\s+/))];
+  const scored = entries.flatMap(entry => {
+    const { id, name, metadata } = describe(entry);
+    if (folded === '*') return [{ entry, id, full: 0, short: 0, prefix: 0, names: 0, details: 0 }];
+    const fullName = asciiFold(id);
+    const shortName = asciiFold(name);
+    const detailsText = asciiFold(metadata);
+    const full = Number(fullName === folded);
+    const short = Number(shortName === folded);
+    const prefix = Number(fullName.startsWith(folded) || shortName.startsWith(folded));
+    const names = terms.filter(term => fullName.includes(term) || shortName.includes(term)).length;
+    const details = terms.filter(term => detailsText.includes(term)).length;
+    return full || short || prefix || names || details ? [{ entry, id, full, short, prefix, names, details }] : [];
+  });
+  scored.sort((a, b) =>
+    b.full - a.full || b.short - a.short || b.prefix - a.prefix
+    || b.names - a.names || b.details - a.details || asciiCompare(a.id, b.id),
+  );
+  return scored.map(({ entry }) => entry);
+}
+
+export type SearchToolsArguments =
+  | { readonly query: string; readonly group?: string; readonly limit: number }
+  | { readonly names: readonly string[] };
+
+/** Validate the two mutually exclusive search and selection forms. */
+export function parseSearchToolsArguments(value: unknown): SearchToolsArguments {
+  if (!isJsonObject(value)) throw new ServiceError('invalid-arguments');
+  if (Object.hasOwn(value, 'names')) {
+    onlyKeys(value, ['names'], 'invalid-arguments');
+    if (!Array.isArray(value.names) || value.names.length < 1 || value.names.length > MAX_SEARCH_TOOLS_LIMIT
+      || value.names.some(name => typeof name !== 'string' || name.trim().length === 0)) {
+      throw new ServiceError('invalid-arguments');
     }
-    if (score > 0 || lowered === '*') scored.push({ tool, score, order });
+    return { names: value.names };
   }
-  scored.sort((a, b) => b.score - a.score || a.order - b.order);
-  return scored.slice(0, limit).map(({ tool }) => ({
+
+  onlyKeys(value, ['query', 'group', 'limit'], 'invalid-arguments');
+  if (typeof value.query !== 'string' || value.query.trim().length === 0) {
+    throw new ServiceError('invalid-arguments');
+  }
+  const { group, limit = DEFAULT_SEARCH_TOOLS_LIMIT } = value;
+  if ((group !== undefined && (typeof group !== 'string' || group.trim().length === 0))
+    || typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SEARCH_TOOLS_LIMIT) {
+    throw new ServiceError('invalid-arguments');
+  }
+  return { query: value.query.trim(), group, limit };
+}
+
+function shortToolName(name: string): string {
+  if (!name.startsWith('mcp__')) return name;
+  const separator = name.indexOf('__', 5);
+  return separator > 5 && separator + 2 < name.length ? name.slice(separator + 2) : name;
+}
+
+function toolDiscoveryEntry(tool: ToolDefinition): { name: string; group: string; kind: string; description: string } {
+  const description = Buffer.from(tool.description);
+  const end = alignUtf8Down(description, Math.min(description.length, 256));
+  return {
     name: tool.name,
-    description: tool.description.slice(0, 256),
-    fingerprint: toolFingerprint(tool),
+    group: tool.group ?? DEFAULT_TOOL_GROUP,
+    kind: tool.kind ?? DEFAULT_TOOL_KIND,
+    description: description.subarray(0, end).toString('utf8'),
+  };
+}
+
+/** Discover eligible tools, or select them by their exact name. */
+export function searchDeferredTools(
+  args: SearchToolsArguments,
+  deferredPool: readonly ToolDefinition[],
+): { tools: ReturnType<typeof toolDiscoveryEntry>[]; admitted: string[]; totalMatched: number } {
+  if ('names' in args) {
+    const byName = new Map(deferredPool.map(tool => [tool.name, tool]));
+    const admitted = [...new Set(args.names)];
+    const tools = admitted.map(name => {
+      const tool = byName.get(name);
+      if (tool === undefined) throw new ServiceError('invalid-arguments');
+      return toolDiscoveryEntry(tool);
+    });
+    return { tools, admitted, totalMatched: tools.length };
+  }
+
+  const { query, group, limit } = args;
+  const scoped = group === undefined
+    ? deferredPool
+    : deferredPool.filter(tool => (tool.group ?? DEFAULT_TOOL_GROUP) === group);
+
+  const exact = scoped.find(tool => tool.name === query);
+  const short = exact === undefined ? scoped.filter(tool => shortToolName(tool.name) === query) : [];
+  const selected = exact ?? (short.length === 1 ? short[0] : undefined);
+  const matches = rankDiscovery(query, scoped, tool => ({
+    id: tool.name,
+    name: shortToolName(tool.name),
+    metadata: [tool.description, tool.group ?? DEFAULT_TOOL_GROUP, tool.kind ?? DEFAULT_TOOL_KIND].join('\n'),
   }));
+  // The exact selection stays visible even when a case-folded name ties at the page boundary.
+  if (selected !== undefined) {
+    const index = matches.indexOf(selected);
+    if (index > 0) {
+      matches.splice(index, 1);
+      matches.unshift(selected);
+    }
+  }
+  return {
+    tools: matches.slice(0, limit).map(toolDiscoveryEntry),
+    admitted: selected === undefined ? [] : [selected.name],
+    totalMatched: matches.length,
+  };
 }
 
 export type SearchSkillsArguments = {
@@ -118,32 +198,20 @@ export function parseLoadSkillArguments(value: unknown): { id: string } {
   return { id: value.id };
 }
 
-/** Search `onDemandEntries` with optional `prefix` and `limit`, sorted deterministically by `(score DESC, id ASC)`. */
+/** Rank eligible on-demand skills before taking the requested page. */
 export function searchSkillCatalog(
   query: string,
   entries: readonly SkillCatalogEntry[],
   options: { readonly prefix?: string; readonly limit?: number } = {},
 ): { readonly totalMatched: number; readonly matches: SkillCatalogEntry[] } {
   const { prefix, limit = DEFAULT_SEARCH_SKILLS_LIMIT } = options;
-  const scoped = prefix === undefined ? entries : entries.filter(e => e.id.startsWith(prefix));
-  const lowered = query.toLowerCase();
-  const tokens = lowered.split(/[^a-z0-9_/\u4e00-\u9fff]+/i).filter(t => t.length > 0);
-  const scored: { entry: SkillCatalogEntry; score: number }[] = [];
-  for (const entry of scoped) {
-    const haystack = `${entry.id} ${entry.name} ${entry.description} ${entry.whenToUse ?? ''}`.toLowerCase();
-    let score = 0;
-    if (lowered !== '*' && haystack.includes(lowered)) score += 100;
-    for (const token of tokens) {
-      if (entry.id.toLowerCase().includes(token)) score += 20;
-      else if (haystack.includes(token)) score += 10;
-    }
-    if (score > 0 || lowered === '*') scored.push({ entry, score });
-  }
-  scored.sort((a, b) => b.score - a.score || asciiCompare(a.entry.id, b.entry.id));
-  return {
-    totalMatched: scored.length,
-    matches: scored.slice(0, limit).map(item => item.entry),
-  };
+  const scoped = prefix === undefined ? entries : entries.filter(entry => entry.id.startsWith(prefix));
+  const ranked = rankDiscovery(query, scoped, entry => ({
+    id: entry.id,
+    name: entry.name,
+    metadata: [entry.description, entry.whenToUse ?? ''].join('\n'),
+  }));
+  return { totalMatched: ranked.length, matches: ranked.slice(0, limit) };
 }
 
 function utf8CodePointBoundaries(buf: Buffer, maxOffset = buf.length): number[] {

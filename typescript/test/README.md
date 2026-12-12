@@ -25,6 +25,7 @@ PATH=/opt/homebrew/bin:$PATH node --test dist/test/<name>.test.js
 
 | 文件 | 覆盖范围 |
 |---|---|
+| [tool-and-skill-discovery.test.ts](tool-and-skill-discovery.test.ts) | 覆盖有界延迟目录、模糊与歧义查询、原子选择、下一请求挂载、冷开恢复及技能排名。 |
 | [fakes.ts](fakes.ts) | 共享测试夹具：`MockProtocol`、快速 Profile/Server 工厂与临时目录清理辅助函数 |
 | [skeleton.test.ts](skeleton.test.ts) | 包根导出面（`createAgentServer`/`defineProfile`/`defineTool`/`defineMcpTools`）与基础装配校验 |
 | [provider-baseurl-contract.test.ts](provider-baseurl-contract.test.ts) | Provider `baseUrl` / `endpoint.url` 严格 URL 校验、拒绝异常字符及协议拼接不变量 |

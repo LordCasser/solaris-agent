@@ -383,7 +383,8 @@ func AssembleModelRequest(input AssembleRequestInput) (wire.ModelRequest, Contex
 		sysInput.CanComm = input.ToolEval.CanComm
 		sysInput.HasSubmitOutput = input.ToolEval.HasSubmitOutput
 		sysInput.HasAskUser = input.ToolEval.HasAskUser
-		sysInput.HasSearchTools = input.ToolEval.HasSearchTools
+		sysInput.HasSearchTools = input.ToolEval.HasSearchTools && input.ToolsMode != definitions.SidebandToolsDisabled
+		sysInput.EffectiveDeferredPool = input.ToolEval.EffectiveDeferredPool
 		sysInput.HasTaskBoard = input.ToolEval.HasTaskBoard
 		sysInput.SchedulingLimit = input.ToolEval.SchedulingLimit
 	} else if input.Profile != nil {

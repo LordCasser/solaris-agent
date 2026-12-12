@@ -4922,3 +4922,202 @@ func TestV110PreReleaseReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestE2EDeferredToolDiscoverySelectionAndReopen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	var executions atomic.Int32
+	define := func(name, description, usage string) *solarisagent.ToolDefinition {
+		t.Helper()
+		tool, err := solarisagent.DefineTool(solarisagent.ToolOptions{
+			Name: name, Description: description, UsagePrompt: usage,
+			Parameters: map[string]any{"type": "object"},
+			Execute: func(context.Context, any, solarisagent.ToolContext) (any, error) {
+				executions.Add(1)
+				return map[string]any{"called": name}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tool
+	}
+
+	alpha := define("mcp__a__fetch", strings.Repeat("界", 100)+" needle", "alpha usage instructions")
+	beta := define("mcp__b__fetch", "find a needle", "")
+	zeta := define("zeta_clean", "cleans a needle", "")
+	profile, err := solarisagent.DefineProfile(solarisagent.ProfileOptions{
+		ID: "main", Instructions: "Search tools.", Retention: solarisagent.RetentionPersistent,
+		Models: solarisagent.ProfileModelsOptions{Default: "prov/test"},
+		ToolPool: &solarisagent.ToolPoolConfig{
+			Mode: solarisagent.ToolPoolDynamic, Groups: []string{"*"},
+			DynamicDelivery: solarisagent.ToolDeliveryDeferred,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := solarisagent.AgentServerOptions{
+		DataDir: t.TempDir(), DefaultProfileID: "main", Profiles: []*solarisagent.ProfileDefinition{profile},
+		Providers: []map[string]any{standardProvider(map[string]any{"id": "test", "contextTokens": 32_000, "maxOutputTokens": 4_096})},
+		ToolGroups: map[string]solarisagent.ToolGroupUpdate{
+			"a": {Tools: []*solarisagent.ToolDefinition{alpha}, Kind: "mcp"},
+			"b": {Tools: []*solarisagent.ToolDefinition{beta}, Kind: "mcp"},
+			"z": {Tools: []*solarisagent.ToolDefinition{zeta}},
+		},
+		ResolveCredential: func(context.Context, string) (string, error) { return "test", nil },
+	}
+	calls := []solarisagent.ModelToolCall{
+		{ID: "fuzzy", Name: "search_tools", Arguments: `{"query":"needle","limit":1}`},
+		{ID: "not-mounted", Name: alpha.Name, Arguments: `{}`},
+		{ID: "ambiguous", Name: "search_tools", Arguments: `{"query":"fetch","limit":1}`},
+		{ID: "rejected-batch", Name: "search_tools", Arguments: `{"names":["zeta_clean","missing"]}`},
+		{ID: "scoped", Name: "search_tools", Arguments: `{"query":"fetch","group":"b","limit":1}`},
+		{ID: "selected", Name: "search_tools", Arguments: `{"names":["zeta_clean","mcp__a__fetch","zeta_clean"]}`},
+		{ID: "repeat", Name: "search_tools", Arguments: `{"names":["zeta_clean"]}`},
+		{ID: "dispatched", Name: alpha.Name, Arguments: `{}`},
+	}
+	requests := make(chan solarisagent.ModelRequest, len(calls)+1)
+	var step atomic.Int32
+	opts.Protocol = &advFuncProtocol{fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+		i := int(step.Add(1)) - 1
+		requests <- req
+		if i < len(calls) {
+			return toolCallEvents([]solarisagent.ModelToolCall{calls[i]}, 10, 5), nil
+		}
+		return textEvents("done", 10, 5), nil
+	}}
+	srv, err := solarisagent.CreateAgentServer(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close(context.Background())
+	sess, err := srv.CreateSession(ctx, solarisagent.CreateSessionOptions{SessionID: "discovery"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess.Submit(ctx, "main", "Start discovery."); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.WhenIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != len(calls)+1 {
+		t.Fatalf("received %d requests; want %d", len(requests), len(calls)+1)
+	}
+	all := make([]solarisagent.ModelRequest, len(calls)+1)
+	for i := range all {
+		all[i] = <-requests
+	}
+	domainNames := func(req solarisagent.ModelRequest) []string {
+		var names []string
+		for _, tool := range req.Tools {
+			if slices.Contains([]string{alpha.Name, beta.Name, zeta.Name}, tool.Name) {
+				names = append(names, tool.Name)
+			}
+		}
+		return names
+	}
+	for i, req := range all[:5] {
+		if got := domainNames(req); len(got) != 0 {
+			t.Fatalf("request %d mounted %v before selection", i, got)
+		}
+	}
+	if got := domainNames(all[5]); !slices.Equal(got, []string{beta.Name}) {
+		t.Fatalf("scoped exact query mounted %v", got)
+	}
+	wantOrder := []string{beta.Name, zeta.Name, alpha.Name}
+	if got := domainNames(all[8]); !slices.Equal(got, wantOrder) || executions.Load() != 1 {
+		t.Fatalf("ordered admissions=%v, executions=%d", got, executions.Load())
+	}
+	if all[0].System != all[5].System || !strings.Contains(all[0].System, "- [a] mcp__a__fetch:") ||
+		strings.Contains(all[0].System, "alpha usage instructions") || !strings.Contains(all[6].System, "alpha usage instructions") {
+		t.Fatal("the catalog changed on admission or disclosed a deferred usage prompt")
+	}
+	for i, want := range map[int]string{2: "unknown-tool", 4: "invalid-arguments", 8: `"called":"mcp__a__fetch"`} {
+		_, content := findLastMessageText(all[i])
+		if !strings.Contains(content, want) {
+			t.Fatalf("request %d did not contain %q in its last receipt: %s", i, want, content)
+		}
+	}
+	type receipt struct {
+		Tools []struct {
+			Name        string
+			Description string
+		}
+		Admitted     []string
+		TotalMatched int
+	}
+	for _, want := range []struct {
+		i     int
+		first string
+		names []string
+		total int
+	}{
+		{1, alpha.Name, []string{}, 3},
+		{3, alpha.Name, []string{}, 2},
+		{5, beta.Name, []string{beta.Name}, 1},
+		{6, zeta.Name, []string{zeta.Name, alpha.Name}, 2},
+		{7, zeta.Name, []string{zeta.Name}, 1},
+	} {
+		_, content := findLastMessageText(all[want.i])
+		var got receipt
+		if err := json.Unmarshal([]byte(content), &got); err != nil {
+			t.Fatalf("request %d has invalid search receipt %q: %v", want.i, content, err)
+		}
+		if len(got.Tools) == 0 || got.Tools[0].Name != want.first || got.Admitted == nil ||
+			!slices.Equal(got.Admitted, want.names) || got.TotalMatched != want.total {
+			t.Fatalf("request %d has unexpected search receipt %+v", want.i, got)
+		}
+		if want.i == 1 && got.Tools[0].Description != strings.Repeat("界", 85) {
+			t.Fatal("search result did not retain a bounded UTF-8 description after ranking the full description")
+		}
+	}
+	if err := srv.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	reopenRequests := make(chan solarisagent.ModelRequest, 2)
+	opts.Protocol = &advFuncProtocol{fn: func(_ context.Context, req solarisagent.ModelRequest) ([]solarisagent.ModelEvent, error) {
+		reopenRequests <- req
+		return textEvents("reopened", 10, 5), nil
+	}}
+	reopenedServer, err := solarisagent.CreateAgentServer(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedServer.Close(context.Background())
+	reopened, err := reopenedServer.OpenSession(ctx, "discovery", solarisagent.OpenSessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submit := func(prompt string) solarisagent.ModelRequest {
+		t.Helper()
+		if _, err := reopened.Submit(ctx, "main", prompt); err != nil {
+			t.Fatal(err)
+		}
+		if err := reopened.WhenIdle(ctx); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case req := <-reopenRequests:
+			return req
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		return solarisagent.ModelRequest{}
+	}
+	if req := submit("Check resumed order."); !slices.Equal(domainNames(req), wantOrder) {
+		t.Fatalf("reopened order=%v, want %v", domainNames(req), wantOrder)
+	}
+	if _, err := reopened.SetOverrides(ctx, solarisagent.SessionOverridesPatch{
+		ToolGroups: map[string]solarisagent.ToolOverrideState{"a": solarisagent.ToolOverrideDisabled},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if req := submit("Check removed group."); strings.Contains(req.System, "mcp__a__fetch") ||
+		!slices.Equal(domainNames(req), wantOrder[:2]) {
+		t.Fatalf("disabled group is still visible in tools %v or system prompt %s", domainNames(req), req.System)
+	}
+}

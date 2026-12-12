@@ -500,52 +500,19 @@ func SearchAllowedSkills(
 	effLimit := min(max(limit, 1), MaxSearchSkillsLimit)
 
 	entries := OnDemandEntriesForProfile(profile, loadedSkillIDs, serverSkills)
-	qLower := strings.ToLower(qTrimmed)
-	isWildcard := qLower == "*"
-	tokens := strings.Fields(qLower)
-
-	type scoredEntry struct {
-		score int
-		skill *NormalizedSkill
+	if prefix != "" {
+		entries = slices.DeleteFunc(entries, func(entry *NormalizedSkill) bool {
+			return !strings.HasPrefix(entry.ID, prefix)
+		})
 	}
-	scored := make([]scoredEntry, 0, len(entries))
-	for _, entry := range entries {
-		if prefix != "" && !strings.HasPrefix(entry.ID, prefix) {
-			continue
-		}
-		score := 0
-		if isWildcard {
-			score = 1
-		} else {
-			idLow := strings.ToLower(entry.ID)
-			nameLow := strings.ToLower(entry.Name)
-			descLow := strings.ToLower(entry.Description)
-			whenLow := strings.ToLower(entry.WhenToUse)
-			for _, tok := range tokens {
-				if strings.Contains(idLow, tok) || strings.Contains(nameLow, tok) {
-					score += 2
-				} else if strings.Contains(descLow, tok) || strings.Contains(whenLow, tok) {
-					score++
-				}
-			}
-		}
-		if score > 0 {
-			scored = append(scored, scoredEntry{score: score, skill: entry})
-		}
-	}
-
-	slices.SortFunc(scored, func(a, b scoredEntry) int {
-		if c := cmp.Compare(b.score, a.score); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.skill.ID, b.skill.ID)
+	ranked := rankDiscovery(entries, qTrimmed, func(skill *NormalizedSkill) (string, string, string) {
+		return skill.ID, skill.Name, skill.Description + " " + skill.WhenToUse
 	})
 
-	totalMatched := len(scored)
-	take := min(len(scored), effLimit)
-	matches := make([]any, 0, take)
-	for i := range take {
-		e := scored[i].skill
+	totalMatched := len(ranked)
+	page := ranked[:min(totalMatched, effLimit)]
+	matches := make([]any, 0, len(page))
+	for _, e := range page {
 		item := map[string]any{
 			"id":          e.ID,
 			"name":        e.Name,

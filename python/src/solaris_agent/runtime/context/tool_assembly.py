@@ -4,6 +4,7 @@ from typing import Any
 
 from ...definitions.tool import ToolDefinition
 from ...records.conversation import CONVERSATION_PREFIX
+from ...surface.discovery import MAX_SEARCH_TOOLS_LIMIT, render_deferred_tool_catalog
 from ...surface.skills import resolve_skill_disclosure
 from ...surface.snapshot import HostSurfaceSnapshot
 from ...surface.tool_pool import resolve_conversation_tool_states
@@ -64,13 +65,38 @@ def build_recall_context_tool() -> ToolDefinition:
 def build_search_tools_tool() -> ToolDefinition:
     return ToolDefinition(
         name="search_tools",
-        description="Search deferred domain tools available on this conversation and activate matching ones.",
+        description=(
+            "Discover deferred domain tools with {query, group?, limit?}, or admit tools by exact canonical name "
+            "with {names}. A case-sensitive full name or an unambiguous exact short name also admits one tool. "
+            "Admitted tools expose their schemas and usage prompts in the next model request; call active tools directly."
+        ),
         parameters={
             "type": "object",
-            "required": ["query"],
+            "additionalProperties": False,
             "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Keywords, exact tool name, or * to list. Omit when using names.",
+                },
+                "group": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Exact group ID filter (valid with query only).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_SEARCH_TOOLS_LIMIT,
+                    "description": "Maximum discovery results to return (1-20, default 10; valid with query only).",
+                },
+                "names": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_SEARCH_TOOLS_LIMIT,
+                    "items": {"type": "string", "minLength": 1},
+                    "description": "Exact canonical deferred tool names to admit in order. Do not combine with query, group, or limit.",
+                },
             },
         },
         execute=lambda _a, _c: None,
@@ -392,7 +418,8 @@ def assemble_conversation_tools(
 
     # search_tools gate: discovery='always' keeps tools & system[0] prefix constant across async MCP arrival!
     discovery_mode = (profile.tool_pool or {}).get("discovery", "auto")
-    has_search_tools = (discovery_mode == "always") or (len(deferred_pool) > 0)
+    deferred_catalog_text = render_deferred_tool_catalog(deferred_pool, discovery_mode)
+    has_search_tools = deferred_catalog_text is not None
 
     # Skills progressive disclosure (computed early so read_artifact mounts when load_skill is mounted)
     skill_disclosure = resolve_skill_disclosure(
@@ -497,6 +524,7 @@ def assemble_conversation_tools(
         "registered_entries": resolved["entries"],
         "tool_fingerprints": tool_fingerprints,
         "skill_disclosure": skill_disclosure,
+        "deferred_catalog_text": deferred_catalog_text,
         "flags": {
             "has_submit_output": has_submit_output,
             "has_delegation": has_delegation,

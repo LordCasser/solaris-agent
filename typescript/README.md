@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`solaris-agent` (`1.2.0`) is the native Node.js in-process SDK for the **Solaris Agent** runtime substrate. It targets **Node.js `>= 24.0.0`** using native ESM with zero required third-party runtime dependencies.
+`solaris-agent` (`1.3.0`) is the native Node.js in-process SDK for the **Solaris Agent** runtime substrate. It targets **Node.js `>= 24.0.0`** using native ESM with zero required third-party runtime dependencies.
 
 Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through the package root, then assemble any agent pattern (single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows) without embedding an opinionated HTTP server or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual (v1.0.0)](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [typescript/openspec/](openspec/README.md) for TypeScript-specific implementation rules.
 
@@ -95,6 +95,10 @@ try {
 - **Schema v7 persistence & Layers 1-5**: Append-only `SESSION_SCHEMA_VERSION = 7` and `implementationHash` v7 with sidecar dense index `INDEX_VERSION = 7` (`journal-dense-v7`) for `O(working_set)` cold open. Includes 12 native `role: 'event'` kinds, `SidebandCommit.recordEvent`, 8 built-in collaboration tools (`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`), decoupled `delegation:<callRef>` waits, 5-lane `ToolScheduler`, in-memory `SkillLoader` (`agentskills.io`), closed-unit selective compaction (`recall_context` / `read_artifact`), durable HITL `session.interactions`, decoupled `WatchStream` (`session-service@1.2.0`: L5.0 `WatchHub`, 19-discriminant `WATCH_EVENT_TYPES` with `includeTypes`/`excludeTypes` filtering, opt-in lossless causal-barrier `coalesceDeltas`, two-level bounded queue defaults via `AgentServerOptions.watch` & `WatchOptions`, and `ConversationHandle.watch`), `usage-statistics@1.0.0`, and lock-free `inspectSession`.
 
 ---
+
+### Deferred tool and skill discovery (`tool-conversations@1.3.0`)
+
+In `auto` mode, the main request includes a bounded catalog of eligible deferred tools (single-line descriptions truncated to 256 UTF-8 bytes); catalogs over 6,144 UTF-8 bytes fall back to greedily bounded group counts. Set `toolPool.discovery: 'always'` for constant search guidance as tool groups connect. `search_tools` exposes a flat provider-compatible object schema: `search_tools({ query, group?, limit? })` filters by optional exact group ID and ranks before returning up to 20 entries plus `totalMatched`; a case-sensitive canonical name or unique exact MCP short name also admits that tool. Use `search_tools({ names: [...] })` to admit up to 20 canonical names in order atomically. Scripts that used fuzzy queries to activate tools should switch to exact names. Only the receipt's `admitted` names gain schemas and usage prompts in the following request (pre-1.3.0 journals without `admitted` retain legacy `discovery.candidates` replay fallback). `search_skills` uses the same ranking before paging its eligible catalog. See the [shared change](../openspec/changes/archive/2026-12-12-separate-discovery-and-admission/proposal.md).
 
 ## Public Exports (`src/index.ts`)
 

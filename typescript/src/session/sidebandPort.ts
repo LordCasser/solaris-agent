@@ -57,7 +57,8 @@ export function createSidebandPort(
     streamIdleTimeoutMs: initialProfile.limits.streamIdleTimeoutMs,
     modelRetry: initialProfile.limits.modelRetry,
     headroomTokens: initialProfile.context?.headroomTokens,
-    captureSnapshot: () => ctx.ensureDriver(conversationId).captureSidebandSnapshot(),
+    captureSnapshot: includeDeferredToolCatalog =>
+      ctx.ensureDriver(conversationId).captureSidebandSnapshot(includeDeferredToolCatalog),
     resolveModel: (overrideModel, overrideMaxOut, overrideEffort, kind, explicitFlags) => {
       const liveConv = ctx.registry.peek(conversationId) ?? conv;
       const liveSurface = ctx.getSurface();

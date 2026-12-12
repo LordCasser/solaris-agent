@@ -102,7 +102,7 @@ TypeScript, Python, and Rust publish under `solaris-agent` (Python import `solar
 | **TypeScript** | `npm install solaris-agent` ([npm](https://www.npmjs.com/package/solaris-agent)) | Node.js `>= 24.0.0`, native ESM | Zero required (`@modelcontextprotocol/sdk` optional peer) | [EN](typescript/README.md) · [中文](typescript/README.zh-CN.md) |
 | **Python** | `pip install solaris-agent` ([PyPI](https://pypi.org/project/solaris-agent/)) | Python `>= 3.12`, native `asyncio` | Zero required (`[aiohttp]`, `[mcp]` optional extras) | [EN](python/README.md) · [中文](python/README.zh-CN.md) |
 | **Rust** | `cargo add solaris-agent` ([crates.io](https://crates.io/crates/solaris-agent)) | Rust `>= 1.89`, Edition 2024, `tokio` | Feature-gated (`default-tls`, `rustls-no-provider`, `mcp`) | [EN](rust/README.md) · [中文](rust/README.zh-CN.md) |
-| **Go** | `go get github.com/LordCasser/solaris-agent/go@v1.2.0` | Go `>= 1.24.0`, stdlib concurrency | Minimal core deps (`github.com/LordCasser/solaris-agent/go/mcp` optional sub-module) | [EN](go/README.md) · [中文](go/README.zh-CN.md) |
+| **Go** | `go get github.com/LordCasser/solaris-agent/go@v1.3.0` | Go `>= 1.24.0`, stdlib concurrency | Minimal core deps (`github.com/LordCasser/solaris-agent/go/mcp` optional sub-module) | [EN](go/README.md) · [中文](go/README.zh-CN.md) |
 
 ### Minimal TypeScript Example
 
@@ -163,9 +163,9 @@ See [typescript/README.md](typescript/README.md), [python/README.md](python/READ
 
 ## Versioning and Compatibility
 
-Current spec baseline: **`1.2.0`**
+Current spec baseline: **`1.3.0`**
 
-- Starting at **`1.0.0`**, Solaris Agent follows strict 3-segment Semantic Versioning (`MAJOR.MINOR.PATCH`) across all four SDK packages and all 12 common schemas: minor and patch releases (`1.x.y`) maintain backward compatibility; breaking changes wait for the next major version (`2.0.0`).
+- Starting at **`1.0.0`**, Solaris Agent follows strict 3-segment Semantic Versioning (`MAJOR.MINOR.PATCH`) across all four SDK packages and all 12 common schemas: minor and patch releases (`1.x.y`) maintain backward compatibility; breaking changes wait for the next major version (`2.0.0`) unless documented as an explicit 1.x exception with rationale, impact, upgrade path, and verification evidence (see `1.3.0` in [CHANGELOG.md](CHANGELOG.md)).
 - **`MAJOR.MINOR` aligns with the shared root spec baseline** (all four languages bump together to `MAJOR.MINOR.0` when shared contracts or schemas change). When the root spec has not changed, language-specific bug fixes increment **only that language's `PATCH`** independently (`1.1.1`, `1.1.2`, ... via `<lang>/vX.Y.Z` tags, or aligned `vX.Y.Z` when all four languages share the same patch). Each common schema carries an independent version and only bumps when its wire structure or observable semantics change.
 - For full release history, `0.x` upgrade notes, and historical version-to-schema mappings, see [CHANGELOG.md](CHANGELOG.md) and [docs/release.md](docs/release.md).
 
@@ -173,29 +173,30 @@ Current spec baseline: **`1.2.0`**
 
 | Spec Baseline | TypeScript (`solaris-agent`) | Python (`solaris-agent`) | Rust (`solaris-agent`) | Go (`.../go` & `.../go/mcp`) |
 | --- | --- | --- | --- | --- |
+| `1.3.0` | `1.3.0` | `1.3.0` | `1.3.0` | `1.3.0` |
 | `1.2.0` | `1.2.0` | `1.2.0` | `1.2.0` | `1.2.0` |
 | `1.1.0` | `1.1.1` | `1.1.1` | `1.1.1` | `1.1.1` |
 | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` | `1.1.0` |
 | `1.0.0` | `1.0.0` | `1.0.0` | `1.0.0` | `—` |
 
-Aligned release tags follow `v1.2.0`, `go/v1.2.0`, and `go/mcp/v1.2.0`; subsequent single-language bugfix patches use `typescript/vX.Y.Z`, `python/vX.Y.Z`, `rust/vX.Y.Z`, and `go/vX.Y.Z` + `go/mcp/vX.Y.Z`.
+Aligned release tags follow `v1.3.0`, `go/v1.3.0`, and `go/mcp/v1.3.0`; subsequent single-language bugfix patches use `typescript/vX.Y.Z`, `python/vX.Y.Z`, `rust/vX.Y.Z`, and `go/vX.Y.Z` + `go/mcp/vX.Y.Z`.
 
 ### Common Schema Version Mapping
 
 | Spec Baseline | Schema ID | Schema Version | Specification |
 | --- | --- | --- | --- |
-| `1.2.0` | `async-execution-engine` | `1.0.0` | [spec](openspec/specs/async-execution-engine/spec.md) |
-| `1.2.0` | `context-compaction` | `1.0.0` | [spec](openspec/specs/context-compaction/spec.md) |
-| `1.2.0` | `conversation-delegation` | `1.0.0` | [spec](openspec/specs/conversation-delegation/spec.md) |
-| `1.2.0` | `conversation-runtime` | `1.0.0` | [spec](openspec/specs/conversation-runtime/spec.md) |
-| `1.2.0` | `human-interaction` | `1.0.0` | [spec](openspec/specs/human-interaction/spec.md) |
-| `1.2.0` | `model-catalog` | `1.1.0` | [spec](openspec/specs/model-catalog/spec.md) |
-| `1.2.0` | `session-configuration` | `1.0.0` | [spec](openspec/specs/session-configuration/spec.md) |
-| `1.2.0` | `session-service` | `1.2.0` | [spec](openspec/specs/session-service/spec.md) |
-| `1.2.0` | `sideband-and-collaboration` | `1.0.0` | [spec](openspec/specs/sideband-and-collaboration/spec.md) |
-| `1.2.0` | `timeline-branches` | `1.0.0` | [spec](openspec/specs/timeline-branches/spec.md) |
-| `1.2.0` | `tool-conversations` | `1.0.0` | [spec](openspec/specs/tool-conversations/spec.md) |
-| `1.2.0` | `usage-statistics` | `1.0.0` | [spec](openspec/specs/usage-statistics/spec.md) |
+| `1.3.0` | `async-execution-engine` | `1.0.0` | [spec](openspec/specs/async-execution-engine/spec.md) |
+| `1.3.0` | `context-compaction` | `1.0.0` | [spec](openspec/specs/context-compaction/spec.md) |
+| `1.3.0` | `conversation-delegation` | `1.0.0` | [spec](openspec/specs/conversation-delegation/spec.md) |
+| `1.3.0` | `conversation-runtime` | `1.0.0` | [spec](openspec/specs/conversation-runtime/spec.md) |
+| `1.3.0` | `human-interaction` | `1.0.0` | [spec](openspec/specs/human-interaction/spec.md) |
+| `1.3.0` | `model-catalog` | `1.1.0` | [spec](openspec/specs/model-catalog/spec.md) |
+| `1.3.0` | `session-configuration` | `1.0.0` | [spec](openspec/specs/session-configuration/spec.md) |
+| `1.3.0` | `session-service` | `1.2.0` | [spec](openspec/specs/session-service/spec.md) |
+| `1.3.0` | `sideband-and-collaboration` | `1.0.0` | [spec](openspec/specs/sideband-and-collaboration/spec.md) |
+| `1.3.0` | `timeline-branches` | `1.0.0` | [spec](openspec/specs/timeline-branches/spec.md) |
+| `1.3.0` | `tool-conversations` | `1.3.0` | [spec](openspec/specs/tool-conversations/spec.md) |
+| `1.3.0` | `usage-statistics` | `1.0.0` | [spec](openspec/specs/usage-statistics/spec.md) |
 
 ---
 

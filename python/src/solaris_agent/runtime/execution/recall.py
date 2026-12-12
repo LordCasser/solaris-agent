@@ -132,6 +132,7 @@ async def run_recall_context(
             conversation_id=conversation_id,
             directive_prompt=_build_recall_directive,
             purpose="recall",
+            tools_mode="disabled",
         )
     except ModelError as exc:
         if exc.code == "context-overflow":

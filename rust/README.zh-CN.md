@@ -2,11 +2,13 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（Rust crate，`1.2.0`，Edition 2024，MSRV `1.89`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Rust 原生异步进程内 SDK**。运行时基于 `tokio` 多线程执行器，全部公开 `async fn` 带编译期 `Send` 守卫，`src/llm/` 全目录 `0 unsafe`。
+`solaris-agent`（Rust crate，`1.3.0`，Edition 2024，MSRV `1.89`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Rust 原生异步进程内 SDK**。运行时基于 `tokio` 多线程执行器，全部公开 `async fn` 带编译期 `Send` 守卫，`src/llm/` 全目录 `0 unsafe`。
 
 宿主通过 `solaris_agent::*` 根导出装配声明式 `Profile`、模型目录、领域工具与宿主回调，即可在进程内自由组合单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；crate 不内置 Web 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，Rust 原生实现约束见 [rust/openspec/](openspec/README.md)。
 
 ---
+
+**延迟工具发现与选择（`tool-conversations@1.3.0`）**。`auto` 模式下模型先看到有界（`<= 6,144` UTF-8 字节、单条描述截断 256 字节）的延迟工具目录或贪心分组计数，`always` 模式保持常量指引。`search_tools` 使用兼容主流 LLM Provider 的平铺对象 Schema：关键词搜索返回全量排序后的候选页与 `totalMatched`，仅 `search_tools({names: [...]})` 或精确完整名/唯一 MCP 短名才写入 `admitted` 并在后续请求挂载所选工具 Schema。`search_skills` 复用相同排序，正文仍由 `load_skill` 加载。详见[工具发现与准入提案](../openspec/changes/archive/2026-12-12-separate-discovery-and-admission/proposal.md)。
 
 ## 安装、特性门控与本地验证
 

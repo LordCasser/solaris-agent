@@ -2,6 +2,22 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.zh-CN.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 1.3.0 — 延迟工具渐进披露、发现与准入分离及跨语言确定性排序（2026-12-12）
+
+本版本将根规格基线与 TypeScript、Python、Rust、Go（含 `go/mcp`）四语言包同步对齐正式发布至 **`1.3.0`**（对齐标签 `v1.3.0`、`go/v1.3.0`、`go/mcp/v1.3.0`；升级共同 Schema **`tool-conversations@1.3.0`**，其余 11 项共同 Schema 维持不变；沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，现有 `1.0.0`–`1.2.0` 会话数据卷零迁移兼容）：
+
+- **1.x 行为收敛例外说明（原因、影响与升级路径）**：
+  - **原因**：既有 `search_tools({ query })` 对宽泛关键词命中自动全量准入，会导致活跃分支不可逆挂载大量无关工具 Schema 并掩盖分页外的精确工具，在多组 MCP 延迟工具场景下无法延期至 `2.0.0`。
+  - **影响**：不改变磁盘日志结构或 `SESSION_SCHEMA_VERSION = 7`，`1.0.0`–`1.2.0` 既有持久会话可直接冷重开恢复（含 TypeScript 对缺省 `admitted` 旧记录的 `discovery.candidates` 向后兼容回退）；仅依赖模糊关键词隐式准入工具、或消费旧 TypeScript/Go `matches`/`query` 回执字段的脚本化调用方需要迁移。
+  - **升级路径**：调用方改用 `search_tools({ names: [...] })` 批量选择精确规范名，或用精确完整名/唯一 MCP 短名 `query` 一步准入，并统一读取 `{ tools, admitted, totalMatched }` 回执结构。
+- **ADDED · 有界延迟工具渐进披露目录（`<deferred_tools>`）**：
+  - `toolPool.discovery: "auto"` 在有效延迟池（含已准入延迟工具，避免准入改写前缀 KV Cache）非空时，于 Layer 4a 注入 `<= 6,144` UTF-8 字节的 `<deferred_tools>` 目录：单条描述折叠换行并截断至 `<= 256` UTF-8 字节再做全量 XML 转义（防止单个超长描述击穿小目录或伪造条目）；超出预算时退化为 `<deferred_tools mode="search" total="N">` 分组计数摘要（多组超限时按边界贪心保留并附 `... and M more`），不含参数 Schema 与 `usagePrompt`。
+  - `discovery: "always"` 继续保留常量前缀；`sideband` / `probe` / `compaction` / `recall` 在 `toolsMode: "disabled"` 时同步省略目录与预算估算（Rust 与 Python `recall_context` 辅助合成显式对齐无工具 `toolsMode: "disabled"`）；四语言统一 `<deferred_tools>` 与 `<tool_changes>` 尾部引导语。
+- **CHANGED & FIXED · 分离发现与准入、统一纯排序、实时重算与 LLM Provider 兼容平铺 Schema**：
+  - 四语言统一将 `search_tools` 参数 Schema 设为平铺 `object`（`additionalProperties: false`，零顶层 `oneOf`/`not`/布尔子 Schema，兼容 OpenAI / Anthropic / Gemini 等主流协议），运行时原子校验互斥的 `{ query, group?, limit? }`（`limit` `1..20` 默认 `10`，支持 `"*"`）与 `{ names }`（`1..20` 个精确规范名，去重保序，任一不可用则整批报 `400 invalid-arguments` 且零部分准入）。
+  - `search_tools` 与 `search_skills` 共享同一确定性全量排序函数（ASCII 大小写无关、按空白去重拆词；完整 ID > 短名 > 前缀 > 名称词命中数 > 元数据词命中数 > 规范 ID 升序；`"*"` 严格按规范 ID 升序）后再分页并返回 `totalMatched`；仅区分大小写精确完整名或唯一短名可自动准入且置顶返回页。
+  - 经独立 `software-architect` 跨语言对抗审查与复审清零全部 `2 P1 / 2 P2` 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**：修复 TypeScript `search_tools` 执行期改为实时重算有效延迟池（与 Rust/Python/Go 齐平，拦截流式中途禁用组并即时发现 `discovery: 'always'` 异步到达组）、抽离 TypeScript `extractSearchToolsAdmitted` 与 Python `extract_search_tools_admitted` 共享提取器统一索引与回退路径、清理 Go/Python 空准入时的 `discovery` 冗余载荷，并归档 [2026-12-12-separate-discovery-and-admission](openspec/changes/archive/2026-12-12-separate-discovery-and-admission/proposal.md)。
+
 ## 1.2.0 — WatchStream 解耦、事件过滤、无损因果合并与两级有界配置（2026-12-09）
 
 本版本为 `1.x` 主版本下的兼容次版本（零破坏性变更，省略/零值行为与 `1.1.x` 100% 一致，沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，现有数据卷零迁移）：兼容升级 **`session-service@1.2.0`**（其余 11 项共同 Schema 维持不变），并将根规格基线与 TypeScript、Python、Rust、Go（含 `go/mcp`）四语言包同步对齐正式发布至 **`1.2.0`**（对齐标签 `v1.2.0`、`go/v1.2.0`、`go/mcp/v1.2.0`）：

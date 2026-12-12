@@ -46,6 +46,7 @@ import {
   loadTaskBoardGuidance,
 } from './messages.js';
 import { schedulingGuidance } from '../scheduler/scheduleProjection.js';
+import { buildDeferredToolCatalog } from './request.js';
 
 export type ResolvedInitialModelBinding = {
   readonly model: string;
@@ -196,7 +197,7 @@ export type AssembledCapabilities = {
   readonly tools: Map<string, ToolDefinition>;
   /** Ordered domain tool definitions that are currently active & admitted (`[Seg1, Seg3, Seg4]`). */
   readonly activeDomainTools: readonly ToolDefinition[];
-  /** Deferred tools still hidden pending `search_tools` admission. */
+  /** All eligible deferred tools, including previously admitted tools. */
   readonly deferredPool: readonly ToolDefinition[];
   /** Complete resolved 3-layer registered tool states (shared with `listTools` & pre-dispatch check). */
   readonly resolved: ResolvedConversationTools;
@@ -221,6 +222,7 @@ export type AssemblyInputs = {
   readonly overrides?: SessionOverridesPair;
   readonly workspaceInstructions?: string;
   readonly admittedDeferredTools: readonly string[];
+  readonly includeDeferredToolCatalog?: boolean;
   readonly hasCompactedHistory: boolean;
   /** Whether the active branch has at least one direct child `conversation:*` with `parentId === self` (including `closed`). */
   readonly hasAnyDescendants: boolean;
@@ -239,6 +241,7 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     overrides,
     workspaceInstructions,
     admittedDeferredTools,
+    includeDeferredToolCatalog = true,
     hasCompactedHistory,
     hasAnyDescendants,
     hasActiveBackgroundTasks = false,
@@ -259,7 +262,7 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     ...resolved.activeEagerDynamic,
     ...resolved.activeAdmittedDeferred,
   ];
-  const deferredPool = resolved.deferredPool;
+  const deferredPool = [...resolved.activeAdmittedDeferred, ...resolved.deferredPool];
 
   // Build Segment 2 (built-in system tools) in fixed constant order with co-located Layer 4a guidance.
   const systemTools: ToolDefinition[] = [];
@@ -271,13 +274,12 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     layer4aSections.push(loadSubmitOutputGuidance());
   }
 
-  // 2.2 Deferred tool discovery (`search_tools`): mounted when `discovery === 'always'` OR `deferredPool` non-empty
+  // 2.2 Deferred tool discovery shares the same eligible pool for disclosure and selection.
   const discoveryMode = profile.toolPool?.discovery ?? 'auto';
-  if (discoveryMode === 'always' || deferredPool.length > 0) {
+  const hasSearchTools = discoveryMode === 'always' || deferredPool.length > 0;
+  if (hasSearchTools) {
     systemTools.push(SEARCH_TOOLS_TOOL);
-    layer4aSections.push(
-      '<deferred_tools>\nAdditional domain tools are available via `search_tools({ query })`. Call `search_tools` first to inspect and admit them before calling them by name.\n</deferred_tools>',
-    );
+    if (includeDeferredToolCatalog) layer4aSections.push(buildDeferredToolCatalog(deferredPool, discoveryMode));
   }
 
   // 2.3 HITL `ask_user`
@@ -377,10 +379,8 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
   }
 
   // 2.8 `recall_context` and `read_artifact` (unified cross-language mounting predicate)
-  const hasSearchTools = discoveryMode === 'always' || deferredPool.length > 0;
   const shouldMountReadArtifact =
     activeDomainTools.length > 0
-    || deferredPool.length > 0
     || hasSearchTools
     || canCommunicate
     || hasLoadSkill

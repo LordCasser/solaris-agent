@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -599,7 +600,7 @@ func TestFormatToolChangesNoticeBoundsEscapingAndWholeGroups(t *testing.T) {
 		"Removed groups: mcp:old&amp;co [mcp]",
 		"Added tools: core_c&amp;new, gh_c",
 		"Removed tools: core_b&lt;old&gt;, gh_b",
-		"Use search_tools to discover and load deferred tools on demand.",
+		"Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names.",
 	} {
 		if !strings.Contains(notice, want) {
 			t.Fatalf("expected %q in notice:\n%s", want, notice)
@@ -1802,5 +1803,123 @@ func TestB_P1_32_RecallArgumentsValidationAndBuildVerbatimExcerpt(t *testing.T) 
 	// Unknown unit ID rejected with 404 recall-not-found.
 	if _, _, err := rtcontext.BuildVerbatimRecallExcerpt("u_1", "u_99", indexed, compView); !errors.IsCode(err, "recall-not-found") {
 		t.Fatalf("expected 404 recall-not-found, got %v", err)
+	}
+}
+
+func TestDeferredToolCatalogBoundAndAlwaysPrefix(t *testing.T) {
+	searchTool := tools.BuildSearchToolsTool()
+	if searchTool.Parameters["type"] != "object" || searchTool.Parameters["additionalProperties"] != false {
+		t.Fatalf("unexpected search_tools schema root: %#v", searchTool.Parameters)
+	}
+	for _, forbidden := range []string{"oneOf", "anyOf", "not"} {
+		if _, exists := searchTool.Parameters[forbidden]; exists {
+			t.Fatalf("search_tools schema must not include top-level %q for LLM provider compatibility", forbidden)
+		}
+	}
+
+	active := []*definitions.ToolDefinition{searchTool}
+	pool := []*definitions.ToolDefinition{
+		{Name: "tool_b", Group: "b", Description: "later description"},
+		{Name: "tool_a", Group: "a", Description: "describe <&>\n- [fake] bad", UsagePrompt: "hidden prompt"},
+	}
+	input := rtcontext.SystemPromptInput{
+		Profile:               &definitions.ProfileDefinition{},
+		ActiveTools:           active,
+		HasSearchTools:        true,
+		EffectiveDeferredPool: pool,
+	}
+	inline := rtcontext.AssembleSystemPrompt(input)
+	a := strings.Index(inline, "- [a] tool_a: describe &lt;&amp;&gt; - [fake] bad")
+	b := strings.Index(inline, "- [b] tool_b: later description")
+	if a < 0 || b < a || strings.Contains(inline, "hidden prompt") || strings.Contains(inline, "\n- [fake]") || !strings.Contains(inline, `<deferred_tools mode="inline" total="2">`) {
+		t.Fatalf("unexpected inline catalog: %s", inline)
+	}
+
+	// One verbose tool description (6 KiB+) is bounded to 256 UTF-8 bytes and stays inline.
+	long := strings.Repeat("界", 2_048)
+	input.EffectiveDeferredPool = []*definitions.ToolDefinition{
+		{Name: "verbose_tool", Group: "b", Description: long},
+		{Name: "other", Group: "a", Description: "other"},
+		{Name: "second", Group: "b", Description: "second"},
+	}
+	inlineVerbose := rtcontext.AssembleSystemPrompt(input)
+	if !strings.Contains(inlineVerbose, `<deferred_tools mode="inline" total="3">`) || !strings.Contains(inlineVerbose, "verbose_tool") {
+		t.Fatalf("single verbose tool should stay inline after 256B truncation: %s", inlineVerbose)
+	}
+
+	// Thirty tools with 256B descriptions overflow 6144 bytes and degrade to sorted group counts.
+	oversized := make([]*definitions.ToolDefinition, 30)
+	for i := range oversized {
+		group := "b"
+		if i%3 == 0 {
+			group = "a"
+		}
+		oversized[i] = &definitions.ToolDefinition{
+			Name:        fmt.Sprintf("hidden_by_size_%02d", i),
+			Group:       group,
+			Description: strings.Repeat("d", 256),
+		}
+	}
+	input.EffectiveDeferredPool = oversized
+	summary := rtcontext.AssembleSystemPrompt(input)
+	if !strings.Contains(summary, "<deferred_tools mode=\"search\" total=\"30\">\nGroups: a (10), b (20)") || strings.Contains(summary, "hidden_by_size") {
+		t.Fatalf("unexpected group counts: %s", summary)
+	}
+
+	largePool := make([]*definitions.ToolDefinition, 1_000)
+	for i := range largePool {
+		largePool[i] = &definitions.ToolDefinition{Name: "tool", Group: fmt.Sprintf("group-%04d", i), Description: "item"}
+	}
+	input.EffectiveDeferredPool = largePool
+	overflow := rtcontext.AssembleSystemPrompt(input)
+	start := strings.Index(overflow, "<deferred_tools ")
+	stop := strings.Index(overflow, "</deferred_tools>")
+	if start < 0 || stop < start || stop+len("</deferred_tools>")-start > 6_144 ||
+		!strings.Contains(overflow, "... and ") || !strings.Contains(overflow, " more") || !strings.Contains(overflow, `total="1000"`) {
+		t.Fatalf("group summary not bounded or missing the total/omission: %s", overflow)
+	}
+
+	input.Profile.ToolPool = &definitions.ToolPoolConfig{Discovery: definitions.ToolDiscoveryAlways}
+	before := rtcontext.AssembleSystemPrompt(input)
+	input.EffectiveDeferredPool = nil
+	after := rtcontext.AssembleSystemPrompt(input)
+	if before != after || !strings.Contains(after, "<deferred_tools>") {
+		t.Fatal("always discovery prompt must be constant when the pool changes")
+	}
+}
+
+func TestDeferredCatalogIncludedInRequestBudget(t *testing.T) {
+	snap, profile, _ := testSurfaceAndProfiles(t)
+	search := tools.BuildSearchToolsTool()
+	deferred := &definitions.ToolDefinition{Name: "available_tool", Description: "Short description"}
+	eval := surface.ToolPoolEvalResult{
+		Tools: []*definitions.ToolDefinition{search}, HasSearchTools: true,
+		EffectiveDeferredPool: []*definitions.ToolDefinition{deferred},
+	}
+	input := rtcontext.AssembleRequestInput{
+		Snapshot: snap, Profile: profile,
+		ModelKey: "acme/multi-effort", ToolEval: &eval,
+	}
+	req, short, err := rtcontext.AssembleModelRequest(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(req.System, "Short description") {
+		t.Fatal("sampling request omitted the disclosed catalog")
+	}
+	eval.EffectiveDeferredPool = []*definitions.ToolDefinition{
+		{Name: deferred.Name, Description: strings.Repeat("Available description. ", 200)},
+	}
+	req, long, err := rtcontext.AssembleModelRequest(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	estimated, err := estimate.EstimateInputTokens(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if long.RawEstimate <= short.RawEstimate || long.RawEstimate != estimated || len(req.Tools) != 1 ||
+		req.Tools[0].Name != "search_tools" {
+		t.Fatalf("catalog sizing mismatch: short=%d long=%d estimated=%d tools=%v", short.RawEstimate, long.RawEstimate, estimated, req.Tools)
 	}
 }

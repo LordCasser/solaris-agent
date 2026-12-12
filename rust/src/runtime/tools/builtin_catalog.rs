@@ -82,13 +82,16 @@ pub(crate) fn build_recall_context_tool() -> ToolDefinition {
 pub(crate) fn build_search_tools_tool() -> ToolDefinition {
     builtin_stub(
         "search_tools",
-        "Search deferred domain tools available on this conversation and activate matching ones.",
+        "Discover deferred domain tools with {query, group?, limit?}, or admit tools by exact canonical name with {names}. A case-sensitive full name or an unambiguous exact short name also admits one tool. Admitted tools expose their schemas and usage prompts in the next model request; call active tools directly.",
         json!({
             "type": "object",
-            "required": ["query"],
+            "additionalProperties": false,
             "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                "query": {"type": "string", "minLength": 1, "description": "Keywords, exact tool name, or * to list. Omit when using names."},
+                "group": {"type": "string", "minLength": 1, "description": "Exact group ID filter (valid with query only)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum discovery results to return (1-20, default 10; valid with query only)."},
+                "names": {"type": "array", "items": {"type": "string", "minLength": 1},
+                          "minItems": 1, "maxItems": 20, "description": "Exact canonical deferred tool names to admit in order. Do not combine with query, group, or limit."},
             }
         }),
         "search-tools",

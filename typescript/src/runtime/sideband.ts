@@ -294,7 +294,7 @@ export type SidebandPort = {
   readonly streamIdleTimeoutMs?: number;
   readonly modelRetry?: ModelRetryOptions;
   readonly headroomTokens?: number;
-  captureSnapshot(): SidebandSnapshot;
+  captureSnapshot(includeDeferredToolCatalog?: boolean): SidebandSnapshot;
   resolveModel(
     overrideModel?: string,
     overrideMaxOutputTokens?: number,
@@ -396,7 +396,7 @@ export async function runConversationSideband<TOutput = string>(
 
   port.onSidebandStart(runId);
   try {
-    const snapshot = internal?.snapshotOverride ?? port.captureSnapshot();
+    const snapshot = internal?.snapshotOverride ?? port.captureSnapshot(toolsMode !== 'disabled');
     const promptText = typeof spec.directivePrompt === 'function'
       ? spec.directivePrompt(snapshot)
       : spec.directivePrompt;

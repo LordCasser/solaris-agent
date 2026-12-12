@@ -23,11 +23,11 @@ const betaDeferredTool = defineTool({
 test('Layer 4a omits disabled capabilities completely; Layer 4b mounts usagePrompt only for active admitted tools', async t => {
   const dataDir = tempDataDir(t, 'solaris-l1-prompts-');
   const protocol = new MockProtocol([
-    // Step 1: discover beta_secret_report via search_tools
+    // Step 1: select beta_secret_report via search_tools
     {
       text: '',
       stop: 'tools',
-      toolCalls: [{ id: 's1', name: 'search_tools', arguments: '{"query":"beta"}' }],
+      toolCalls: [{ id: 's1', name: 'search_tools', arguments: '{"query":"beta_secret_report"}' }],
     },
     // Step 2: now call beta_secret_report
     {

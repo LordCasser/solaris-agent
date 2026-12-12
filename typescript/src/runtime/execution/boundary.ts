@@ -227,6 +227,7 @@ export function assembleDriverCapabilities(
   ctx: DriverExecutionContext,
   conv?: ConversationRecord,
   surfaceOverride?: HostSurfaceSnapshot,
+  includeDeferredToolCatalog = true,
 ): AssembledCapabilities {
   const record = conv ?? ctx.host.getConversation(ctx.host.conversationId);
   if (record === undefined) {
@@ -247,6 +248,7 @@ export function assembleDriverCapabilities(
     overrides: ctx.host.getOverrides(),
     workspaceInstructions: surface.workspaceInstructions,
     admittedDeferredTools: admittedOrdered,
+    includeDeferredToolCatalog,
     hasCompactedHistory: activeView !== null,
     hasAnyDescendants: ctx.host.hasAnyDescendants(),
     hasActiveBackgroundTasks: ctx.host.backgroundTasks.hasActiveForConversation(ctx.host.conversationId),
@@ -257,12 +259,15 @@ export function assembleDriverCapabilities(
 }
 
 /** Capture a non-blocking Stage 1 SidebandSnapshot with exact KV Prefix & closed ContextUnits. */
-export function captureDriverSidebandSnapshot(ctx: DriverExecutionContext): SidebandSnapshot {
+export function captureDriverSidebandSnapshot(
+  ctx: DriverExecutionContext,
+  includeDeferredToolCatalog?: boolean,
+): SidebandSnapshot {
   const conv = ctx.host.getConversation(ctx.host.conversationId);
   if (conv === undefined) {
     throw new ServiceError('conversation-not-found', 404, { conversationId: ctx.host.conversationId });
   }
-  const caps = ctx.assembleCapabilities(conv);
+  const caps = assembleDriverCapabilities(ctx, conv, undefined, includeDeferredToolCatalog);
   const activeView = ctx.host.getActiveCompactionView(conv.conversationId);
   const rawMessages = loadActiveWindowMessages(ctx.host.records, conv.conversationId, activeView);
   const maxClosedIndex = latestClosedMessageIndex(ctx.host.records, conv.conversationId, rawMessages);

@@ -529,7 +529,7 @@ def test_layer_4a_4b_prompt_gating_and_deferred_tool_discovery(tmp_path: Path):
             deferred_tools=["secret_tool"],
         )
         proto = MockProtocol([
-            {"text": "", "stop": "tools", "toolCalls": [{"id": "d1", "name": "search_tools", "arguments": json.dumps({"query": "secret"})}]},
+            {"text": "", "stop": "tools", "toolCalls": [{"id": "d1", "name": "search_tools", "arguments": json.dumps({"query": "secret_tool"})}]},
             {"text": "found it", "stop": "stop"},
         ])
         srv = create_agent_server(

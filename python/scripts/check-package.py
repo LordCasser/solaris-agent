@@ -186,6 +186,7 @@ async def main():
             instructions="Consumer check",
             models={"default": "prov/fast"},
             tools=["echo"],
+            deferred_tools=["echo"],
             completion={
                 "mode": "strict",
                 "outputSchema": {"type": "object", "required": ["result"], "properties": {"result": {"type": "string"}}},
@@ -202,6 +203,12 @@ async def main():
             providers=[PROV],
             registered_tools=[echo],
             protocol=OfflineProto([
+                {"stop": "tools", "toolCalls": [{
+                    "id": "discover", "name": "search_tools", "arguments": json.dumps({"query": "ech"})
+                }]},
+                {"stop": "tools", "toolCalls": [{
+                    "id": "admit", "name": "search_tools", "arguments": json.dumps({"names": ["echo"]})
+                }]},
                 {"text": "", "stop": "tools", "toolCalls": [{"id": "e1", "name": "echo", "arguments": json.dumps({"v": "hi"})}]},
                 {"text": "", "stop": "tools", "toolCalls": [{"id": "a1", "name": "ask_user", "arguments": json.dumps({"question": "ok?"})}]},
                 {"text": "", "stop": "tools", "toolCalls": [{"id": "s1", "name": "submit_turn_output", "arguments": json.dumps({"result": "PASS"})}]},
@@ -224,6 +231,14 @@ async def main():
             await sess.when_idle(timeout_s=5.0)
             assert sess.turns("main")[-1]["output"] == {"result": "PASS"}
             assert sess.task_board()["rev"] == 1
+            facts = {fact["callId"]: fact["callRef"] for fact in sess.tool_facts()}
+            assert sess.tool_value(facts["discover"]) == {
+                "tools": [{"name": "echo", "description": "Echo", "group": "default", "kind": "custom"}],
+                "admitted": [],
+                "totalMatched": 1,
+            }
+            assert sess.tool_value(facts["admit"])["admitted"] == ["echo"]
+            assert sess.tool_value(facts["e1"])["echoed"] == "hi"
             pr = await sess.conversations.foreground().probe(prompt="status?")
             assert pr["text"] == "probe-ok"
 
@@ -240,6 +255,7 @@ async def main():
 
             reopened = await srv.open_session("pkg-s1")
             assert reopened.turns("main")[-1]["output"] == {"result": "PASS"}
+            assert next(tool for tool in reopened.list_tools() if tool["name"] == "echo")["admitted"]
             await reopened.close()
         finally:
             await srv.close()
@@ -291,7 +307,7 @@ async def main():
         # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity, context-aware output limits, conversation_terminate, conversation_configure,
         # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0, Pre-1.0 API Freeze
-        assert __version__ == "1.2.0"
+        assert __version__ == "1.3.0"
         assert REASONING_EFFORTS == ("none", "minimal", "low", "medium", "high", "xhigh", "max")
         assert "conversation_terminate" in RESERVED_TOOL_NAMES
         assert "conversation_close" not in RESERVED_TOOL_NAMES

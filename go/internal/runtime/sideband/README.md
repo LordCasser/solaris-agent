@@ -14,6 +14,8 @@
   - `CommitCompactionView(view)`：校验参数并缓冲至 Stage 3c，提交时校验分支连续性、单调 `CoveredThroughSeq` 与非关闭态，原子写入 `conv:<cid>:compaction:<viewId>` 与 `conversation:<cid>.activeCompactionViewId`，无锁保留并发新增尾部消息，关闭中或过期候选静默跳过。
   - `SetConversationMeta(patch)`：校验并缓冲 `<= 16_384 B` 顶层 Merge-Patch，Stage 3c 原子合并至 `conversation:<cid>.metadata`（顶层 `null` 删键、嵌套 `null` 保留、空对象省略），关闭中/已关闭目标静默跳过。
 
+- `toolsMode: "inherit"` 复用主推理的延迟工具目录，`"disabled"` 省略延迟工具目录和搜索指引。
+
 ## 文件说明
 
 | 文件 | 功能说明 |

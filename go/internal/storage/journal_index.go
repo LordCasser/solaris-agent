@@ -610,17 +610,6 @@ func extractSearchToolsAdmitted(callObj map[string]any) []string {
 					}
 					return out
 				}
-				if arr, ok := obj["tools"].([]any); ok {
-					var out []string
-					for _, item := range arr {
-						if tm, ok := item.(map[string]any); ok {
-							if s, ok := tm["name"].(string); ok {
-								out = append(out, s)
-							}
-						}
-					}
-					return out
-				}
 			}
 		}
 	}

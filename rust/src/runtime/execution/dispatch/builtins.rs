@@ -530,16 +530,9 @@ impl ConversationTurnDriver {
                 )
             }
             "search-tools" => {
-                let query = raw_parsed["query"]
-                    .as_str()
-                    .ok_or_else(|| Error::new("invalid-arguments", 400))?
-                    .trim()
-                    .to_ascii_lowercase();
-                let tokens: Vec<&str> = query.split_whitespace().collect();
-                let limit = raw_parsed["limit"].as_u64().unwrap_or(10) as usize;
-                let res = self.core.with_state(|st| -> Result<Value> {
+                let pool = self.core.with_state(|st| {
                     let Some(conv) = st.get_conversation(&self.cid) else {
-                        return Ok(json!({"tools": [], "admitted": []}));
+                        return Ok(Vec::new());
                     };
                     let eff_surface = EffectiveSurface::pinned(
                         Arc::clone(pinned_core),
@@ -561,32 +554,9 @@ impl ConversationTurnDriver {
                         has_comp,
                         has_bg,
                     );
-                    let mut matches = Vec::new();
-                    let mut admitted = Vec::new();
-                    for tdef in &assembled.effective_deferred_pool {
-                        let hay = format!(
-                            "{} {} {} {}",
-                            tdef.name,
-                            tdef.description,
-                            tdef.effective_group(),
-                            tdef.effective_kind()
-                        )
-                        .to_ascii_lowercase();
-                        if tokens.is_empty() || tokens.iter().any(|tok| hay.contains(tok)) {
-                            matches.push(json!({
-                                "name": tdef.name,
-                                "description": tdef.description,
-                                "group": tdef.effective_group(),
-                                "kind": tdef.effective_kind(),
-                            }));
-                            admitted.push(tdef.name.clone());
-                        }
-                        if matches.len() >= limit {
-                            break;
-                        }
-                    }
-                    Ok(json!({"tools": matches, "admitted": admitted}))
+                    Ok(assembled.effective_deferred_pool)
                 })?;
+                let res = crate::surface::discovery::search_tools(&pool, raw_parsed)?;
                 Ok((res.to_string(), json!({"value": res}), None))
             }
             "skill-search" => {

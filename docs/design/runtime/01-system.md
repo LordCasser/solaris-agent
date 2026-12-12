@@ -78,7 +78,7 @@ SDK 将全部工具统一归属单一工具抽象，明确划分为 SDK 内置�
 | `background_task` | `ImmediateControl` / `SuspendWait` | 开启长驻后台任务或装配 `kind: 'service'` 常驻工具时按需挂载 | 查询、取消、解绑（`detach`）或显式等待（`wait`）后台任务；未知任务报 `404 background-task-not-found` |
 | `read_artifact` | `ExclusiveSerial` | 启用附件续读（含接收交接 `artifactRefs` 的无领域工具受委派对话自动挂载） | 按 UTF-8 安全字节范围分页精读本对话或同树交接的大体积原始产物 |
 | `recall_context` | `ExclusiveSerial` | 启用压缩历史精读召回 | 检索并精读当前分支上已被压缩折叠的历史闭合单元（发前执行窗口预算预检） |
-| `search_tools` | `ImmediateControl` | 存在未准入延迟工具或 `toolPool.discovery === 'always'` | 搜索并按需准入延迟工具（`delivery: 'deferred'`），准入序由 Journal `commitSeq` 确定性推导 |
+| `search_tools` | `ImmediateControl` | 有效延迟工具池非空或 `toolPool.discovery === 'always'` | 对当前会话中有效的延迟工具检索并排序。仅显式选择和精确命中触发准入，顺序从 Journal 的 `commitSeq` 推导。 |
 | `search_skills` / `load_skill` | `ImmediateControl` | `Profile.knowledge` 存在按需技能 | 在 Turn-Start 锁定的内存 `HostSurfaceSnapshot.skills` 中检索并加载 `SKILL.md` 正文（保 KV Cache） |
 
 ### 1.4.2 Schema v7 原生一等公民运行事件（`role: "event"`）

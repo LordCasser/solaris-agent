@@ -26,6 +26,8 @@ import {
   resolveExecutionBindingOrThrow,
 } from '../../surface/bindingFallback.js';
 import { onDemandSkillEntriesFor, resolveProfileAllowedSkillIds } from '../../surface/skills.js';
+import { toolFingerprint } from '../../surface/snapshot.js';
+import { deriveAdmittedDeferredTools, resolveConversationToolStates } from '../../surface/toolPool.js';
 import { parseAskArguments, runConversationAsk } from '../collaboration/ask.js';
 import { parseCancelArguments, runConversationCancel } from '../collaboration/cancel.js';
 import { parseConfigureToolArguments, runConversationConfigure } from '../collaboration/configure.js';
@@ -709,16 +711,34 @@ export async function executeBuiltinTool(
   };
 
   if (role === 'search-tools') {
-    const { query } = parseSearchToolsArguments(rawParsed);
-    const matches = searchDeferredTools(query, capabilities.deferredPool);
-    const value = { query, matches: matches.map(m => ({ name: m.name, description: m.description })) };
+    const args = parseSearchToolsArguments(rawParsed);
+    const conv = ctx.host.getConversation(cid);
+    const liveResolved = conv === undefined
+      ? undefined
+      : resolveConversationToolStates({
+          conversation: conv,
+          profile,
+          surface,
+          overrides: ctx.host.getOverrides(),
+          admittedOrdered: deriveAdmittedDeferredTools(ctx.host.records, cid, ctx.host.firstCommitSeq),
+        });
+    const liveDeferredPool = liveResolved === undefined
+      ? []
+      : [...liveResolved.activeAdmittedDeferred, ...liveResolved.deferredPool];
+    const value = searchDeferredTools(args, liveDeferredPool);
+    // The existing journal field carries admission only. Discovery hits never enter its candidates.
     return {
       content: JSON.stringify(value),
       evidence: { value },
-      discovery: {
-        requestRef: requestId,
-        candidates: matches.map(m => ({ name: m.name, fingerprint: m.fingerprint })),
-      },
+      ...(value.admitted.length === 0 ? {} : {
+        discovery: {
+          requestRef: requestId,
+          candidates: value.admitted.map(name => ({
+            name,
+            fingerprint: toolFingerprint(liveResolved!.byName.get(name)!.tool),
+          })),
+        },
+      }),
     };
   }
 

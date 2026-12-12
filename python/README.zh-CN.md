@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（Python 导入名 `solaris_agent`，`1.2.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
+`solaris-agent`（Python 导入名 `solaris_agent`，`1.3.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
 
 业务应用通过 `solaris_agent` 公开根入口装配声明式 `Profile`、模型目录、领域工具与宿主回调，即可在进程内自由组合单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不内置 Web 框架或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，Python 原生实现约束见 [python/openspec/](openspec/README.md)。
 
@@ -32,6 +32,16 @@ uv lock --check
 
 - `pytest -q tests`：运行单元、集成、6 层 AST DAG 守卫、L1 零 I/O 守卫与真实子进程 `SIGKILL` 崩溃恢复测试。
 - `scripts/check-package.py`：在隔离临时目录构建 wheel 并安装到干净虚拟环境，仅通过 `solaris_agent` 公开根入口执行端到端消费校验、目录隔离验证与冻结负向断言（`--mcp` 同步验证可选 MCP 扩展）。
+
+---
+
+## 延迟工具与技能（`tool-conversations@1.3.0`）
+
+`tool_pool.discovery` 设为 `"auto"` 时，运行时投影当前可发现的有界延迟工具目录（单条描述折叠换行并截断至 256 UTF-8 字节，总目录超过 6,144 UTF-8 字节时降级为有界分组计数）。`"always"` 模式会从首轮起挂载 `search_tools` 和恒定引导，包括工具尚在连接的阶段。
+
+`search_tools` 使用兼容主流 LLM Provider 的平铺对象 Schema：用 `search_tools({ query, group?, limit? })` 查看全量排序结果及分页前的 `totalMatched`；区分大小写的完整名称或筛选范围内唯一的 MCP 短名也会自动准入该工具；用 `search_tools({ names })` 按给定顺序原子选择一批完整名称。回执的 `admitted` 数组记录本次选择，已准入的工具 Schema 会在后续请求中挂载。`search_skills` 在分页前为允许的按需技能采用同一规则排序，返回供 `load_skill` 使用的 ID。
+
+详见[工具发现与准入变更](../openspec/changes/archive/2026-12-12-separate-discovery-and-admission/design.md)。
 
 ---
 

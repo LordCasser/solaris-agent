@@ -182,12 +182,6 @@ pub(crate) fn extract_search_tools_admitted(call_val: &Value) -> Vec<String> {
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect();
         }
-        if let Some(arr) = parsed.get("tools").and_then(Value::as_array) {
-            return arr
-                .iter()
-                .filter_map(|v| v["name"].as_str().map(str::to_owned))
-                .collect();
-        }
     }
     Vec::new()
 }

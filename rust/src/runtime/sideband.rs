@@ -509,7 +509,7 @@ pub(crate) async fn run_sideband(
         let target_closed = st.is_conv_record_closed_or_closing(conversation_id, &conv);
         let sess_ov = st.session_overrides();
         let has_bg = core.background_tasks().has_active_for_conversation(conversation_id);
-        let assembled = evaluate_conversation_tools(
+        let mut assembled = evaluate_conversation_tools(
             &eff_surface,
             profile,
             &conv,
@@ -530,8 +530,9 @@ pub(crate) async fn run_sideband(
             Some(profile),
             eff_surface.skills(),
         );
-        // Prefix parity for `Inherit`; `Disabled` sideband omits extra skill search catalog text.
+        // A tools-disabled sideband has no discovery entry points.
         let catalog_text = if opts.tools_mode == SidebandToolsMode::Disabled {
+            assembled.has_search_tools = false;
             None
         } else {
             evaluate_skill_disclosure(Some(profile), &loaded_skill_ids, eff_surface.skills())
@@ -541,17 +542,9 @@ pub(crate) async fn run_sideband(
             profile,
             eff_surface.workspace_instructions(),
             active_binding,
-            &assembled.tools,
+            &assembled,
             &loaded_skills,
             catalog_text.as_deref(),
-            assembled.can_spawn,
-            assembled.can_configure,
-            assembled.can_manage_children,
-            assembled.can_comm,
-            assembled.has_submit_output,
-            assembled.has_ask_user,
-            assembled.has_search_tools,
-            assembled.scheduling_limit,
         );
 
         let response_format = opts.output_schema.as_ref().map(|schema| {

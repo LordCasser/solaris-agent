@@ -17,6 +17,7 @@ from ..definitions.tool import (
 from ..errors import ServiceError
 from ..records import timeline
 from ..records.conversation import load_conversation_messages
+from ..records.summary import extract_search_tools_admitted
 from .snapshot import HostSurfaceSnapshot
 
 MAX_TOOL_CHANGES_BYTES = 2048
@@ -363,16 +364,7 @@ def derive_admitted_deferred_tools(
             or val.get("status") != "succeeded"
         ):
             continue
-        names = []
-        disc = val.get("discovery")
-        if isinstance(disc, dict) and isinstance(disc.get("admitted"), list):
-            names = [n for n in disc["admitted"] if isinstance(n, str)]
-        else:
-            ev = val.get("evidence")
-            if isinstance(ev, dict) and isinstance(ev.get("value"), dict):
-                raw_adm = ev["value"].get("admitted")
-                if isinstance(raw_adm, list):
-                    names = [n for n in raw_adm if isinstance(n, str)]
+        names = extract_search_tools_admitted(val)
         if not names:
             continue
 
@@ -876,7 +868,8 @@ def compute_tool_changes_notice(
         return None
 
     hint_line = (
-        "Use search_tools to discover and load deferred tools on demand."
+        "Use search_tools({ query, group?, limit? }) to discover deferred tools, "
+        "or search_tools({ names }) to admit exact canonical names."
         if has_search_tools
         else None
     )

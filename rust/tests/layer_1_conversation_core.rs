@@ -258,17 +258,36 @@ async fn layer_1_deferred_tools_skills_read_artifact_and_rewind_cas() {
             if !non_sys.contains("search_tools") {
                 assert!(!tools.contains(&"secret_calc"));
                 assert!(tools.contains(&"search_tools"));
+                let prompt = msgs[0]["content"].as_str().unwrap();
+                assert!(prompt.contains("secret_calc: Deferred calculator"));
                 return Ok(tool_reply(vec![
                     json!({"id": "st1", "name": "search_tools", "arguments": "{\"query\":\"calculator\"}"}),
                     json!({"id": "ls1", "name": "load_skill", "arguments": "{\"id\":\"alpha\"}"}),
                     json!({"id": "bo1", "name": "big_out", "arguments": "{}"}),
                 ]));
             }
-            // After search_tools & load_skill, secret_calc is now mounted & Alpha Skill is returned in the KV-cache-safe tool receipt (NOT mutated into system prompt)!
+            if !non_sys.contains("select_calc") {
+                assert!(
+                    !tools.contains(&"secret_calc"),
+                    "a description hit cannot admit"
+                );
+                let page = msgs
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .filter_map(|m| serde_json::from_str::<Value>(m["content"].as_str()?).ok())
+                    .find(|v| v.get("admitted").is_some())
+                    .unwrap();
+                assert_eq!(page["tools"][0]["name"], "secret_calc");
+                assert_eq!(page["admitted"], json!([]));
+                return Ok(tool_reply(vec![json!({
+                    "id": "select_calc", "name":"search_tools", "arguments": {"names":["secret_calc", "secret_calc"]}
+                })]));
+            }
+            // Only explicit selection mounts the schema. Skill bodies stay in the tool receipt.
             assert!(tools.contains(&"secret_calc"));
             assert!(non_sys.contains("Alpha Skill"));
             assert!(!msgs[0]["content"].as_str().unwrap().contains("Alpha Skill"));
-            if !non_sys.contains("secret_calc") {
+            if !non_sys.contains("sc1") {
                 return Ok(tool_reply(vec![
                     json!({"id": "sc1", "name": "secret_calc", "arguments": "{}"}),
                 ]));
@@ -350,5 +369,162 @@ async fn layer_1_deferred_tools_skills_read_artifact_and_rewind_cas() {
     assert!(sess.messages(Some("main")).unwrap().is_empty());
 
     sess.close().await;
+    srv.close().await;
+}
+
+#[tokio::test]
+async fn discovery_scopes_before_ranking_and_commits_only_explicit_selections() {
+    use solaris_agent::{SkillDisclosureMode, ToolGroupUpdate, ToolPoolConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = ProfileOptions::new("main", "Search", "prov/fast");
+    profile.tool_pool = Some(ToolPoolConfig::dynamic(vec!["mcp:*".into()]));
+    let mut knowledge = KnowledgeOptions::new();
+    knowledge.allowed_skills = vec!["*".into()];
+    knowledge.disclosure = SkillDisclosureMode::SearchOnly;
+    profile.knowledge = Some(knowledge);
+    let mut opts = AgentServerOptions::new(
+        dir.path(),
+        vec![define_profile(profile).unwrap()],
+        vec![default_provider()],
+    );
+    let tool = |name: &str, description: &str| {
+        define_tool(ToolOptions::new(
+            name,
+            description,
+            json!({"type": "object"}),
+            Arc::new(|_, _| panic!("discovery must not execute tools")),
+        ))
+        .unwrap()
+    };
+    for group in ["docs", "notes", "disabled"] {
+        let id = format!("mcp__{group}__open");
+        let tools = vec![
+            tool(&id, "Open a note"),
+            tool(&format!("{id}_file"), "Open a file"),
+        ];
+        opts.tool_groups.insert(
+            format!("mcp:{group}"),
+            ToolGroupUpdate::new(tools).with_enabled(group != "disabled"),
+        );
+    }
+    let mut long_tools = vec![tool(
+        "mcp__long__text",
+        &format!("{}tail", "中".repeat(2100)),
+    )];
+    for idx in 0..26 {
+        long_tools.push(tool(
+            &format!("mcp__long__bulk_{idx:02}"),
+            &"d".repeat(240),
+        ));
+    }
+    opts.tool_groups
+        .insert("mcp:long".into(), ToolGroupUpdate::new(long_tools));
+    opts.skills = (0..17)
+        .map(|n| format!("a{n}-notes"))
+        .chain(std::iter::once("notes".into()))
+        .map(|id| SkillDefinition::new(id, "Documents", "Instructions"))
+        .collect();
+
+    let proto = MockProtocol::from_fn(|req| {
+        let messages = req["payload"]["messages"].as_array().unwrap();
+        let tools: Vec<_> = req["payload"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .filter(|name| name.starts_with("mcp__"))
+            .collect();
+        let prompt = messages[0]["content"].as_str().unwrap();
+        assert!(prompt.contains("<deferred_tools mode=\"search\" total=\"31\">"));
+        assert!(
+            prompt.contains("mcp:docs (2)")
+                && prompt.contains("mcp:long (27)")
+                && !prompt.contains("disabled__open")
+        );
+        assert!(!prompt.contains("Open a note"));
+        let results: std::collections::HashMap<_, Value> = messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| {
+                (
+                    m["callId"].as_str().unwrap(),
+                    serde_json::from_str(m["content"].as_str().unwrap()).unwrap(),
+                )
+            })
+            .collect();
+        if results.is_empty() {
+            assert!(tools.is_empty());
+            return Ok(tool_reply(vec![
+                json!({"id":"amb","name":"search_tools","arguments":{"query":"open","limit":1}}),
+                json!({"id":"desc","name":"search_tools","arguments":{"query":"tail"}}),
+                json!({"id":"invalid","name":"search_tools","arguments":{"names":["mcp__docs__open_file","mcp__disabled__open"]}}),
+                json!({"id":"mixed","name":"search_tools","arguments":{"query":"open","names":["mcp__docs__open"]}}),
+                json!({"id":"skill","name":"search_skills","arguments":{"query":"notes"}}),
+            ]));
+        }
+        if !results.contains_key("scoped") {
+            assert!(tools.is_empty());
+            assert_eq!(results["amb"]["totalMatched"], 4);
+            assert_eq!(results["amb"]["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(results["amb"]["admitted"], json!([]));
+            assert_eq!(
+                results["desc"]["tools"][0]["description"]
+                    .as_str()
+                    .unwrap()
+                    .len(),
+                255
+            );
+            assert_eq!(results["desc"]["admitted"], json!([]));
+            for id in ["mixed", "invalid"] {
+                assert_eq!(results[id]["error"]["code"], "invalid-arguments");
+            }
+            assert_eq!(results["skill"]["totalMatched"], 18);
+            assert_eq!(results["skill"]["matches"][0]["id"], "notes");
+            return Ok(tool_reply(vec![
+                json!({"id":"scoped","name":"search_tools","arguments":{"group":"mcp:notes","query":"open","limit":1}}),
+                json!({"id":"batch","name":"search_tools","arguments":{"names":["mcp__docs__open_file","mcp__docs__open","mcp__docs__open_file"]}}),
+            ]));
+        }
+        assert_eq!(results["scoped"]["admitted"], json!(["mcp__notes__open"]));
+        assert_eq!(
+            results["batch"]["admitted"],
+            json!(["mcp__docs__open_file", "mcp__docs__open"])
+        );
+        assert_eq!(
+            tools,
+            [
+                "mcp__notes__open",
+                "mcp__docs__open_file",
+                "mcp__docs__open"
+            ]
+        );
+        Ok(text_reply("checked"))
+    });
+    opts.protocol = Some(proto);
+    let srv = create_agent_server(opts).unwrap();
+    let mut create = CreateSessionOptions::new("main");
+    create.session_id = Some("discovery".into());
+    let session = srv.create_session(create).await.unwrap();
+    session.submit("find", None, None).await.unwrap();
+    session
+        .when_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(
+        session.turns(Some("main")).unwrap().last().unwrap()["output"],
+        "checked"
+    );
+    session.close().await;
+    let reopened = srv.open_session("discovery").await.unwrap();
+    reopened.submit("verify", None, None).await.unwrap();
+    reopened
+        .when_idle(Some(Duration::from_secs(5)))
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.turns(Some("main")).unwrap().last().unwrap()["output"],
+        "checked"
+    );
     srv.close().await;
 }

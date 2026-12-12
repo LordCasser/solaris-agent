@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（TypeScript，`1.2.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
+`solaris-agent`（TypeScript，`1.3.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
 
 宿主通过包根入口声明模型目录、领域工具、`Agent Skills` 与 `Profile` 策略，即可在进程内自由装配单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不捆绑 HTTP 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，TypeScript 原生约束见 [typescript/openspec/](openspec/README.md)。
 
@@ -95,6 +95,10 @@ try {
 - **Schema v7 与 Layers 1–5 运行时**：追加式 `SESSION_SCHEMA_VERSION = 7` + `implementationHash` v7，配合派生密集索引 `INDEX_VERSION = 7`（`journal-dense-v7`）实现 `O(working_set)` 冷开。涵盖 12 类原生 `role: 'event'`、`SidebandCommit.recordEvent`、8 个内置协作工具（`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`）、与监督树解耦的 `delegation:<callRef>` 等待、五车道 `ToolScheduler`、内存实时 `SkillLoader`（`agentskills.io`）、闭合单元选择性压缩（`recall_context` / `read_artifact`）、持久化 HITL `session.interactions`、解耦式有界 `WatchStream`（`session-service@1.2.0`：L5.0 `WatchHub`、19 判别值 `WATCH_EVENT_TYPES` 与互斥 `includeTypes`/`excludeTypes` 过滤、可选无损按对话流因果屏障 `coalesceDeltas`、`AgentServerOptions.watch` 与单订阅 `WatchOptions` 两级有界队列配置及 `ConversationHandle.watch`）、`usage-statistics@1.0.0` 及无锁只读 `inspectSession`。
 
 ---
+
+### 延迟工具与技能发现（`tool-conversations@1.3.0`）
+
+`auto` 模式在主请求展示当前可见的有界延迟工具目录（单条描述折叠换行并截断至 256 UTF-8 字节），总目录超过 6,144 UTF-8 字节时降级为有界分组计数。异步装配工具组时，可用 `toolPool.discovery: 'always'` 保持搜索指引恒定。`search_tools` 采用兼容主流 LLM Provider 的平铺对象 Schema：`search_tools({ query, group?, limit? })` 支持按精确组 ID 筛选并先全量排序再分页返回最多 20 条及 `totalMatched`；仅区分大小写的完整名或唯一 MCP 短名可自动准入；也可用 `search_tools({ names: [...] })` 按顺序原子准入最多 20 个完整名。原先靠模糊查询激活工具的脚本应改用精确名称。只有回执中 `admitted` 指定的工具才会在下一次请求中挂载参数 Schema 和用法说明（`1.0.0`–`1.2.0` 历史日志无 `admitted` 字段时仍兼容回退 `discovery.candidates`）。`search_skills` 对允许访问的目录采用同一排名规则。见[共同变更](../openspec/changes/archive/2026-12-12-separate-discovery-and-admission/proposal.md)。
 
 ## 公开导出入口（`src/index.ts`）
 

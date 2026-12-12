@@ -1183,7 +1183,7 @@ test('v0.8.0 P0-7: <tool_changes> format/truncation/502-retry/offline-restart, A
   assert.ok(noticeXml !== undefined);
   assert.ok(noticeXml.content.includes('c&lt;d&gt;'));
   assert.ok(noticeXml.content.includes('a&amp;b'));
-  assert.ok(noticeXml.content.includes('Use search_tools to discover and load deferred tools on demand.'));
+  assert.ok(noticeXml.content.includes('Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names.'));
 
   // 7b. Anthropic wire adapter with DOUBLE Layer 7 notices (`task_board_notice` + `tool_changes_notice`) + Extended Thinking + BP3!
   const fakeFrozen: FrozenRequest = {
@@ -1650,6 +1650,7 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
   const dataDir = tempDataDir(t, 'solaris-v080-sideband-');
   const coreTool = makeSimpleTool('calc');
   const dynTool = makeSimpleTool('gh_lookup', { kind: 'mcp', delivery: 'eager' });
+  const deferredTool = makeSimpleTool('doc_search', { kind: 'mcp', delivery: 'deferred' });
 
   let settleProbeRan = false;
   const profile = makeProfile({
@@ -1703,7 +1704,7 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
     profiles: [profile],
     providers: [DEFAULT_PROVIDER],
     registeredTools: [coreTool],
-    toolGroups: { 'mcp:gh': { tools: [dynTool] } },
+    toolGroups: { 'mcp:gh': { tools: [dynTool] }, 'mcp:docs': { tools: [deferredTool] } },
     resolveCredential: () => 'k',
     protocol,
   });
@@ -1721,6 +1722,7 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
   const settlePayload = capturedSidebandPayloads[0]!;
   assert.equal(settlePayload.tools, undefined);
   assert.equal(settlePayload.toolChoice, undefined);
+  assert.doesNotMatch(settlePayload.messages[0]!.content, /deferred_tools|search_tools/);
   assert.equal(settlePayload.messages.some(m => m.role === 'tool'), false);
   assert.equal(settlePayload.messages.some(m => m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0), false);
   assert.ok(settlePayload.messages.some(m => m.content.includes('[tool_call calc id=c_calc]')));
@@ -1747,6 +1749,9 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
 
   // Inherit keeps tools + toolChoice: 'none', excludes session-disabled `gh_lookup`, and carries ZERO Layer 7 notices!
   assert.equal(inheritPayload.toolChoice, 'none');
+  assert.equal(inheritPayload.messages[0]!.content, protocol.requests[0]!.payload.messages[0]!.content);
+  assert.match(inheritPayload.messages[0]!.content, /<deferred_tools mode="inline" total="1">/);
+  assert.ok(inheritPayload.tools?.some(tool => tool.name === 'search_tools'));
   assert.ok((inheritPayload.tools ?? []).some(x => x.name === 'calc'));
   assert.equal((inheritPayload.tools ?? []).some(x => x.name === 'gh_lookup'), false);
   assert.equal(inheritPayload.messages.some(m => m.content.includes('<tool_changes>')), false);
@@ -1754,6 +1759,7 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
   // Disabled omits tools & toolChoice AND has strictly smaller budget `estimatedInputTokens`!
   assert.equal(disabledPayload.tools, undefined);
   assert.equal(disabledPayload.toolChoice, undefined);
+  assert.doesNotMatch(disabledPayload.messages[0]!.content, /deferred_tools|search_tools/);
   const inheritReqRec = getSessionJournalForInternal(session).records.get(`request:${inheritRes.requestRef}`) as FrozenRequest;
   const disabledReqRec = getSessionJournalForInternal(session).records.get(`request:${disabledRes.requestRef}`) as FrozenRequest;
   assert.ok(
@@ -1788,6 +1794,7 @@ test('v0.8.0 P0-9: sideband/probe/compaction/SettleProbe toolsMode inherit vs di
   const compPayload = capturedSidebandPayloads[3]!;
   assert.equal(compPayload.tools, undefined);
   assert.equal(compPayload.toolChoice, undefined);
+  assert.doesNotMatch(compPayload.messages[0]!.content, /deferred_tools|search_tools/);
 
   // Sideband NEVER advanced `<tool_changes>` baseline: Turn 2 still sees `Removed groups: mcp:gh [mcp]`!
   await main.submit('after-sidebands');

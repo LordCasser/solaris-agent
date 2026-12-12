@@ -481,7 +481,7 @@ export class CompactionCoordinator {
     let emittedStart = false;
     try {
       this.assertNotClosingOrClosed(port);
-      const previewSnapshot = port.captureSnapshot();
+      const previewSnapshot = port.captureSnapshot(options.toolsMode !== 'disabled');
       if (previewSnapshot.units.length === 0) {
         return { compacted: false, reason: 'no-units' };
       }

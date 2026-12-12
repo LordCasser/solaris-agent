@@ -15,6 +15,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
+	"github.com/LordCasser/solaris-agent/go/internal/util"
 )
 
 // ==================== Test Fixtures ====================
@@ -2006,5 +2007,101 @@ func TestB_P1_24_ToolPoolSchedulingLimitDefaults(t *testing.T) {
 			got = *resExplicit.SchedulingLimit
 		}
 		t.Fatalf("explicit MaxConcurrentTools=5 => SchedulingLimit=%v, want 5", got)
+	}
+}
+
+func TestDeferredToolDiscoverySelectorsAndRanking(t *testing.T) {
+	pool := []*definitions.ToolDefinition{
+		{Name: "mcp__b__fetch", Description: "observation alpha", Group: "b", Kind: "mcp"},
+		{Name: "mcp__a__fetch", Description: "observation alpha beta", Group: "a", Kind: "mcp"},
+		{Name: "FETCH_LOGS", Description: "alpha", Group: "b"},
+		{Name: "fetch_logs", Description: "beta", Group: "a"},
+		{Name: "other", Description: "fetch logs", Group: "a"},
+		{Name: "z_alpha_beta", Description: "observation", Group: "a"},
+	}
+	tests := []struct {
+		args     string
+		tools    []string
+		admitted []string
+		total    int
+	}{
+		{`{"query":"fetch","limit":1}`, []string{"mcp__a__fetch"}, nil, 5},
+		{`{"query":"fetch","group":"b","limit":1}`, []string{"mcp__b__fetch"}, []string{"mcp__b__fetch"}, 2},
+		{`{"query":"FETCH","limit":1}`, []string{"mcp__a__fetch"}, nil, 5},
+		{`{"query":"fetch_logs","limit":1}`, []string{"fetch_logs"}, []string{"fetch_logs"}, 2},
+		{`{"query":"mcp__b__fetch","limit":1}`, []string{"mcp__b__fetch"}, []string{"mcp__b__fetch"}, 1},
+		{`{"query":"alpha alpha beta","limit":3}`, []string{"z_alpha_beta", "mcp__a__fetch", "FETCH_LOGS"}, nil, 5},
+		{`{"query":"observation","limit":2}`, []string{"mcp__a__fetch", "mcp__b__fetch"}, nil, 3},
+		{`{"query":"*","group":"missing"}`, nil, nil, 0},
+		{`{"query":"*","limit":2}`, []string{"FETCH_LOGS", "fetch_logs"}, nil, 6},
+		{`{"names":["fetch_logs","mcp__b__fetch","fetch_logs"]}`, []string{"fetch_logs", "mcp__b__fetch"}, []string{"fetch_logs", "mcp__b__fetch"}, 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.args, func(t *testing.T) {
+			raw, err := util.DecodeStrictJSON([]byte(tt.args))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := SearchDeferredTools(pool, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			names := make([]string, 0, len(got.Tools))
+			for _, tool := range got.Tools {
+				names = append(names, tool.Name)
+			}
+			if !slices.Equal(names, tt.tools) || got.Admitted == nil || !slices.Equal(got.Admitted, tt.admitted) || got.TotalMatched != tt.total {
+				t.Fatalf("search returned %v, admitted %v, total %d", names, got.Admitted, got.TotalMatched)
+			}
+		})
+	}
+
+	for _, args := range []string{
+		`{}`, `{"query":null}`, `{"query":" "}`, `{"query":"a","group":""}`,
+		`{"query":"a","group":null}`, `{"query":"a","limit":null}`, `{"query":"a","limit":0}`,
+		`{"query":"a","limit":21}`, `{"query":"a","limit":1.5}`, `{"query":"a","extra":true}`,
+		`{"names":[]}`, `{"names":[" "]}`, `{"names":["fetch_logs","unknown"]}`,
+		`{"names":[" fetch_logs "]}`, `{"names":["Fetch_Logs"]}`, `{"names":["fetch"]}`,
+		`{"query":"fetch","names":["fetch_logs"]}`, `{"group":"a","names":["fetch_logs"]}`,
+		`{"limit":1,"names":["fetch_logs"]}`, `{"names":[true]}`,
+	} {
+		raw, err := util.DecodeStrictJSON([]byte(args))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := SearchDeferredTools(pool, raw)
+		se, ok := errors.AsServiceError(err)
+		if !ok || se.Code != "invalid-arguments" || len(got.Tools) != 0 || len(got.Admitted) != 0 {
+			t.Fatalf("search %s returned %+v, err %v; want atomic invalid-arguments", args, got, err)
+		}
+	}
+}
+
+func TestSkillDiscoveryRanksExactIDBeforeLimit(t *testing.T) {
+	profile := &definitions.ProfileDefinition{Knowledge: &definitions.KnowledgeOptions{AllowedSkills: []string{"*"}}}
+	entries := map[string]*NormalizedSkill{
+		"a-related": {ID: "a-related", Name: "a-related", Description: "z-tool", WhenToUse: "z-tool"},
+		"b-short":   {ID: "b-short", Name: "z-tool", Description: "z-tool"},
+		"z-tool":    {ID: "z-tool", Name: "other", Description: "anything"},
+		"unicode":   {ID: "unicode", Name: "unicode", Description: "Über"},
+	}
+	for _, test := range []struct {
+		query string
+		id    string
+		total int
+	}{
+		{"  Z-TOOL  ", "z-tool", 3},
+		{"über", "", 0},
+		{"Über", "unicode", 1},
+	} {
+		got, err := SearchAllowedSkills(profile, nil, entries, test.query, "", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		matches := got["matches"].([]any)
+		if got["totalMatched"] != test.total || len(matches) != min(1, test.total) ||
+			(len(matches) == 1 && matches[0].(map[string]any)["id"] != test.id) {
+			t.Fatalf("skill search %q returned %v; want %q, total %d", test.query, got, test.id, test.total)
+		}
 	}
 }

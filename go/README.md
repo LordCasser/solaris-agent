@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.2.0`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
+`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.3.0`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
 
 Optional stdio MCP server connectivity lives in the standalone sub-module `github.com/LordCasser/solaris-agent/go/mcp` (`package solarismcp`, built on the official `github.com/modelcontextprotocol/go-sdk`), so callers that do not use MCP take zero MCP dependency.
 
@@ -13,9 +13,9 @@ Host applications declare their own model catalog, domain tools, `Agent Skills`,
 ## Installation, Requirements & Verification
 
 ```sh
-go get github.com/LordCasser/solaris-agent/go@v1.2.0
+go get github.com/LordCasser/solaris-agent/go@v1.3.0
 # Optional standalone stdio MCP sub-module:
-go get github.com/LordCasser/solaris-agent/go/mcp@v1.2.0
+go get github.com/LordCasser/solaris-agent/go/mcp@v1.3.0
 ```
 
 - **Go toolchain**: `>= 1.24.0` (uses `json:",omitzero"` for tri-state `Override[T]`, `iter.Seq2` streams, and `testing.T.Context`).
@@ -158,6 +158,14 @@ func main() {
 
 ---
 
+## Deferred discovery and selection
+
+Under `tool-conversations@1.3.0` ([proposal](../openspec/changes/archive/2026-12-12-separate-discovery-and-admission/proposal.md)), `toolPool.discovery: "auto"` projects the conversation's effective deferred catalog in the first model request (single-line descriptions truncated to 256 UTF-8 bytes), falling back to greedy group counts within 6,144 UTF-8 bytes. The `"always"` setting keeps constant guidance while the pool changes.
+
+`search_tools({query, group?, limit?})` exposes a flat provider-compatible object schema, ranks candidates before applying the page limit, and reports `totalMatched`. A case-sensitive canonical name or an unambiguous exact MCP short name selects one tool. `search_tools({names})` selects exact canonical names in caller order, deduplicates repeats, and rejects the entire batch if a name is unavailable. The next request mounts the schemas in journal admission order. Use `names` when updating scripted callers that previously relied on fuzzy discovery to activate tools. `search_skills` uses the same ranking and skill bodies remain available through `load_skill({id})`.
+
+---
+
 ## Opaque Handle Boundary & Public Exports
 
 All **11 stateful runtime handles** are defined opaque wrapper structs in root `package solarisagent` holding unexported pointers, so internal journals, surface snapshots, lock handles, and coordination primitives cannot escape:
@@ -207,7 +215,7 @@ All internal packages live under [internal/](internal/README.md), where the Go c
 | [streams.go](streams.go) | Opaque handles `WatchStream`, `InteractionChannel` (with `OpenInteractionRequest`), and `InteractionSubscription`. |
 | [export_audit_test.go](export_audit_test.go) | Automated `go/types` public export audit (11 opaque handles, zero legacy aliases, zero forbidden internal leaks), constant/factory checks, and root E2E smoke test. |
 | [protocols_e2e_test.go](protocols_e2e_test.go) | Live local `httptest` E2E tests for `chat-completions`, stateless `openai-responses`, `anthropic-messages`, and single-provider multi-protocol overrides with `route_handoff`. |
-| [adversarial_e2e_test.go](adversarial_e2e_test.go) | Pre-1.0 Golden G1-G3 and P1-P3 conformance suites, multi-conversation collaboration, HITL + zero-polling `WhenIdle`, `SkillLoader` live reload + `UpdateSurface` + `BindingFallback`, timeline/usage/cold-reopen checks, and review regressions. |
+| [adversarial_e2e_test.go](adversarial_e2e_test.go) | Pre-1.0 Golden G1-G3 and P1-P3 conformance suites, multi-conversation collaboration, HITL + zero-polling `WhenIdle`, `SkillLoader` live reload + `UpdateSurface` + `BindingFallback`, timeline/usage/cold-reopen checks, deferred tool discovery and selection, and review regressions. |
 | [v1_2_0_watch_decoupling_test.go](v1_2_0_watch_decoupling_test.go) | Full 14-scenario adversarial `-race` suite for `session-service@1.2.0` WatchStream decoupling (`includeTypes`/`excludeTypes`, uniform `snapshot` filtering, two-level bounded config validation & precedence, 4-sub-agent lossless causal-barrier `delta` coalescing, lock-free `hadDelta`/`retryOnMidStream` invariance, `ConversationHandle.Watch` parity, growable ring > 128 items, and zero `implementationHash` v7 drift). |
 | [sigkill_recovery_test.go](sigkill_recovery_test.go) | Real child-process `SIGKILL` crash recovery mid-tool/orphan-attempt two-phase recovery and multi-process `lockScope: "session"` concurrency + read-only historical `ForkSession` tests. |
 

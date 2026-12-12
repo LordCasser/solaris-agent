@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`solaris-agent` (import name `solaris_agent`, `1.2.0`) is the native Python asynchronous in-process SDK for the **Solaris Agent** runtime substrate. It targets **Python `>= 3.12`** with **`dependencies = []`** (standard library only in the core package).
+`solaris-agent` (import name `solaris_agent`, `1.3.0`) is the native Python asynchronous in-process SDK for the **Solaris Agent** runtime substrate. It targets **Python `>= 3.12`** with **`dependencies = []`** (standard library only in the core package).
 
 Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through the `solaris_agent` package root, then assemble any agent pattern (single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows) without embedding a web framework or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual (v1.0.0)](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [python/openspec/](openspec/README.md) for Python-specific implementation rules.
 
@@ -32,6 +32,16 @@ uv lock --check
 
 - `pytest -q tests`: runs unit, integration, 6-layer AST DAG guard, L1 zero-I/O guard, and real child-process `SIGKILL` crash-recovery tests.
 - `scripts/check-package.py`: builds a wheel in an isolated temp directory, installs it into a fresh venv, and verifies public-root consumption, directory isolation, and frozen negative assertions (`--mcp` adds optional MCP verification).
+
+---
+
+## Deferred tools and skills (`tool-conversations@1.3.0`)
+
+The runtime includes a bounded catalog of eligible deferred tools (single-line descriptions truncated to 256 UTF-8 bytes, falling back to greedy group counts within 6,144 UTF-8 bytes) when `tool_pool.discovery` is `"auto"`. When `"always"` is configured, `search_tools` and its constant guidance are available even while tools are still connecting.
+
+`search_tools` uses a flat provider-compatible object schema. Use `search_tools({ query, group?, limit? })` to discover ranked matches and see `totalMatched` before pagination. A case-sensitive canonical name or an unambiguous short name in the selected pool also admits that tool. Use `search_tools({ names })` to atomically admit an ordered batch of exact canonical names. The receipt's `admitted` array records the selection, and the next model request includes the selected schemas. `search_skills` ranks the allowed on-demand catalog before pagination and returns skill IDs for `load_skill`.
+
+See the [discovery and admission change](../openspec/changes/archive/2026-12-12-separate-discovery-and-admission/design.md).
 
 ---
 

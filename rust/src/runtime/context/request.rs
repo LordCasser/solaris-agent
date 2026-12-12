@@ -21,7 +21,7 @@ use super::selection::ContextBudget;
 pub(crate) const MAX_TOOL_CHANGES_BYTES: usize = 2048;
 
 const TOOL_CHANGES_SEARCH_HINT: &str =
-    "Use search_tools to discover and load deferred tools on demand.";
+    "Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names.";
 
 /// Unified transient Layer 7 tail notice (fixed order: `[task_board_notice, tool_changes_notice]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,7 +133,7 @@ pub(crate) fn find_last_committed_turn_announced_pool(
     Ok(AnnouncedToolPool::from_json(&pool_val))
 }
 
-fn xml_escape(input: &str) -> String {
+pub(super) fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -148,7 +148,11 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
-fn format_bounded_section_line(label: &str, entries: &[String], max_bytes: usize) -> String {
+pub(super) fn format_bounded_section_line(
+    label: &str,
+    entries: &[String],
+    max_bytes: usize,
+) -> String {
     let prefix = format!("{label}: ");
     let full = format!("{prefix}{}", entries.join(", "));
     if full.len() <= max_bytes {

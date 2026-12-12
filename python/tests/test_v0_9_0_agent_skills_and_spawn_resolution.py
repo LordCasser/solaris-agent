@@ -97,6 +97,44 @@ def _write_skill(root: Path, rel_dir: str, content: str, extra_files: dict[str, 
 # ==============================================================================
 
 
+def test_search_skills_ranks_before_pagination(tmp_path: Path):
+    async def run():
+        skills = [
+            {"id": "ops/alpha", "name": "ops/zulu", "description": "Alternate", "body": "Alpha instructions"},
+            {"id": "ops/zulu-helper", "description": "Helper", "body": "Helper instructions"},
+            {"id": "ops/zulu", "description": "Exact", "body": "Exact instructions"},
+        ]
+        p = define_profile(
+            id="p", instructions="Discover skills.", models={"default": "prov/fast"},
+            knowledge={"allowedSkills": ["ops/*"], "disclosure": "search_only"},
+        )
+        protocol = MockProtocol([
+            {"stop": "tools", "toolCalls": [{
+                "id": "rank", "name": "search_skills",
+                "arguments": json.dumps({"query": "OPS/ZULU", "prefix": "ops/", "limit": 1}),
+            }]},
+        ])
+        srv = create_agent_server(
+            data_dir=tmp_path, profiles=[p], providers=[DEFAULT_PROVIDER], skills=skills, protocol=protocol,
+        )
+        try:
+            sess = await srv.create_session(profile_id="p")
+            await sess.submit("Find ops/zulu.")
+            await sess.when_idle()
+            receipt = sess.tool_value(sess.tool_facts()[0]["callRef"])
+            assert receipt == {
+                "query": "OPS/ZULU",
+                "prefix": "ops/",
+                "totalMatched": 3,
+                "matches": [{"id": "ops/zulu", "name": "zulu", "description": "Exact"}],
+            }
+            await sess.close()
+        finally:
+            await srv.close()
+
+    asyncio.run(run())
+
+
 def test_skill_id_pattern_and_markdown_parser_edge_cases():
     assert tuple(int(part) for part in __version__.split(".")[:3]) >= (0, 9, 0)
     assert SESSION_SCHEMA_VERSION == 7

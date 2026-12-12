@@ -436,6 +436,7 @@ func makeValidPNG1x1Base64() string {
 
 func TestSidebandToolsModeInheritAndDisabled(t *testing.T) {
 	lookupTool := makeDummyTool(t, "lookup")
+	deferredTool := makeDummyTool(t, "deferred_lookup")
 	tbCfg := definitions.DefaultTaskBoardConfig()
 	profOpts := &definitions.ProfileOptions{
 		ID:           "default",
@@ -444,8 +445,9 @@ func TestSidebandToolsModeInheritAndDisabled(t *testing.T) {
 			Default: "p/m1",
 			Allowed: []string{"p/m1", "p/m2"},
 		},
-		Tools:     []string{"lookup"},
-		TaskBoard: &tbCfg,
+		Tools:         []string{"lookup", "deferred_lookup"},
+		DeferredTools: []string{"deferred_lookup"},
+		TaskBoard:     &tbCfg,
 	}
 
 	seedMsgs := []map[string]any{
@@ -489,7 +491,7 @@ func TestSidebandToolsModeInheritAndDisabled(t *testing.T) {
 
 	core, _, proto := buildTestHarness(t, harnessOpts{
 		profileOpts:  profOpts,
-		tools:        []*definitions.ToolDefinition{lookupTool},
+		tools:        []*definitions.ToolDefinition{lookupTool, deferredTool},
 		seedMessages: seedMsgs,
 	})
 
@@ -513,14 +515,22 @@ func TestSidebandToolsModeInheritAndDisabled(t *testing.T) {
 	if inheritReq.ToolChoice != "none" {
 		t.Fatalf("inherit mode must set ToolChoice='none', got %q", inheritReq.ToolChoice)
 	}
-	hasLookup := false
+	hasLookup, hasSearch := false, false
 	for _, td := range inheritReq.Tools {
-		if td.Name == "lookup" {
+		switch td.Name {
+		case "lookup":
 			hasLookup = true
+		case "search_tools":
+			hasSearch = true
+		case "deferred_lookup":
+			t.Fatal("a catalog entry must not mount a deferred tool")
 		}
 	}
 	if !hasLookup {
 		t.Fatalf("inherit mode must retain locked tool 'lookup', got %+v", inheritReq.Tools)
+	}
+	if !hasSearch || !strings.Contains(inheritReq.System, "- [default] deferred_lookup:") {
+		t.Fatal("inherit mode must retain the search schema and deferred catalog")
 	}
 	// Verify unpaired trailing tool call (msg 4) excluded AND zero Layer 7 notices attached.
 	sawToolRole := false
@@ -559,6 +569,10 @@ func TestSidebandToolsModeInheritAndDisabled(t *testing.T) {
 	}
 	if disReq.ToolChoice != "" {
 		t.Fatalf("disabled mode must omit ToolChoice, got %q", disReq.ToolChoice)
+	}
+
+	if strings.Contains(disReq.System, "<deferred_tools") || strings.Contains(disReq.System, "search_tools") {
+		t.Fatal("disabled mode must omit deferred catalog and guidance")
 	}
 
 	sawFoldedCall := false

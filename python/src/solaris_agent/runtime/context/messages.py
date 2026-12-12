@@ -42,14 +42,6 @@ _COMMUNICATION_ONLY_PROMPT = (
     "</conversation_collaboration>"
 )
 
-_DEFERRED_TOOLS_PROMPT = (
-    "<deferred_tools>\n"
-    "Additional domain tools are available via `search_tools({ query })`. "
-    "Call `search_tools` first to inspect and admit them before calling them by name.\n"
-    "</deferred_tools>"
-)
-
-
 _CONFIGURE_GUIDANCE_LINE = (
     "- `conversation_configure`: update a strict descendant conversation's `model` or `effort` "
     "(applies immediately on `idle`/`paused` without waking; queues safely for the next boundary on `active`).\n"
@@ -81,7 +73,7 @@ def assemble_system_prompt(
     has_submit_output: bool = False,
     has_ask_user: bool = False,
     has_task_board: bool = False,
-    has_search_tools: bool = False,
+    deferred_catalog_text: str | None = None,
     scheduling_limit: int | None = None,
 ) -> str:
     """Assemble deterministic system prompt with strict Layer 4a/4b capability gating."""
@@ -134,8 +126,8 @@ def assemble_system_prompt(
         parts.append(ask_user_prompt())
     if has_task_board:
         parts.append(task_board_prompt())
-    if has_search_tools:
-        parts.append(_DEFERRED_TOOLS_PROMPT)
+    if deferred_catalog_text:
+        parts.append(deferred_catalog_text)
     # P0-5: Inject schedulingGuidance ONCE and ONLY when toolScheduling is active AND tools exist!
     if scheduling_limit is not None and active_tool_defs:
         parts.append(f"<tool_scheduling>\n{scheduling_base_prompt(scheduling_limit)}\n</tool_scheduling>")

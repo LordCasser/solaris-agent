@@ -11,7 +11,8 @@ use crate::runtime::prompts::{
     submit_output_prompt, task_board_prompt,
 };
 use crate::runtime::tools::image_artifact::{load_stored_image_base64, omitted_image_placeholder};
-use crate::definitions::{ProfileDefinition, ToolDefinition};
+use crate::definitions::{ProfileDefinition, ToolDefinition, ToolDiscoveryMode};
+use crate::runtime::tools::registry::AssembledTools;
 use crate::errors::Result;
 
 use super::units::project_effective_messages;
@@ -36,10 +37,65 @@ Coordinate with peer conversations using the mounted `conversation_*` tools:\n\
 Native runtime events (`conversation_consulted`, `conversation_inbox_delivery`, `delegation_assigned`, `delegation_settled`) in history record prior consultations, inbound messages, and delegated work.\n\
 </conversation_collaboration>";
 
-const DEFERRED_TOOLS_PROMPT: &str = "<deferred_tools>\n\
-Additional domain tools may be available on demand. Call `search_tools` with a concise query to \
-discover and load matching deferred tools into your active toolset.\n\
-</deferred_tools>";
+const DISCOVERY_GUIDANCE: &str = "Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names. Only exact names auto-admit; call active tools directly.";
+
+fn single_line_summary_256(text: &str) -> String {
+    let normalized = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    crate::records::delegation::truncate_utf8_bytes(&normalized, 256)
+}
+
+fn deferred_tools_prompt(profile: &ProfileDefinition, pool: &[ToolDefinition]) -> String {
+    use super::request::{format_bounded_section_line, xml_escape};
+    use crate::definitions::skill::DEFAULT_CATALOG_BUDGET_TOKENS;
+    const MAX_BYTES: usize = DEFAULT_CATALOG_BUDGET_TOKENS * 3;
+    let footer = format!("{DISCOVERY_GUIDANCE}\n</deferred_tools>");
+    if profile.effective_tool_pool().discovery == ToolDiscoveryMode::Always {
+        return format!("<deferred_tools>\n{footer}");
+    }
+
+    let mut tools: Vec<_> = pool.iter().collect();
+    tools.sort_unstable_by_key(|t| (t.effective_group(), t.name.as_str()));
+    let mut catalog = format!(
+        "<deferred_tools mode=\"inline\" total=\"{}\">\n",
+        pool.len()
+    );
+    let mut fits_inline = true;
+    for t in tools {
+        let desc = single_line_summary_256(&t.description);
+        let line = format!(
+            "- [{}] {}: {}\n",
+            xml_escape(t.effective_group()),
+            xml_escape(&t.name),
+            xml_escape(&desc),
+        );
+        if catalog.len() + line.len() + footer.len() > MAX_BYTES {
+            fits_inline = false;
+            break;
+        }
+        catalog.push_str(&line);
+    }
+    if fits_inline {
+        catalog.push_str(&footer);
+        return catalog;
+    }
+    let mut groups = std::collections::BTreeMap::new();
+    for tool in pool {
+        *groups.entry(tool.effective_group()).or_insert(0usize) += 1;
+    }
+    let entries: Vec<_> = groups
+        .into_iter()
+        .map(|(group, count)| format!("{} ({count})", xml_escape(group)))
+        .collect();
+    let mut summary = format!(
+        "<deferred_tools mode=\"search\" total=\"{}\">\n",
+        pool.len()
+    );
+    let available = MAX_BYTES.saturating_sub(summary.len() + footer.len() + 1);
+    summary.push_str(&format_bounded_section_line("Groups", &entries, available));
+    summary.push('\n');
+    summary.push_str(&footer);
+    summary
+}
 
 const CONVERSATION_CONFIGURE_GUIDANCE_LINE: &str =
     "- `conversation_configure`: update a strict descendant conversation's model and/or reasoning effort (`idle`/`paused` apply immediately without waking paused targets; `active` queues safely for the next boundary).";
@@ -60,23 +116,15 @@ fn render_collaboration_prompt(base: &str, can_configure: bool) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_system_prompt(
     profile: &ProfileDefinition,
     workspace_instructions: Option<&str>,
     active_binding: &Value,
-    active_tool_defs: &[ToolDefinition],
+    assembled: &AssembledTools,
     loaded_skills: &[(String, String)],
     skill_catalog_text: Option<&str>,
-    can_spawn: bool,
-    can_configure: bool,
-    can_manage_children: bool,
-    can_comm: bool,
-    has_submit_output: bool,
-    has_ask_user: bool,
-    has_search_tools: bool,
-    scheduling_limit: Option<u64>,
 ) -> String {
+    let active_tool_defs = &assembled.tools;
     let mut parts: Vec<String> = Vec::new();
 
     // Layer 1: Foundation
@@ -137,29 +185,29 @@ pub(crate) fn assemble_system_prompt(
     }
 
     // Layer 4a: Built-in runtime guidance — strictly mounted ONLY when enabled!
-    if has_submit_output {
+    if assembled.has_submit_output {
         parts.push(submit_output_prompt().to_owned());
     }
-    if can_spawn {
-        parts.push(render_collaboration_prompt(delegation_prompt(), can_configure));
-    } else if can_manage_children {
+    if assembled.can_spawn {
+        parts.push(render_collaboration_prompt(delegation_prompt(), assembled.can_configure));
+    } else if assembled.can_manage_children {
         parts.push(render_collaboration_prompt(
             MANAGE_AND_COMMUNICATE_PROMPT,
-            can_configure,
+            assembled.can_configure,
         ));
-    } else if can_comm {
+    } else if assembled.can_comm {
         parts.push(COMMUNICATION_ONLY_PROMPT.to_owned());
     }
-    if has_ask_user {
+    if assembled.has_ask_user {
         parts.push(ask_user_prompt().to_owned());
     }
     if profile.task_board.is_some() {
         parts.push(task_board_prompt().to_owned());
     }
-    if has_search_tools {
-        parts.push(DEFERRED_TOOLS_PROMPT.to_owned());
+    if assembled.has_search_tools {
+        parts.push(deferred_tools_prompt(profile, &assembled.effective_deferred_pool));
     }
-    if let Some(limit) = scheduling_limit
+    if let Some(limit) = assembled.scheduling_limit
         && !active_tool_defs.is_empty()
     {
         parts.push(format!(
@@ -617,5 +665,52 @@ mod tests {
         assert_eq!(projected[2]["event"], json!("route_handoff"));
         assert_eq!(projected[2]["content"], json!("handoff body"));
         assert!(projected[2].get("meta").is_none());
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::definitions::{ProfileOptions, ToolOptions, define_profile, define_tool};
+    use std::sync::Arc;
+
+    #[test]
+    fn catalog_escapes_descriptions_bounds_verbose_entries_and_bounds_even_the_group_summary() {
+        let profile =
+            define_profile(ProfileOptions::new("demo", "Base", "provider/model")).unwrap();
+        let mut tool = define_tool(ToolOptions::new(
+            "find",
+            "a < b & c\n- [fake] spoof: bad",
+            json!({"type":"object"}),
+            Arc::new(|_, _| panic!("not executed")),
+        ))
+        .unwrap();
+        let small = deferred_tools_prompt(&profile, std::slice::from_ref(&tool));
+        assert!(small.contains("mode=\"inline\" total=\"1\""));
+        assert!(small.contains("a &lt; b &amp; c - [fake] spoof: bad"));
+        assert!(!small.contains("\n- [fake]"));
+
+        // One verbose tool description (8 KiB) must be truncated to 256 UTF-8 bytes and stay inline.
+        let verbose = define_tool(ToolOptions::new(
+            "verbose_tool",
+            &"中".repeat(3000),
+            json!({"type":"object"}),
+            Arc::new(|_, _| panic!("not executed")),
+        ))
+        .unwrap();
+        let inline_verbose = deferred_tools_prompt(&profile, &[verbose]);
+        assert!(inline_verbose.contains("mode=\"inline\" total=\"1\""));
+        assert!(inline_verbose.len() <= 6144);
+
+        let groups: Vec<_> = (0..500)
+            .map(|index| {
+                tool.group = Some(format!("mcp:documents_{index}"));
+                tool.clone()
+            })
+            .collect();
+        let large = deferred_tools_prompt(&profile, &groups);
+        assert!(large.len() <= 6144);
+        assert!(large.contains("total=\"500\"") && large.contains(" more"));
+        assert!(large.ends_with("</deferred_tools>"));
     }
 }

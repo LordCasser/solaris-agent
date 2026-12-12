@@ -29,6 +29,7 @@ from solaris_agent.surface.tool_pool import compute_tool_changes_notice
 from solaris_agent.runtime.tools.mcp_tool import McpToolSource, convert_face
 from solaris_agent.llm.anthropic_messages import _wire_input as anthropic_wire_input
 from solaris_agent.llm.chat_completions import _wire_input as chat_wire_input
+from solaris_agent.llm.estimate import estimate_input_tokens
 from solaris_agent.llm.openai_responses import _wire_input as responses_wire_input
 from solaris_agent.storage.layout import StorageOptions, session_paths_of
 
@@ -1054,7 +1055,7 @@ def test_four_segment_order_pure_commitseq_admission_and_discovery_always(tmp_pa
             tail_str = json.dumps(req2["messages"][-2:])
             assert "<tool_changes>" in tail_str
             assert "Added groups: mcp:gh [mcp]" in tail_str
-            assert "Use search_tools to discover and load deferred tools on demand." in tail_str
+            assert "Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names." in tail_str
             await sess.close()
         finally:
             await srv_a.close()
@@ -1076,8 +1077,8 @@ def test_four_segment_order_pure_commitseq_admission_and_discovery_always(tmp_pa
             tool_pool={"mode": "dynamic", "groups": ["mcp:*"], "dynamicDelivery": "deferred"},
         )
         proto_b1 = MockProtocol([
-            {"stop": "tools", "toolCalls": [{"id": "s1", "name": "search_tools", "arguments": json.dumps({"query": "zeta"})}]},
-            {"stop": "tools", "toolCalls": [{"id": "s2", "name": "search_tools", "arguments": json.dumps({"query": "alpha"})}]},
+            {"stop": "tools", "toolCalls": [{"id": "s1", "name": "search_tools", "arguments": json.dumps({"query": "zeta_query"})}]},
+            {"stop": "tools", "toolCalls": [{"id": "s2", "name": "search_tools", "arguments": json.dumps({"query": "alpha_query"})}]},
             {"text": "done1", "stop": "stop"},
         ])
         srv_b1 = create_agent_server(
@@ -1155,6 +1156,186 @@ def test_four_segment_order_pure_commitseq_admission_and_discovery_always(tmp_pa
             await srv_b2.close()
 
     asyncio.run(run())
+
+
+def test_deferred_tool_discovery_and_selection_across_restart(tmp_path: Path):
+    async def run():
+        zeta = "mcp__z__lookup"
+        alpha = "mcp__a__lookup"
+        case_variant = "mcp__z__Lookup"
+        additional = "mcp__z__audit"
+        description = "支" * 100 + " billing <directory>"
+        calls: list[str] = []
+        groups = {
+            "mcp:a": {"tools": [_make_tool(alpha, kind="mcp", description=description)]},
+            "mcp:z": {"tools": [
+                _make_tool(zeta, kind="mcp", usage_prompt="ZETA_USAGE", execute=lambda _a, _c: calls.append(zeta)),
+                _make_tool(case_variant, kind="mcp"),
+                _make_tool(additional, kind="mcp", description="Audit <directory> & logs"),
+                _make_tool("zeta_unselected", kind="mcp"),
+            ]},
+            "mcp:disabled": {"tools": [_make_tool("disabled_lookup", kind="mcp")]},
+        }
+        profile = define_profile(
+            id="p", instructions="Search first.", models={"default": "prov/fast"},
+            tool_pool={"mode": "dynamic", "groups": ["mcp:*"]},
+        )
+
+        def call(call_id, arguments, name="search_tools"):
+            return {"id": call_id, "name": name, "arguments": json.dumps(arguments)}
+
+        def batch(*tool_calls):
+            return {"stop": "tools", "toolCalls": list(tool_calls)}
+
+        protocol = MockProtocol([
+            batch(
+                call("fuzzy", {"query": "BiLliNg"}),
+                call("ambiguous", {"query": "lookup", "limit": 1}),
+                call("case", {"query": "LOOKUP", "group": "mcp:a"}),
+                call("group", {"query": "*", "group": "MCP:a"}),
+                call("invalid_names", {"names": ["zeta_unselected", "disabled_lookup"]}),
+                call("mixed", {"names": [zeta], "query": "lookup"}),
+                call("blank", {"query": " "}),
+                call("null", {"query": "*", "group": None}),
+                call("limit", {"query": "*", "limit": True}),
+                call("unknown_field", {"query": "*", "extra": 1}),
+            ),
+            batch(
+                call("too_early", {}, zeta),
+                call("full", {"query": zeta, "limit": 1}),
+            ),
+            batch(call("names", {"names": [additional, alpha, zeta, additional]}), call("execute", {}, zeta)),
+            batch(call("scoped", {"query": "lookup", "group": "mcp:a", "limit": 1})),
+        ])
+
+        def server(mock):
+            return create_agent_server(
+                data_dir=tmp_path, profiles=[profile], providers=[DEFAULT_PROVIDER],
+                tool_groups=groups, protocol=mock,
+            )
+
+        srv = server(protocol)
+        try:
+            sess = await srv.create_session(profile_id="p", session_id="discovery")
+            await sess.set_overrides({"toolGroups": {"mcp:disabled": "disabled"}}, scope="session")
+            budget_before_submit = sess.context_budget()
+            await sess.submit("Find a tool.")
+            await sess.when_idle()
+            facts = {fact["callId"]: fact for fact in sess.tool_facts()}
+
+            def result(call_id):
+                return sess.tool_value(facts[call_id]["callRef"])
+
+            assert result("fuzzy") == {
+                "tools": [{"name": alpha, "description": "支" * 85, "group": "mcp:a", "kind": "mcp"}],
+                "admitted": [],
+                "totalMatched": 1,
+            }
+            ambiguous = result("ambiguous")
+            assert ambiguous["totalMatched"] == 3 and len(ambiguous["tools"]) == 1
+            assert ambiguous["admitted"] == []
+            assert result("case")["admitted"] == []
+            assert result("group") == {"tools": [], "admitted": [], "totalMatched": 0}
+            for call_id in ("invalid_names", "mixed", "blank", "null", "limit", "unknown_field"):
+                assert facts[call_id]["error"]["code"] == "invalid-arguments"
+            assert not facts["too_early"]["dispatchStarted"]
+            assert result("full")["admitted"] == [zeta]
+            assert result("full")["totalMatched"] == 2
+            assert result("full")["tools"][0]["name"] == zeta
+            assert result("names")["admitted"] == [additional, alpha, zeta]
+            assert result("scoped")["admitted"] == [alpha]
+            assert calls == [zeta]
+
+            requests = [request["payload"] for request in protocol.requests]
+            before_submit = {**requests[0], "messages": requests[0]["messages"][:1]}
+            assert budget_before_submit["estimatedInputTokens"] == estimate_input_tokens(before_submit)
+            system = requests[0]["messages"][0]["content"]
+            assert '<deferred_tools mode="inline" total="5">' in system
+            assert "Audit &lt;directory&gt; &amp; logs" in system
+            assert "disabled_lookup" not in system and "ZETA_USAGE" not in system
+            assert requests[0]["tools"] == requests[1]["tools"]
+            assert requests[0]["messages"][0] == requests[1]["messages"][0]
+            assert [tool["name"] for tool in requests[3]["tools"]][-3:] == [zeta, additional, alpha]
+            assert "ZETA_USAGE" in requests[3]["messages"][0]["content"]
+            conversation = sess.conversations.foreground()
+            await conversation.probe(prompt="Check inherited inventory.", tools_mode="inherit")
+            await conversation.probe(prompt="Read-only without tools.", tools_mode="disabled")
+            inherited, disabled = (request["payload"] for request in protocol.requests[-2:])
+            assert inherited["messages"][0]["content"] == requests[3]["messages"][0]["content"]
+            assert inherited["tools"] == requests[3]["tools"]
+            assert "<deferred_tools" not in disabled["messages"][0]["content"]
+            assert "search_tools" not in disabled["messages"][0]["content"]
+            assert "tools" not in disabled
+            await sess.close()
+        finally:
+            await srv.close()
+
+        reopened_protocol = MockProtocol()
+        srv = server(reopened_protocol)
+        try:
+            sess = await srv.open_session("discovery")
+            await sess.submit("Check recovered tools.")
+            await sess.when_idle()
+            tools = reopened_protocol.requests[0]["payload"]["tools"]
+            assert [tool["name"] for tool in tools] == ["read_artifact", "search_tools", zeta, additional, alpha]
+            await sess.close()
+        finally:
+            await srv.close()
+
+    asyncio.run(run())
+
+
+def test_deferred_tool_catalog_byte_budget():
+    from solaris_agent.runtime.context.tool_assembly import build_search_tools_tool
+    from solaris_agent.surface.discovery import render_deferred_tool_catalog
+
+    # Provider-safe flat schema (no top-level oneOf / anyOf / not / boolean subschemas).
+    params = build_search_tools_tool().parameters
+    assert params["type"] == "object" and params["additionalProperties"] is False
+    assert "oneOf" not in params and "anyOf" not in params and "not" not in params
+    assert all(isinstance(prop, dict) for prop in params["properties"].values())
+
+    # Single verbose/multi-line description is bounded to 256 bytes and does not blow out inline mode.
+    prefix_tool = _make_tool("large", group="mcp:z", kind="mcp", description="line1\n- [fake] bad\n" + "搜" * 2048)
+    small_tool = _make_tool("small", group="mcp:a", kind="mcp")
+    inline_verbose = render_deferred_tool_catalog([prefix_tool, small_tool], "auto")
+    assert '<deferred_tools mode="inline" total="2">' in inline_verbose
+    assert "\n- [fake]" not in inline_verbose
+    assert len(inline_verbose.encode("utf-8")) <= 6144
+
+    # Large pool (> 6144 bytes even after 256B per-entry summaries) switches to search mode with sorted group counts.
+    oversized_pool = [
+        _make_tool(f"tool_{i}", group="mcp:a" if i % 2 else "mcp:z", kind="mcp", description="搜" * 100)
+        for i in range(30)
+    ]
+    summary = render_deferred_tool_catalog(oversized_pool, "auto")
+    assert '<deferred_tools mode="search" total="30">' in summary
+    assert "Groups: mcp:a (15), mcp:z (15)" in summary
+    assert "tool_0" not in summary
+    assert summary.endswith("</deferred_tools>")
+
+    many_groups = [
+        _make_tool(f"tool_{i}", group=f"mcp:{'a' * 60}{i}", kind="mcp")
+        for i in range(110)
+    ]
+    omitted = render_deferred_tool_catalog(many_groups, "auto")
+    assert '<deferred_tools mode="search" total="110">' in omitted
+    assert "... and " in omitted and " more" in omitted
+    assert len(omitted.encode("utf-8")) <= 6144
+    assert omitted.endswith("</deferred_tools>")
+
+    from solaris_agent.records.summary import extract_search_tools_admitted
+    assert extract_search_tools_admitted({
+        "name": "search_tools",
+        "status": "succeeded",
+        "evidence": {"value": {"tools": [{"name": "ignored"}], "admitted": []}},
+        "discovery": {"admitted": ["ignored"]},
+    }) == []
+    assert extract_search_tools_admitted({
+        "name": "search_tools",
+        "status": "succeeded",
+        "receiptContent": json.dumps({"tools": [{"name": "x"}], "admitted": ["x"]}),
+    }) == ["x"]
 
 
 def test_background_task_tool_kept_mounted_after_originating_group_disabled(tmp_path: Path):
@@ -1279,7 +1460,7 @@ def test_tool_changes_notice_truncation_escaping_and_double_layer7_anthropic_thi
     assert "Removed groups:" not in notice_surv["content"]
     assert "Added tools: c" in notice_surv["content"]
     assert "Removed tools: a" in notice_surv["content"]
-    assert "Use search_tools to discover and load deferred tools on demand." in notice_surv["content"]
+    assert "Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names." in notice_surv["content"]
 
     # End-to-end: TaskBoard + <tool_changes> + restart + 502 retry + Anthropic Extended Thinking!
     async def run():

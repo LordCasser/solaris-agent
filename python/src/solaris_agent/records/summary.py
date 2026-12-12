@@ -457,6 +457,33 @@ def extract_delegation_meta(key: str, val: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+def extract_search_tools_admitted(val: Mapping[str, Any]) -> list[str]:
+    """Extract explicitly admitted deferred tool names from a succeeded ``search_tools`` call record.
+
+    Prefers explicit ``admitted`` in ``evidence.value`` or ``receiptContent`` (honoring explicit ``[]``),
+    falling back to ``discovery.admitted`` only when neither carries an explicit ``admitted`` list.
+    """
+    if val.get("name") != "search_tools" or val.get("status") != "succeeded":
+        return []
+    ev_obj = val.get("evidence")
+    if isinstance(ev_obj, dict) and isinstance(ev_obj.get("value"), dict):
+        raw_adm = ev_obj["value"].get("admitted")
+        if isinstance(raw_adm, list):
+            return [n for n in raw_adm if isinstance(n, str) and n]
+    rc = val.get("receiptContent")
+    if isinstance(rc, str) and rc:
+        try:
+            parsed = json.loads(rc)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and isinstance(parsed.get("admitted"), list):
+            return [n for n in parsed["admitted"] if isinstance(n, str) and n]
+    disc = val.get("discovery")
+    if isinstance(disc, dict) and isinstance(disc.get("admitted"), list):
+        return [n for n in disc["admitted"] if isinstance(n, str) and n]
+    return []
+
+
 def extract_call_meta(key: str, val: dict[str, Any], change_index: int) -> dict[str, Any]:
     """Extract logical secondary metadata for one ``call:<ref>`` record."""
     call_ref = val.get("callRef") if isinstance(val.get("callRef"), str) and val["callRef"] else key[len(CALL_PREFIX):]
@@ -472,16 +499,7 @@ def extract_call_meta(key: str, val: dict[str, Any], change_index: int) -> dict[
         "changeIndex": change_index,
     }
     if name == "search_tools" and status == "succeeded":
-        names: list[str] = []
-        disc = val.get("discovery")
-        if isinstance(disc, dict) and isinstance(disc.get("admitted"), list):
-            names = [n for n in disc["admitted"] if isinstance(n, str)]
-        else:
-            ev_obj = val.get("evidence")
-            if isinstance(ev_obj, dict) and isinstance(ev_obj.get("value"), dict):
-                raw_adm = ev_obj["value"].get("admitted")
-                if isinstance(raw_adm, list):
-                    names = [n for n in raw_adm if isinstance(n, str)]
+        names = extract_search_tools_admitted(val)
         if names:
             entry["isAdmittedSearchTools"] = True
             entry["admittedToolNames"] = names

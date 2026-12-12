@@ -4,6 +4,7 @@
 //! `implementationHash` v7.
 
 pub mod binding_fallback;
+pub(crate) mod discovery;
 pub(crate) mod implementation;
 pub mod skill_loader;
 pub mod skill_parser;

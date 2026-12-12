@@ -30,7 +30,7 @@
 | [lock_other.go](lock_other.go) | 兜底非 Unix/非 Windows 平台锁实现与仅删空目录 `RemoveEmptyDirOnly` |
 | [response.go](response.go) | 内容寻址附件原子写与防符号链接 SHA-256 验签读（`WriteVerifiedArtifact`/`ReadVerifiedArtifact`/`ReadVerifiedArtifactFile`）、`ValidateContentBlock`、响应去重编解码与 O(1) 浅水合 `ReadRequestResult` |
 | [journal_codec.go](journal_codec.go) | `MaxRecordBytes`（1 MiB）、`Change`/`JournalLine`/`CommitBatch`、变更校验与值规范化、单行编码/严格解码、v7 首行资格判定及响应引用闭包提取 |
-| [journal_index.go](journal_index.go) | 可重建 v9 侧车索引（`IndexVersion = 9`、`ValidationFamily = "journal-v9"`、`RetainGenerations = 2`）、`RowMeta` 抽取与序列化、`manifest.json` 与 `g/<sha256>.idx` 分类/校验/发布/轮换清理及定位 `ReadAt` 辅助 |
+| [journal_index.go](journal_index.go) | 可重建 v9 侧车索引（`IndexVersion = 9`、`ValidationFamily = "journal-v9"`、`RetainGenerations = 2`）、`RowMeta` 抽取与序列化、延迟准入仅读取搜索回执的 `admitted`、`manifest.json` 与 `g/<sha256>.idx` 分类/校验/发布/轮换清理及定位 `ReadAt` 辅助 |
 | [journal_meta.go](journal_meta.go) | 统一内存二级索引 `SecondaryMetaIndex`、纯存储无策略 `CalibrationSlot`、`MsgSlot` 与 O(本轮委派) `ActiveDelegationsByTurn` 增量维护 |
 | [journal_queries.go](journal_queries.go) | 零 `pread` 索引查询：`LoadTurnDelegations`、`LatestConfirmedTurnAttemptSample`、`ActiveCompactionCommitSeq`、`ResolveBranchCallsMeta`/`ResolveBranchRequestsMeta`/`ResolveAllBranchMessagesMeta`、`DeriveAdmittedDeferredOrder`、`FindLastCommittedTurnAnnouncedPoolJSON`、`LatestAttemptStatus`、`ProjectUsage`、`ComputeSummary` 与 `IsPointReadyWithOverlay`（含 `subtree-close:*` 与 `subtree-reparent:*` 活跃屏障阻断） |
 | [journal_replay.go](journal_replay.go) | 64 KiB 流式冷/尾重放、Schema v7 零副作用预检、暖前缀安装与 `GenerationMissing` 1 次重试、单行 SHA-256 校验 `ReadRecordAtSeq`（中段篡改返 `503` / 索引漂移自动 `fallbackToDense()` 自愈）、可写尾行修复与周期/强制派生发布 |

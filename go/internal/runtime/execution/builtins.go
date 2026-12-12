@@ -3,7 +3,6 @@ package execution
 import (
 	"context"
 	"slices"
-	"strings"
 
 	"github.com/LordCasser/solaris-agent/go/internal/definitions"
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
@@ -926,28 +925,7 @@ func (d *ConversationTurnDriver) executeSystemBuiltin(
 		}, nil
 
 	case "search-tools":
-		obj, ok := rawParsed.(map[string]any)
-		if !ok || obj == nil {
-			return CallTerminalUpdate{}, errors.NewService("invalid-arguments", 400, "", nil)
-		}
-		rawQuery, okQ := obj["query"].(string)
-		if !okQ {
-			return CallTerminalUpdate{}, errors.NewService("invalid-arguments", 400, "", map[string]any{"field": "query"})
-		}
-		query := strings.ToLower(strings.TrimSpace(rawQuery))
-		tokens := strings.Fields(query)
-		limit := 10
-		if rawLim, exists := obj["limit"]; exists && rawLim != nil {
-			if n, ok := util.ParseSafeNonNegInt(rawLim); ok && n >= 1 {
-				limit = int(n)
-			}
-		}
-
-		var (
-			matches    []map[string]any
-			admitted   []string
-			candidates []map[string]any
-		)
+		var pool []*definitions.ToolDefinition
 		err := d.core.WithState(ctx, func(st *host.SessionState) error {
 			convMap := st.GetConversation(d.cid)
 			if convMap == nil {
@@ -967,62 +945,62 @@ func (d *ConversationTurnDriver) executeSystemBuiltin(
 				HasCompactionView: compView != nil,
 				HasActiveBGTask:   hasBG,
 			})
-			for _, td := range eval.EffectiveDeferredPool {
-				if td == nil {
-					continue
-				}
-				hay := strings.ToLower(td.Name + " " + td.Description + " " + td.EffectiveGroup() + " " + td.EffectiveKind())
-				matched := len(tokens) == 0
-				for _, tok := range tokens {
-					if strings.Contains(hay, tok) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-				fp, _ := td.Fingerprint()
-				matches = append(matches, map[string]any{
-					"name":        td.Name,
-					"description": td.Description,
-					"group":       td.EffectiveGroup(),
-					"kind":        td.EffectiveKind(),
-				})
-				admitted = append(admitted, td.Name)
-				candidates = append(candidates, map[string]any{
-					"name":        td.Name,
-					"fingerprint": fp,
-				})
-				if len(matches) >= limit {
-					break
-				}
-			}
+			pool = eval.EffectiveDeferredPool
 			return nil
 		})
 		if err != nil {
 			return CallTerminalUpdate{}, err
 		}
-		if matches == nil {
-			matches = []map[string]any{}
+		result, err := surface.SearchDeferredTools(pool, rawParsed)
+		if err != nil {
+			return CallTerminalUpdate{}, err
 		}
-		if admitted == nil {
-			admitted = []string{}
+		matches := make([]map[string]any, 0, len(result.Tools))
+		byName := make(map[string]*definitions.ToolDefinition, len(result.Tools))
+		for _, td := range result.Tools {
+			byName[td.Name] = td
+			matches = append(matches, map[string]any{
+				"name":        td.Name,
+				"description": util.TruncateUTF8Bytes(td.Description, 256),
+				"group":       td.EffectiveGroup(),
+				"kind":        td.EffectiveKind(),
+			})
+		}
+		// Journal discovery metadata carries admitted selections only; discovery hits never enter candidates.
+		var discovery map[string]any
+		if len(result.Admitted) > 0 {
+			candidates := make([]map[string]any, 0, len(result.Admitted))
+			for _, name := range result.Admitted {
+				td := byName[name]
+				if td == nil {
+					for _, p := range pool {
+						if p != nil && p.Name == name {
+							td = p
+							break
+						}
+					}
+				}
+				fp := ""
+				if td != nil {
+					fp, _ = td.Fingerprint()
+				}
+				candidates = append(candidates, map[string]any{"name": name, "fingerprint": fp})
+			}
+			discovery = map[string]any{
+				"requestRef": bctx.requestID,
+				"candidates": candidates,
+			}
 		}
 		val := map[string]any{
-			"query":    rawQuery,
-			"tools":    matches,
-			"matches":  matches,
-			"admitted": admitted,
+			"tools":        matches,
+			"admitted":     result.Admitted,
+			"totalMatched": result.TotalMatched,
 		}
 		encoded, _ := util.MarshalNoEscape(val)
 		return CallTerminalUpdate{
-			Content:  string(encoded),
-			Evidence: &records.CallEvidence{Value: val},
-			Discovery: map[string]any{
-				"requestRef": bctx.requestID,
-				"candidates": candidates,
-			},
+			Content:   string(encoded),
+			Evidence:  &records.CallEvidence{Value: val},
+			Discovery: discovery,
 		}, nil
 
 	case "skill-search":

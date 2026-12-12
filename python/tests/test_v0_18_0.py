@@ -128,7 +128,7 @@ def _sys_text(req: dict[str, Any]) -> str:
 
 
 def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
-    assert solaris_agent.__version__ == "1.2.0"
+    assert solaris_agent.__version__ == "1.3.0"
     assert SESSION_SCHEMA_VERSION == 7
     assert INDEX_VERSION == 9
     assert "conversation_configure" in RESERVED_TOOL_NAMES
@@ -137,7 +137,7 @@ def test_p0_version_index_zero_deps_and_zero_v6_hash_drift() -> None:
 
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.2.0"
+    assert pyproject["project"]["version"] == "1.3.0"
     assert pyproject["project"]["dependencies"] == []
 
     # Reserved tool names cannot be shadowed by host tools

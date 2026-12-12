@@ -21,7 +21,7 @@ const (
 	// MaxToolChangesBytes is the strict UTF-8 byte ceiling for Layer 7 `<tool_changes>` notices.
 	MaxToolChangesBytes = 2048
 
-	toolChangesSearchHint = "Use search_tools to discover and load deferred tools on demand."
+	toolChangesSearchHint = "Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names."
 
 	manageAndCommunicatePrompt = `<conversation_collaboration>
 Coordinate with existing child and peer conversations using the mounted ` + "`conversation_*`" + ` tools:
@@ -45,9 +45,11 @@ Native runtime events (` + "`conversation_consulted`" + `, ` + "`conversation_in
 
 	conversationConfigureGuidanceLine = "- `conversation_configure`: update a strict descendant conversation's model and/or reasoning effort (`idle`/`paused` apply immediately without waking paused targets; `active` queues safely for the next boundary)."
 
-	deferredToolsPrompt = `<deferred_tools>
-Additional domain tools may be available on demand. Call ` + "`search_tools`" + ` with a concise query to discover and load matching deferred tools into your active toolset.
-</deferred_tools>`
+	deferredToolCatalogBytes = 6144
+	deferredCatalogDescBytes = 256
+	deferredToolsGuidance    = "Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names. Only exact names auto-admit; call active tools directly."
+	deferredToolsFooter      = "\n" + deferredToolsGuidance + "\n</deferred_tools>"
+	deferredToolsPrompt      = "<deferred_tools>" + deferredToolsFooter
 )
 
 // SystemPromptInput supplies all deterministic inputs for 8-layer system prompt assembly.
@@ -63,16 +65,17 @@ type SystemPromptInput struct {
 	ActiveTools []*definitions.ToolDefinition
 	// ActiveDomainTools overrides the Layer 4b usagePrompt source when non-nil;
 	// otherwise non-system tools with non-empty UsagePrompt are extracted from ActiveTools.
-	ActiveDomainTools []*definitions.ToolDefinition
-	CanSpawn          bool
-	CanConfigure      bool
-	CanManageChildren bool
-	CanComm           bool
-	HasSubmitOutput   bool
-	HasAskUser        bool
-	HasSearchTools    bool
-	HasTaskBoard      bool
-	SchedulingLimit   *uint64
+	ActiveDomainTools     []*definitions.ToolDefinition
+	CanSpawn              bool
+	CanConfigure          bool
+	CanManageChildren     bool
+	CanComm               bool
+	HasSubmitOutput       bool
+	HasAskUser            bool
+	HasSearchTools        bool
+	EffectiveDeferredPool []*definitions.ToolDefinition
+	HasTaskBoard          bool
+	SchedulingLimit       *uint64
 }
 
 func renderCollaborationPrompt(base string, canConfigure bool) string {
@@ -84,6 +87,66 @@ func renderCollaborationPrompt(base string, canConfigure bool) string {
 		return base[:pos] + "\n" + conversationConfigureGuidanceLine + base[pos:]
 	}
 	return base + "\n" + conversationConfigureGuidanceLine
+}
+
+var catalogNewlineReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func singleLineSummary256(text string) string {
+	return util.TruncateUTF8Bytes(catalogNewlineReplacer.Replace(text), deferredCatalogDescBytes)
+}
+
+// renderDeferredToolCatalog discloses the effective pool without mounting tools or usage prompts.
+func renderDeferredToolCatalog(pool []*definitions.ToolDefinition) string {
+	ordered := slices.Clone(pool)
+	slices.SortFunc(ordered, func(a, b *definitions.ToolDefinition) int {
+		return cmp.Or(cmp.Compare(a.EffectiveGroup(), b.EffectiveGroup()), cmp.Compare(a.Name, b.Name))
+	})
+
+	inline := fmt.Sprintf("<deferred_tools mode=\"inline\" total=\"%d\">", len(ordered))
+	budget := deferredToolCatalogBytes - len(deferredToolsFooter)
+	var full strings.Builder
+	full.WriteString(inline)
+	rows := 0
+	for _, tool := range ordered {
+		group, name, description := tool.EffectiveGroup(), tool.Name, singleLineSummary256(tool.Description)
+		line := fmt.Sprintf("\n- [%s] %s: %s", xmlEscape(group), xmlEscape(name), xmlEscape(description))
+		if full.Len()+len(line) > budget {
+			break
+		}
+		full.WriteString(line)
+		rows++
+	}
+	if rows == len(ordered) {
+		return full.String() + deferredToolsFooter
+	}
+
+	counts := make(map[string]int)
+	for _, tool := range ordered {
+		counts[tool.EffectiveGroup()]++
+	}
+	groups := slices.Sorted(maps.Keys(counts))
+	var summary strings.Builder
+	fmt.Fprintf(&summary, "<deferred_tools mode=\"search\" total=\"%d\">\nGroups: ", len(ordered))
+	for i, group := range groups {
+		line := fmt.Sprintf("%s (%d)", xmlEscape(group), counts[group])
+		if i > 0 {
+			line = ", " + line
+		}
+		remaining := len(groups) - i - 1
+		var omission string
+		if remaining > 0 {
+			omission = fmt.Sprintf(", ... and %d more", remaining)
+		}
+		if summary.Len()+len(line)+len(omission) > budget {
+			if i > 0 {
+				summary.WriteString(", ")
+			}
+			fmt.Fprintf(&summary, "... and %d more", remaining+1)
+			break
+		}
+		summary.WriteString(line)
+	}
+	return summary.String() + deferredToolsFooter
 }
 
 // AssembleSystemPrompt deterministically assembles the static system prompt prefix (Layers 1–5):
@@ -158,7 +221,11 @@ func AssembleSystemPrompt(input SystemPromptInput) string {
 		parts = append(parts, prompts.TaskBoard())
 	}
 	if input.HasSearchTools {
-		parts = append(parts, deferredToolsPrompt)
+		if input.Profile != nil && input.Profile.EffectiveToolPool().Discovery == definitions.ToolDiscoveryAlways {
+			parts = append(parts, deferredToolsPrompt)
+		} else {
+			parts = append(parts, renderDeferredToolCatalog(input.EffectiveDeferredPool))
+		}
 	}
 	if input.SchedulingLimit != nil && *input.SchedulingLimit > 0 && len(input.ActiveTools) > 0 {
 		schedText := strings.ReplaceAll(prompts.SchedulingBase(), "{{limit}}", strconv.FormatUint(*input.SchedulingLimit, 10))
@@ -896,7 +963,7 @@ func renderToolChangesXML(sections []toolChangeSection, searchToolsMounted bool)
 //   - Suppressed on first turn (`diff.SuppressFirstTurn` or no changes);
 //   - Whole-group additions/removals render group-level lines ONLY (never expanded);
 //   - Escapes `& < > " '` via XML entities;
-//   - Appends `Use search_tools to discover and load deferred tools on demand.` ONLY when
+//   - Appends the unified `search_tools` discovery/selection hint ONLY when
 //     `searchToolsMounted == true`.
 func FormatToolChangesNotice(diff ToolsChangedDiff, searchToolsMounted bool) (string, bool) {
 	if diff.SuppressFirstTurn {

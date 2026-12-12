@@ -109,13 +109,36 @@ func BuildRecallContextTool() *definitions.ToolDefinition {
 func BuildSearchToolsTool() *definitions.ToolDefinition {
 	return builtinSystemStub(
 		SearchToolsToolName,
-		"Search deferred domain tools available on this conversation and activate matching ones.",
+		"Discover deferred domain tools with {query, group?, limit?}, or admit tools by exact canonical name with {names}. "+
+			"A case-sensitive full name or an unambiguous exact short name also admits one tool. "+
+			"Admitted tools expose their schemas and usage prompts in the next model request; call active tools directly.",
 		map[string]any{
-			"type":     "object",
-			"required": []any{"query"},
+			"type":                 "object",
+			"additionalProperties": false,
 			"properties": map[string]any{
-				"query": map[string]any{"type": "string"},
-				"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 20},
+				"query": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Keywords, exact tool name, or * to list. Omit when using names.",
+				},
+				"group": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Exact group ID filter (valid with query only).",
+				},
+				"limit": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"maximum":     20,
+					"description": "Maximum discovery results to return (1-20, default 10; valid with query only).",
+				},
+				"names": map[string]any{
+					"type":        "array",
+					"minItems":    1,
+					"maxItems":    20,
+					"items":       map[string]any{"type": "string", "minLength": 1},
+					"description": "Exact canonical deferred tool names to admit in order. Do not combine with query, group, or limit.",
+				},
 			},
 		},
 		"search-tools",

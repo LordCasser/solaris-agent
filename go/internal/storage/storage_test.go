@@ -1388,6 +1388,26 @@ func TestJournalDelegationsZeroPreadCalibrationAndQueries(t *testing.T) {
 			},
 		},
 		{
+			ID: "call:c_discovery_only",
+			Value: map[string]any{
+				"callRef":        "c_discovery_only",
+				"conversationId": "main",
+				"name":           "search_tools",
+				"status":         "succeeded",
+				"receiptContent": `{"tools":[{"name":"tool_discovered"}]}`,
+			},
+		},
+		{
+			ID: "call:c_explicitly_empty",
+			Value: map[string]any{
+				"callRef":        "c_explicitly_empty",
+				"conversationId": "main",
+				"name":           "search_tools",
+				"status":         "succeeded",
+				"receiptContent": `{"tools":[{"name":"tool_discovered"}],"admitted":[]}`,
+			},
+		},
+		{
 			ID: "request:req_cal",
 			Value: map[string]any{
 				"requestRef":           "req_cal",
@@ -1495,7 +1515,7 @@ func TestJournalDelegationsZeroPreadCalibrationAndQueries(t *testing.T) {
 	}
 
 	// 3. Physical-order DeriveAdmittedDeferredOrder (repeated 20 times to confirm zero map-order nondeterminism).
-	allowed := map[string]struct{}{"tool_z": {}, "tool_a": {}, "tool_m": {}}
+	allowed := map[string]struct{}{"tool_z": {}, "tool_a": {}, "tool_m": {}, "tool_discovered": {}}
 	wantOrder := []string{"tool_z", "tool_a", "tool_m"}
 	for range 20 {
 		gotOrder := j2.DeriveAdmittedDeferredOrder("main", allowed)

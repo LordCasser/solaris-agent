@@ -51,7 +51,7 @@ def _detect_module_version() -> str:
         )
         if match:
             return match.group(1)
-    return "v1.2.0"
+    return "v1.3.0"
 
 
 def _isolated_go_env() -> dict[str, str]:

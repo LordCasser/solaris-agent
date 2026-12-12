@@ -11,11 +11,11 @@ from ...definitions.profile import (
     MIN_BATCH_PER_CALL_OUTPUT_BYTES,
 )
 from ...definitions.skill import SKILL_INLINE_RECEIPT_BYTES, is_valid_skill_id
-from ...definitions.tool import DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND
 from ...errors import ModelError, ServiceError
 from ...llm.transport_diagnostics import public_diagnostics
 from ...records.conversation import load_session_overrides
 from ...records.delegation import load_unseen_settled_delegations_for_turn
+from ...surface.discovery import search_deferred_tools
 from ...surface.skills import (
     DEFAULT_SEARCH_SKILLS_LIMIT,
     resolve_profile_allowed_skill_ids,
@@ -971,19 +971,13 @@ async def execute_builtin_tool(
         return receipt, ev, None, cont
 
     if system_role == "search-tools":
-        if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("query"), str):
-            raise ServiceError("invalid-arguments")
-        query = raw_parsed["query"].strip().lower()
-        tokens = [t for t in query.split() if t]
-        limit = int(raw_parsed.get("limit", 10))
         conv = host.get_conversation(cid)
         eff_surface = (
             compose_turn_surface(pinned_core, host._surface)
             if pinned_core is not None
             else host._surface
         )
-        matches: list[dict[str, Any]] = []
-        admitted_names: list[str] = []
+        pool = []
         if conv is not None:
             resolved = resolve_conversation_tool_states(
                 surface=eff_surface,
@@ -993,25 +987,12 @@ async def execute_builtin_tool(
                 session_overrides=load_session_overrides(host._journal.records),
                 journal=host._journal,
             )
-            for tdef in resolved["deferred_pool"]:
-                t_grp = tdef.group or DEFAULT_TOOL_GROUP
-                t_kind = tdef.kind or DEFAULT_TOOL_KIND
-                hay = f"{tdef.name} {tdef.description} {t_grp} {t_kind}".lower()
-                if not tokens or any(tok in hay for tok in tokens):
-                    matches.append({
-                        "name": tdef.name,
-                        "description": tdef.description,
-                        "group": t_grp,
-                        "kind": t_kind,
-                    })
-                    admitted_names.append(tdef.name)
-                if len(matches) >= limit:
-                    break
-        res = {"tools": matches, "admitted": admitted_names}
+            pool = resolved["deferred_pool"]
+        res = search_deferred_tools(pool, raw_parsed)
         return (
             json.dumps(res, ensure_ascii=False, separators=(",", ":")),
             {"value": res},
-            {"admitted": admitted_names},
+            {"admitted": res["admitted"]} if res["admitted"] else None,
             None,
         )
 

@@ -229,6 +229,41 @@ export function extractPhysicalResultBodyRefs(changes: readonly Change[]): Map<s
   return out;
 }
 
+/** Extract admitted deferred tool names from a succeeded `search_tools` call record.
+ *  Prefers explicit `admitted` in `evidence.value` or `receiptContent` (including explicit `[]`),
+ *  falling back to legacy `discovery.candidates` only on pre-1.3.0 records without `admitted`. */
+export function extractSearchToolsAdmitted(val: Record<string, unknown>): string[] | undefined {
+  if (val.status !== 'succeeded' || val.name !== 'search_tools') return undefined;
+  let explicitAdmitted: unknown[] | undefined;
+  if (isJsonObject(val.evidence) && isJsonObject(val.evidence.value) && Array.isArray(val.evidence.value.admitted)) {
+    explicitAdmitted = val.evidence.value.admitted;
+  } else if (typeof val.receiptContent === 'string' && val.receiptContent.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(val.receiptContent);
+      if (isJsonObject(parsed) && Array.isArray(parsed.admitted)) {
+        explicitAdmitted = parsed.admitted;
+      }
+    } catch {
+      // Non-JSON or malformed receiptContent carries no explicit admitted array.
+    }
+  }
+  if (explicitAdmitted !== undefined) {
+    const names = explicitAdmitted.filter((item): item is string => typeof item === 'string' && item.length > 0);
+    return names.length > 0 ? names : undefined;
+  }
+  if (isJsonObject(val.discovery) && Array.isArray(val.discovery.candidates)) {
+    // Legacy v1.0.0-v1.2.0 TypeScript journal fallback when `admitted` was not recorded in receipt evidence.
+    const names: string[] = [];
+    for (const item of val.discovery.candidates) {
+      if (isJsonObject(item) && typeof item.name === 'string' && item.name.length > 0) {
+        names.push(item.name);
+      }
+    }
+    return names.length > 0 ? names : undefined;
+  }
+  return undefined;
+}
+
 /** Extract neutral `RowMeta` from a logical (post-response-hydration) batch of changes. */
 export function extractRowMeta(
   changes: readonly Change[],
@@ -439,21 +474,7 @@ export function extractRowMeta(
       const status = typeof val.status === 'string' ? val.status : '';
       const dispatchStarted = val.dispatchStarted === true;
 
-      let admittedToolNames: string[] | undefined;
-      if (
-        status === 'succeeded'
-        && name === 'search_tools'
-        && isJsonObject(val.discovery)
-        && Array.isArray(val.discovery.candidates)
-      ) {
-        const names: string[] = [];
-        for (const item of val.discovery.candidates) {
-          if (isJsonObject(item) && typeof item.name === 'string' && item.name.length > 0) {
-            names.push(item.name);
-          }
-        }
-        if (names.length > 0) admittedToolNames = names;
-      }
+      const admittedToolNames = extractSearchToolsAdmitted(val);
 
       const cont = isJsonObject(val.continuation) ? val.continuation : null;
       const p1 = cont !== null && typeof cont.p1 === 'string' ? cont.p1 : undefined;

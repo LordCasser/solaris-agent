@@ -9,6 +9,7 @@ import {
   type ToolOwner,
 } from '../definitions/tool.js';
 import { getBranchMetaView } from '../records/branchMetaView.js';
+import { extractSearchToolsAdmitted } from '../records/metaIndex.js';
 import {
   emptyOverridesLayer,
   loadConversationMessages,
@@ -360,16 +361,10 @@ export function deriveAdmittedDeferredTools(
     if (!key.startsWith('call:')) continue;
     const value = records.get(key);
     if (!isJsonObject(value)) continue;
-    if (value.conversationId !== conversationId || value.status !== 'succeeded' || value.name !== 'search_tools') continue;
-    if (!isJsonObject(value.discovery) || !Array.isArray(value.discovery.candidates)) continue;
+    if (value.conversationId !== conversationId) continue;
+    const names = extractSearchToolsAdmitted(value);
+    if (names === undefined || names.length === 0) continue;
     const callRef = key.slice('call:'.length);
-    const names: string[] = [];
-    for (const item of value.discovery.candidates) {
-      if (isJsonObject(item) && typeof item.name === 'string' && item.name.length > 0) {
-        names.push(item.name);
-      }
-    }
-    if (names.length === 0) continue;
     hits.push({
       commitSeq: firstCommitSeq(key) ?? Number.MAX_SAFE_INTEGER,
       declOrder: declOrderByCallRef.get(callRef) ?? Number.MAX_SAFE_INTEGER,

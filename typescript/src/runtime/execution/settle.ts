@@ -365,8 +365,8 @@ export async function executeCompletionGate(
       ? basePort
       : {
           ...basePort,
-          captureSnapshot: () => {
-            const snap = basePort.captureSnapshot();
+          captureSnapshot: includeDeferredToolCatalog => {
+            const snap = basePort.captureSnapshot(includeDeferredToolCatalog);
             return {
               ...snap,
               messages: [

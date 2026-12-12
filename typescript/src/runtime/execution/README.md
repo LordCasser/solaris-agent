@@ -14,11 +14,11 @@
 | 文件 | 功能说明 |
 |---|---|
 | [quotas.ts](quotas.ts) | 实现 Tier 1 单轮软预算跟踪器 `TurnQuotaTracker` 与 Tier 3 会话累计 Token 水位判定，重导出 `createStreamIdleWatchdog` 与 `createToolWatchdog` |
-| [compaction.ts](compaction.ts) | 实现单飞双水位 `CompactionCoordinator`（75% 后台异步单飞 + 95% 阻塞单飞复用；使用 L0 `raceWithAbort` 消除与 `types.ts` 的类型环；前缀拟合经 `buildSidebandResponseFormat('compaction', COMPACTION_PLAN_SCHEMA)` 与目标协议 `ProviderType` 完整计入结构化输出 schema 估算预算；所有 `finally` 结案分支调用 `onSettled` 回调支撑零轮询 `whenIdle()`） |
+| [compaction.ts](compaction.ts) | 实现单飞双水位 `CompactionCoordinator`（75% 后台异步单飞 + 95% 阻塞单飞复用；使用 L0 `raceWithAbort` 消除与 `types.ts` 的类型环；禁用工具时预算拟合与实际请求均省略延迟目录；前缀拟合经 `buildSidebandResponseFormat('compaction', COMPACTION_PLAN_SCHEMA)` 与目标协议 `ProviderType` 完整计入结构化输出 schema 估算预算；所有 `finally` 结案分支调用 `onSettled` 回调支撑零轮询 `whenIdle()`） |
 | [types.ts](types.ts) | 定义 `DirectiveControl`、`ReducedBehaviorSet`、`TurnDriverHost`（`terminateSubtree` 取代 `closeSubtree`，新增 `onIdleChange?: () => void`）、`DriverExecutionContext`、`PendingDirectiveItem`、`PendingCancelState`（移除 `closeConversation`）与批次条目类型 |
 | [boundary.ts](boundary.ts) | 实现 `BoundaryCommit` 漏斗：有效 surface 合成、顺序绑定投影 `applyBindingDelta`、实时 `bindingFallback`、三点重检谓词、经 `resolveEffectiveMaxSessionTokens` 统一解析 Profile 默认 vs 显式 `null` 会话配额、透传有效 `protocol` 经 `llm/estimate.ts` 计算协议感知上下文预算、持久化指令/收件箱/委派/调度结果排空与 `FrozenRequest` 构造 |
 | [sampling.ts](sampling.ts) | 实现 `Sampling` 相位编排与步内有界退避重试循环、HITL 可重武装截止定时器与 `context-overflow` 至多一次 `BlockingCompact` 重试 |
-| [builtins.ts](builtins.ts) | 实现全部内置系统工具的批次准入与执行：`submit_turn_output`、`ask_user`（持久化 `replay: 'safe'`）、`task_board`、`background_task`、`search_tools`、`search_skills`、`load_skill`、`read_artifact`、`recall_context`（透传有效 `protocol`）及八大 `conversation_*` 协作工具（含 `conversation_terminate`） |
+| [builtins.ts](builtins.ts) | 实现全部内置系统工具的批次准入与执行：`submit_turn_output`、`ask_user`（持久化 `replay: 'safe'`）、`task_board`、`background_task`、`search_tools`（仅持久化 `admitted` 确定的接纳候选）、`search_skills`、`load_skill`、`read_artifact`、`recall_context`（透传有效 `protocol`）及八大 `conversation_*` 协作工具（含 `conversation_terminate`） |
 | [dispatch.ts](dispatch.ts) | 实现领域工具批次准入、五车道并发调度、Point 1/2 派发前原子复核、在 `call:<callRef>` 持久化 `replay: 'safe' \| 'unsafe'`（并在状态更新与活态取消中严格保真）、`ApprovalGate` 并发槽位释放与上下文感知回执投影 |
 | [settle.ts](settle.ts) | 实现 `CompletionGate`（Step ① 后台工具；Step ② 基于 `BranchMetaView.delegationsForTurn` 的 O(本轮委派数) 委派门控；Step ③ 结算策略与 `Paused(host_pause)`）以及轮次完成/取消/失败终态收口（`cancel` 不再关闭 `persistent` 对话） |
 | [recoveryHitl.ts](recoveryHitl.ts) | 从 `recovery.ts` 拆出的 HITL 恢复子模块：收集未配对 `running` HITL 调用（`collectUnpairedHitlCallsForConversation`）、构造 `PausedUnpairedHitlPlan`（`preparePausedUnpairedHitlForResume`）及兼容态存活待决 HITL 异步续跑（`resumeDriverRecoveredPendingInteractions`，派发线性化点持久化 `replay` 并在取消时同步保留 `effectUncertain`） |

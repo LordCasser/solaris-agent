@@ -438,49 +438,18 @@ pub(crate) fn search_allowed_skills(
         None => Vec::new(),
     };
 
-    let q_lower = q_trimmed.to_ascii_lowercase();
-    let is_wildcard = q_lower == "*";
-    let tokens: Vec<&str> = q_lower.split_whitespace().collect();
-
-    let mut scored: Vec<(usize, &NormalizedSkill)> = Vec::new();
-    for entry in entries {
-        if let Some(p) = prefix
-            && !p.is_empty()
-            && !entry.id.starts_with(p)
-        {
-            continue;
-        }
-        let score = if is_wildcard {
-            1
-        } else {
-            let id_low = entry.id.to_ascii_lowercase();
-            let name_low = entry.name.to_ascii_lowercase();
-            let desc_low = entry.description.to_ascii_lowercase();
-            let when_low = entry
-                .when_to_use
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let mut s = 0usize;
-            for tok in &tokens {
-                if id_low.contains(*tok) || name_low.contains(*tok) {
-                    s += 2;
-                } else if desc_low.contains(*tok) || when_low.contains(*tok) {
-                    s += 1;
-                }
-            }
-            s
-        };
-        if score > 0 {
-            scored.push((score, entry));
-        }
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
-    let total_matched = scored.len();
-    let matches: Vec<Value> = scored
+    let eligible = entries
+        .into_iter()
+        .filter(|entry| prefix.is_none_or(|p| entry.id.starts_with(p)));
+    let ranked = super::discovery::ranked(q_trimmed, eligible, |entry| {
+        let when = entry.when_to_use.as_deref().unwrap_or_default();
+        (&entry.id, &entry.name, [entry.description.as_str(), when])
+    });
+    let total_matched = ranked.len();
+    let matches: Vec<Value> = ranked
         .into_iter()
         .take(eff_limit)
-        .map(|(_, e)| {
+        .map(|e| {
             let mut item = json!({
                 "id": e.id,
                 "name": e.name,

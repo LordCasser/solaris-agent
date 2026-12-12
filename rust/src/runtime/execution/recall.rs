@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::definitions::MIN_BATCH_PER_CALL_OUTPUT_BYTES;
+use crate::definitions::{MIN_BATCH_PER_CALL_OUTPUT_BYTES, SidebandToolsMode};
 use crate::errors::{Error, Result};
 use crate::records::conversation::load_compaction_view;
 use crate::runtime::context::units::resolve_unit_physical_range;
@@ -163,6 +163,7 @@ pub(crate) async fn run_recall_context(
     );
     let mut opts = SidebandOptions::new(directive);
     opts.purpose = "recall".to_owned();
+    opts.tools_mode = SidebandToolsMode::Disabled;
     opts.cancel = cancel;
     opts.abort_if_over_budget = true;
     if let Some(res) = run_sideband(session, conversation_id, opts).await? {

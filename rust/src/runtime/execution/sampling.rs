@@ -199,17 +199,9 @@ impl ConversationTurnDriver {
                     &profile,
                     eff_surface.workspace_instructions(),
                     &active_binding,
-                    &assembled.tools,
+                    &assembled,
                     &loaded_skills,
                     skill_disc.catalog_text.as_deref(),
-                    assembled.can_spawn,
-                    assembled.can_configure,
-                    assembled.can_manage_children,
-                    assembled.can_comm,
-                    assembled.has_submit_output,
-                    assembled.has_ask_user,
-                    assembled.has_search_tools,
-                    assembled.scheduling_limit,
                 );
                 let sched_msgs = if scheduling_enabled {
                     build_scheduling_delivery_messages(st.journal.working_set(), &self.cid, turn_id)

@@ -11,7 +11,7 @@ import type { ContentBlock, ModelMessage, ModelResponseFormat, ModelTool } from 
 import { getBranchMetaView } from '../../records/branchMetaView.js';
 import type { CompactionViewRecord } from '../../records/conversation.js';
 import { newRef } from '../../util/ids.js';
-import { clone, isJsonObject } from '../../util/json.js';
+import { alignUtf8Down, clone, isJsonObject } from '../../util/json.js';
 import { toolFingerprint } from '../../surface/snapshot.js';
 import { providerToolReceiptMessages, type LogicalModelMessage } from './messages.js';
 import { schedulingMessages, type ScheduleHistoryEntry, type ScheduleProjection } from '../scheduler/scheduleProjection.js';
@@ -113,6 +113,77 @@ function escapeXml(text: string): string {
 
 function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+const DEFERRED_CATALOG_BYTES = 6_144;
+const DEFERRED_CATALOG_DESC_BYTES = 256;
+const DEFERRED_TOOL_GUIDE =
+  'Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names. Only exact names auto-admit; call active tools directly.';
+const TOOL_CHANGES_DEFERRED_GUIDE =
+  'Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names.';
+
+function truncateSingleLineUtf8(text: string, maxBytes: number): string {
+  const singleLine = text.replace(/\r\n?|\n/g, ' ');
+  const buf = Buffer.from(singleLine, 'utf8');
+  if (buf.length <= maxBytes) return singleLine;
+  const end = alignUtf8Down(buf, maxBytes);
+  return buf.subarray(0, end).toString('utf8');
+}
+
+function formatBoundedGroupLine(entries: readonly string[], maxBytes: number): string {
+  const prefix = 'Groups: ';
+  const full = `${prefix}${entries.join(', ')}`;
+  if (Buffer.byteLength(full, 'utf8') <= maxBytes) return full;
+  const chosen: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const remaining = entries.length - (i + 1);
+    const body = chosen.length === 0 ? entries[i]! : `${chosen.join(', ')}, ${entries[i]!}`;
+    const suffix = remaining > 0 ? `, ... and ${remaining} more` : '';
+    const candidate = `${prefix}${body}${suffix}`;
+    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
+      chosen.push(entries[i]!);
+    } else {
+      break;
+    }
+  }
+  if (chosen.length === 0) return `${prefix}... and ${entries.length} more`;
+  const omitted = entries.length - chosen.length;
+  return omitted === 0
+    ? `${prefix}${chosen.join(', ')}`
+    : `${prefix}${chosen.join(', ')}, ... and ${omitted} more`;
+}
+
+export function buildDeferredToolCatalog(
+  pool: readonly ToolDefinition[],
+  mode: 'auto' | 'always',
+): string {
+  const footer = `${DEFERRED_TOOL_GUIDE}\n</deferred_tools>`;
+  if (mode === 'always') return `<deferred_tools>\n${footer}`;
+
+  const groupOf = (tool: ToolDefinition): string => tool.group ?? DEFAULT_TOOL_GROUP;
+  const sorted = [...pool].sort((a, b) => asciiCompare(groupOf(a), groupOf(b)) || asciiCompare(a.name, b.name));
+  const inlineOpen = `<deferred_tools mode="inline" total="${pool.length}">\n`;
+  const lines: string[] = [];
+  let bytes = Buffer.byteLength(inlineOpen + footer, 'utf8');
+  for (const tool of sorted) {
+    const summaryDesc = truncateSingleLineUtf8(tool.description, DEFERRED_CATALOG_DESC_BYTES);
+    const line = `- [${escapeXml(groupOf(tool))}] ${escapeXml(tool.name)}: ${escapeXml(summaryDesc)}\n`;
+    bytes += Buffer.byteLength(line, 'utf8');
+    if (bytes > DEFERRED_CATALOG_BYTES) break;
+    lines.push(line);
+  }
+  if (lines.length === pool.length) return inlineOpen + lines.join('') + footer;
+
+  const counts = new Map<string, number>();
+  for (const tool of sorted) {
+    const group = groupOf(tool);
+    counts.set(group, (counts.get(group) ?? 0) + 1);
+  }
+  const entries = [...counts].map(([group, count]) => `${escapeXml(group)} (${count})`);
+  const summaryOpen = `<deferred_tools mode="search" total="${pool.length}">\n`;
+  const available = Math.max(0, DEFERRED_CATALOG_BYTES - Buffer.byteLength(`${summaryOpen}\n${footer}`, 'utf8'));
+  const groupsLine = formatBoundedGroupLine(entries, available);
+  return `${summaryOpen}${groupsLine}\n${footer}`;
 }
 
 /** Build the compact `AnnouncedToolPool` snapshot from effective available domain tools (`active ∪ deferred`). */
@@ -285,7 +356,7 @@ export function buildToolChangesNotice(params: {
 
   const openTag = '<tool_changes>\n';
   const tailGuide = searchToolsMounted
-    ? '\nUse search_tools to discover and load deferred tools on demand.'
+    ? `\n${TOOL_CHANGES_DEFERRED_GUIDE}`
     : '';
   const closeTag = `${tailGuide}\n</tool_changes>`;
 

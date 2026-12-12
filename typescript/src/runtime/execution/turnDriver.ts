@@ -365,8 +365,8 @@ export class ConversationTurnDriver implements DriverDrainContext {
     return assembleDriverCapabilities(this, conv, surfaceOverride);
   }
 
-  captureSidebandSnapshot(): SidebandSnapshot {
-    return captureDriverSidebandSnapshot(this);
+  captureSidebandSnapshot(includeDeferredToolCatalog?: boolean): SidebandSnapshot {
+    return captureDriverSidebandSnapshot(this, includeDeferredToolCatalog);
   }
 
   currentContextBudget(): ContextBudgetSnapshot {

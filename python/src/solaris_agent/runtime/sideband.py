@@ -403,7 +403,7 @@ async def run_sideband(
                 has_submit_output=assembled["flags"]["has_submit_output"],
                 has_ask_user=assembled["flags"]["has_ask_user"],
                 has_task_board=assembled["flags"]["has_task_board"],
-                has_search_tools=assembled["flags"]["has_search_tools"],
+                deferred_catalog_text=assembled["deferred_catalog_text"],
                 scheduling_limit=assembled["flags"]["scheduling_limit"],
             )
             raw_wt = assembled["wire_tools"]

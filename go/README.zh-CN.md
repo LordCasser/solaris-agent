@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.2.0`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
+`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.3.0`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
 
 可选的 stdio MCP 工具源能力拆在独立子模块 `github.com/LordCasser/solaris-agent/go/mcp`（`package solarismcp`，基于官方 `github.com/modelcontextprotocol/go-sdk`）中。不接入 MCP 的业务方只依赖主模块即可，不会引入任何 MCP 依赖。
 
@@ -13,9 +13,9 @@
 ## 安装、运行环境与本地验证
 
 ```sh
-go get github.com/LordCasser/solaris-agent/go@v1.2.0
+go get github.com/LordCasser/solaris-agent/go@v1.3.0
 # 可选独立 stdio MCP 子模块：
-go get github.com/LordCasser/solaris-agent/go/mcp@v1.2.0
+go get github.com/LordCasser/solaris-agent/go/mcp@v1.3.0
 ```
 
 - **Go 工具链**：要求 `>= 1.24.0`（用于泛型三态 `Override[T]` 的 `json:",omitzero"`、`iter.Seq2` 事件流以及 `testing.T.Context`）。
@@ -158,6 +158,14 @@ func main() {
 
 ---
 
+## 延迟工具发现与选择
+
+在 `tool-conversations@1.3.0`（[提案](../openspec/changes/archive/2026-12-12-separate-discovery-and-admission/proposal.md)）中，`toolPool.discovery: "auto"` 在首轮模型请求中展示当前对话允许检索的延迟工具目录（单条描述折叠换行并截断至 256 UTF-8 字节），总目录超过 6,144 UTF-8 字节时改为有界的分组计数摘要。`"always"` 模式使用固定指引，工具池变化时沿用同一前缀。
+
+`search_tools` 使用兼容主流 LLM Provider 的平铺对象参数 Schema：`search_tools({query, group?, limit?})` 先全量排序再分页，回执包含 `totalMatched`；仅区分大小写的规范全名或唯一的 MCP 短名可自动准入单个工具；`search_tools({names})` 按调用方顺序批量选择规范名称并去重，任一名称不可用时整批失败。下一次请求按 Journal 物理准入顺序挂载工具 Schema。原先依赖模糊查询激活工具的脚本应改用 `names`。`search_skills` 复用同一排序规则，正文仍由 `load_skill({id})` 返回。
+
+---
+
 ## 不透明句柄边界与公开导出
 
 根包 `package solarisagent` 将全部 **11 个有状态运行时句柄**封装为独立不透明结构体，仅持有未导出的私有指针，底层日志、表面快照、锁句柄与内部协调方法不会泄漏到公共边界：
@@ -207,7 +215,7 @@ func main() {
 | [streams.go](streams.go) | 不透明句柄 `WatchStream`、`InteractionChannel`（含 `OpenInteractionRequest`）与 `InteractionSubscription`。 |
 | [export_audit_test.go](export_audit_test.go) | 基于 `go/types` 的自动化公开导出审计（11 个不透明句柄、零遗留别名、零受禁内部类型泄漏）、常量/工厂校验及根包端到端冒烟测试。 |
 | [protocols_e2e_test.go](protocols_e2e_test.go) | 基于本地 `httptest` 的三协议端到端测试，覆盖 `chat-completions`、`openai-responses`、`anthropic-messages` 及单 Provider 多协议覆写与 `route_handoff`。 |
-| [adversarial_e2e_test.go](adversarial_e2e_test.go) | Pre-1.0 黄金冻结验收 G1-G3 与 P1-P3、多对话协作、HITL 与零轮询 `WhenIdle`、`SkillLoader` 热重载 + `UpdateSurface` + `BindingFallback`、时间线/用量/冷重开测试及审查回归用例。 |
+| [adversarial_e2e_test.go](adversarial_e2e_test.go) | Pre-1.0 黄金冻结验收 G1-G3 与 P1-P3、多对话协作、HITL 与零轮询 `WhenIdle`、`SkillLoader` 热重载 + `UpdateSurface` + `BindingFallback`、时间线/用量/冷重开测试、延迟工具发现与选择及审查回归用例。 |
 | [v1_2_0_watch_decoupling_test.go](v1_2_0_watch_decoupling_test.go) | `session-service@1.2.0` `WatchStream` 解耦与有界配置全 14 场景 `-race` 对抗测试（`includeTypes`/`excludeTypes`、统一 `snapshot` 过滤、两级有界配置校验与优先级、4 并发子对话因果屏障 `delta` 无损合并、零 `delta` 订阅下 `hadDelta`/`retryOnMidStream` 不变式、`ConversationHandle.Watch` 对齐、动态环形扩容超 128 条及零 `implementationHash` v7 漂移）。 |
 | [sigkill_recovery_test.go](sigkill_recovery_test.go) | 真实子进程 `SIGKILL` 崩溃两阶段恢复（工具执行途中与孤儿尝试）以及多进程 `lockScope: "session"` 并发、无锁 `InspectSession` 与历史只读 `ForkSession` 测试。 |
 

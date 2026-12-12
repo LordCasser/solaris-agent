@@ -16,7 +16,8 @@
 | 文件 | 功能说明 |
 | --- | --- |
 | [reentrancy.go](reentrancy.go) | 零 `unsafe` 混合提交锁重入守卫：`WithCommitLock`、`WithoutCommitLock`、`EnterCommitCallbackScope`、`IsInCommitLock` 与 `CheckNotReentrant`（`409 reentrant-surface-update`） |
-| [skills.go](skills.go) | 纯内存规范化技能索引 `NormalizedSkill`、`CanonicalSkillDescriptor`、`NormalizeSkillDefinition`、前缀与显式 ID 校验、非静默两阶段目录披露 `EvaluateSkillDisclosure`、`SearchAllowedSkills` 与描述符差异计算 |
+| [skills.go](skills.go) | 纯内存规范化技能索引 `NormalizedSkill`、`CanonicalSkillDescriptor`、`NormalizeSkillDefinition`、前缀与显式 ID 校验、非静默两阶段目录披露 `EvaluateSkillDisclosure`、`SearchAllowedSkills` 按共享发现排序分页与描述符差异计算 |
+| [discovery.go](discovery.go) | 工具与技能共用的 ASCII 不区分大小写排序，以及延迟工具的查询、精确组过滤和原子名称选择。 |
 | [model_defaults.go](model_defaults.go) | 代次缓存零密钥 `ModelDefaultsSnapshot`、`ProfileModelDefaults`（`FallbackEffort`）、`ModelCapabilitySummary`、`ResolveFallbackEffort`（三级内置规则）与 `BuildModelDefaultsSnapshot` |
 | [snapshot.go](snapshot.go) | 不可变 `HostSurfaceSnapshot`、`EffectiveSurface`、`CatalogModel`、`BuildSurfaceSnapshot`、规范化 Provider/Profile/Surface 描述符、`IsSurfaceShrunk`、`DiffSnapshots`、`InFlightToolTracker` 及深拷贝隔离读取器 |
 | [binding_fallback.go](binding_fallback.go) | `BindingFallbackPolicy`（`Fallback`/`Strict`/`Custom`）、五相位统一纯解析器 `ResolveBindingWithFallback`（内建 panic 恢复与回调重入作用域）、L3 队列增量投影 `ProjectBindingDeltaL3` 与显式行为基线回落 |

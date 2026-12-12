@@ -4,8 +4,12 @@
 
 阅读说明：
 
-- **当前验收基线（`v1.2.0` 四语言对齐正式发布，根规格基线 `1.2.0`）**：四语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`、`go/`）、源码外实际分发包/独立模块消费检查（npm / PyPI / crates.io / Go Module Proxy）以及参考 HTTP 交付层对照脚本（[scripts/check-http-contract.py](../scripts/check-http-contract.py) 与 `go/examples/http_server`）共同验证。
+- **当前验收基线（`v1.3.0` 四语言对齐正式发布，根规格基线 `1.3.0`）**：四语言一致性由各语言原生测试套件（`typescript/test/`、`rust/tests/`、`python/tests/`、`go/`）、源码外实际分发包/独立模块消费检查（npm / PyPI / crates.io / Go Module Proxy）及独立 `software-architect` 对抗审查共同验证。
 - **历史记录时效**：2026-10 阶段条目中引用的其余 15 个 `scripts/check-*-contract.py` 驱动的是 2026-11-02 原生重写前的夹具程序（现已归档至 `archive/`，分类见 [scripts/README.md](../scripts/README.md)）。这些条目保留当时的运行数字与验收事实，不代表在当前代码树上重跑了已退役夹具；其测试语义已全部迁入各语言原生测试套件。
+
+## 2026-12-12 `v1.3.0` 工具与技能发现及准入分离四语言对齐（`tool-conversations@1.3.0`）
+
+归档 [2026-12-12-separate-discovery-and-admission](../openspec/changes/archive/2026-12-12-separate-discovery-and-admission/verification.md)，以 1.x 行为收敛例外升级 **`tool-conversations@1.3.0`**（其余 11 项共同 Schema 不变，沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，现有 `1.0.0`–`1.2.0` 数据卷零迁移），经独立 `software-architect` 跨语言对抗审查与复审清零全部 `2 P1 / 2 P2` 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，根规格基线与四语言同步对齐正式发布至 **`1.3.0`**（对齐标签 `v1.3.0` / `go/v1.3.0` / `go/mcp/v1.3.0`）：覆盖 6,144 字节有界目录与单条 256 字节单行描述截断、贪心 `... and M more` 分组计数降级、平铺 LLM Provider 兼容 `search_tools` 参数 Schema、统一工具/技能纯排序与 `*` 通配符保序、精确准入与原子批量 `names` 选择、四语言实时重算有效延迟池、Go/Python `discovery` 卫生与 TypeScript/Python 共享 `extractSearchToolsAdmitted` 提取器（含 `1.0.0`–`1.2.0` 旧卷兼容回退）、Rust/Python `recall` 合成无工具对齐，及四语言统一 `<deferred_tools>`/`<tool_changes>` 指引。实测结果：TypeScript **536/536** + `npm run check` + `npm run test:package`（`1.3.0`, 298 entries）；Python **462 passed + 249 subtests** + `uv lock --check` + `solaris_agent-1.3.0-py3-none-any.whl`（default & `--mcp`, 154 entries）；Rust **493/495**（default / `--features mcp`）+ `solaris-agent-1.3.0.crate`（238 entries, `default + preserve_order`，已清理 `rust/target`）；Go 核心 23 包 + `go/mcp` `-race`/`go vet`/双平台交叉编译 + `check-package.py --mcp`（`v1.3.0`）；`scripts/check-release.py --tag v1.3.0` 与五目录 `openspec validate --all --strict` 全通过。
 
 ## 2026-12-09 `v1.2.0` WatchStream 解耦、无损增量合并与两级有界配置四语言对齐
 

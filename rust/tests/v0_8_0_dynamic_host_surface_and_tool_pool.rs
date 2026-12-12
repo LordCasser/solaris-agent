@@ -2118,7 +2118,8 @@ async fn v080_sideband_tools_mode_inherit_vs_disabled_and_on_complete_hot_update
     let dir = tempfile::tempdir().unwrap();
 
     let mut p = ProfileOptions::new("main", "Sideband test", "prov/fast");
-    p.tools = vec!["echo_t".into()];
+    p.tools = vec!["echo_t".into(), "lookup".into()];
+    p.deferred_tools = vec!["lookup".into()];
     p.tool_pool = Some(ToolPoolConfig {
         mode: ToolPoolMode::Dynamic,
         groups: vec!["mcp:*".into()],
@@ -2158,7 +2159,10 @@ async fn v080_sideband_tools_mode_inherit_vs_disabled_and_on_complete_hot_update
         vec![define_profile(p).unwrap()],
         vec![default_provider()],
     );
-    srv_opts.registered_tools = vec![make_tool("echo_t", json!({"echoed": "hello"}))];
+    srv_opts.registered_tools = vec![
+        make_tool("echo_t", json!({"echoed": "hello"})),
+        make_tool("lookup", json!({})),
+    ];
     srv_opts.protocol = Some(Arc::clone(&proto) as Arc<dyn Protocol>);
 
     let srv = Arc::new(create_agent_server(srv_opts).unwrap());
@@ -2194,6 +2198,7 @@ async fn v080_sideband_tools_mode_inherit_vs_disabled_and_on_complete_hot_update
     let req_inh = proto.requests.lock().unwrap().last().unwrap().clone();
     assert!(req_inh["payload"]["tools"].as_array().unwrap().len() >= 2);
     assert_eq!(req_inh["payload"]["toolChoice"], json!("none"));
+    assert!(req_inh["payload"]["messages"][0]["content"].as_str().unwrap().contains("<deferred_tools"));
     assert!(
         find_tool_changes_notice(req_inh["payload"]["messages"].as_array().unwrap()).is_none(),
         "sideband MUST NEVER carry Layer 7 notices"
@@ -2216,6 +2221,7 @@ async fn v080_sideband_tools_mode_inherit_vs_disabled_and_on_complete_hot_update
         "Disabled mode MUST omit toolChoice"
     );
     let dis_msgs = req_dis["payload"]["messages"].as_array().unwrap();
+    assert!(!dis_msgs[0]["content"].as_str().unwrap().contains("<deferred_tools"));
     assert!(
         !dis_msgs
             .iter()

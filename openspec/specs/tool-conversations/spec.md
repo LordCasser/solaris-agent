@@ -1,6 +1,6 @@
 # tool-conversations Specification
 
-共同 Schema：`tool-conversations@1.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
+共同 Schema：`tool-conversations@1.3.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
 
 设计依据：[对话执行与委派](../../../docs/design/runtime/05-conversations.md)、[服务接口](../../../docs/design/service/02-api.md)。
 
@@ -389,7 +389,11 @@ Schema v7 中持久化的 `call:<callRef>` 记录在三语言均 SHALL 记录顶
 - **THEN** 坐标精读与预算不足时的问题检索均直接返回原单元证据（超长时走 `p1.` 续读），新增 `purpose: 'recall'` 辅助模型请求数均为 `0`
 
 ### Requirement: 延迟发现名单属于宿主的 conversation 声明
-工具的最终投递方式 `effectiveDelivery(tool, profile)` MUST 按唯一确定优先级解析：① 若 `Profile.deferredTools` 包含 `tool.name` -> `'deferred'`；② 否则若 `tool.delivery` 已声明 -> `tool.delivery`；③ 否则若所属动态组声明了 `group.delivery` -> `group.delivery`；④ 否则核心工具默认 `'eager'`，动态组工具取 `Profile.toolPool.dynamicDelivery ?? 'deferred'`。当对话配置 `toolPool.discovery: 'always'` 时，即使当前 `deferredPool` 暂时为空（如异步 MCP 仍在后台连接），运行时 SHALL 从首轮起恒定挂载 `search_tools` 及常量 `<deferred_tools>` 指引；当 `discovery` 为默认 `'auto'` 时，仅当有效 `deferredPool` 非空时同源挂载 `search_tools`。此外，只要本对话存在活跃的后台任务，运行时 MUST 保持挂载内置 `background_task` 控制工具，即使原生产该后台任务的工具组此后被禁用或移除。
+工具的最终投递方式 `effectiveDelivery(tool, profile)` MUST 按唯一确定优先级解析：① 若 `Profile.deferredTools` 包含 `tool.name` -> `'deferred'`；② 否则若 `tool.delivery` 已声明 -> `tool.delivery`；③ 否则若所属动态组声明了 `group.delivery` -> `group.delivery`；④ 否则核心工具默认 `'eager'`，动态组工具取 `Profile.toolPool.dynamicDelivery ?? 'deferred'`。在 `tool-conversations@1.3.0` 中：
+- 当对话配置 `toolPool.discovery: 'always'` 时，即使当前有效延迟池暂时为空（如异步 MCP 仍在后台连接），运行时 SHALL 从首轮起恒定挂载 `search_tools` 及常量 `<deferred_tools>` 指引（保持跨轮前缀字节恒定）；
+- 当 `discovery` 为默认 `'auto'` 且当前有效延迟池（含本分支已准入的延迟工具，避免准入本身改写前缀）非空时，运行时 SHALL 同源挂载 `search_tools` 并在 Layer 4a 注入严格有界（总计 `<= 6144` UTF-8 字节）的 `<deferred_tools>` 目录：单条描述先折叠换行并截断至 `<= 256` UTF-8 字节再做 XML 转义；全量条目加尾部统一指引不超过 `6144` 字节时输出 `<deferred_tools mode="inline" total="N">` 清单（不含参数 Schema 与 `usagePrompt`），否则输出 `<deferred_tools mode="search" total="N">` 与按 ASCII 升序排列的 `Groups: ...` 计数行（分组行本身超限时按条目边界贪心截断并附 `... and M more`）；
+- `sideband` / `probe` / `compaction` 等在 `toolsMode: 'disabled'` 时 SHALL 省略 `<deferred_tools>` 目录与指引（采样载荷与预算估算保持同源一致）；
+- 此外，只要本对话存在活跃的后台任务，运行时 MUST 保持挂载内置 `background_task` 控制工具，即使原生产该后台任务的工具组此后被禁用或移除。
 
 #### Scenario: Profile 无延迟工具交集时不挂载 search_tools
 - **WHEN** `Profile` 使用默认 `discovery: 'auto'` 且未配置 `deferredTools`（或当前对话有效延迟交集为空）
@@ -397,21 +401,29 @@ Schema v7 中持久化的 `call:<callRef>` 记录在三语言均 SHALL 记录顶
 
 #### Scenario: discovery='always' 在异步 deferred MCP 到达前后保持前缀恒定且活跃后台任务保活 background_task
 - **WHEN** `Profile` 配置 `toolPool: { mode: 'dynamic', groups: ['mcp:*'], dynamicDelivery: 'deferred', discovery: 'always' }`，第 1 轮时后台 MCP 尚未就绪，第 2 轮前 `mcp:github` 异步注入；另有一后台任务运行期间其所属组被禁用
-- **THEN** 第 1 轮与第 2 轮出站请求的 `tools` 数组与顶部 `system[0]` 完全逐字节一致（均含常量 `search_tools`），`mcp:github` 进入 `deferredPool` 可由 `search_tools` 发现；后台任务存活期间 `background_task` 仍保持挂载可观察与取消
+- **THEN** 第 1 轮与第 2 轮出站请求的 `tools` 数组与顶部 `system[0]` 完全逐字节一致（均含常量 `search_tools` 与常量 `<deferred_tools>`），`mcp:github` 进入有效延迟池可由 `search_tools` 发现；后台任务存活期间 `background_task` 仍保持挂载可观察与取消
 
-### Requirement: 延迟工具搜索仅返回当前可读的有界目录项
-当 `Conversation` 包含可发现的候选延迟业务工具时，内置 `search_tools` 搜索范围 MUST 严格限定在当前对话允许的延迟候选集合（受对话 `toolPool` 与三层覆盖栈约束）之内，返回匹配工具的名称与有界描述摘要，无需触发宿主业务读授权回调。
+#### Scenario: auto 目录过滤禁用组、截断超长单条描述并在超预算时退化为有界分组摘要
+- **WHEN** 某延迟工具带 `8 KiB` 长描述或有效延迟池增长超过 `6144` UTF-8 字节，或某工具组随后被禁用，或发起 `toolsMode: 'disabled'` 旁路请求
+- **THEN** 小目录中单条长描述被安全截断至 `<= 256` UTF-8 字节且仍保持 `mode="inline"`（不含 Schema 与 `usagePrompt`）；全量目录超过 `6144` 字节时退化为有界 `mode="search"` 分组计数且总字节 `<= 6144`（多组超限时附 `... and M more`）；禁用组立即从下一投影移除；`toolsMode: 'disabled'` 旁路省略 `<deferred_tools>`
+
+### Requirement: 延迟工具搜索、确定性排序与显式准入分离
+在 `tool-conversations@1.3.0` 中，内置 `search_tools` SHALL 严格限定在当前对话允许的有效延迟池（受对话 `toolPool` 与三层覆盖栈约束）之内，使用对主流 LLM Provider 兼容的平铺 `object` 参数 Schema（`additionalProperties: false`，不使用顶层 `oneOf`/`not`/布尔子 Schema），并在运行时原子校验两种互斥调用形态，无需触发宿主业务读授权回调：
+- **发现形态 `search_tools({ query, group?, limit? })`**：`query` 必填非空去空白（支持 `"*"` 列出过滤后的有效延迟池），`group` 可选按精确组 ID 过滤，`limit` 为 `1..20` 整数（默认 `10`）。运行时 MUST 先以与 `search_skills` 共享的确定性纯排序函数（ASCII 大小写不敏感、按空白去重拆词；优先级：完整 ID 精确 > 短名精确 > 前缀 > 名称词命中数 > 元数据词命中数 > 规范 ID ASCII 升序；`"*"` 直接按规范 ID 升序）完成全量排序后再分页；回执统一为 `{ tools: [{ name, group, kind, description }], admitted: string[], totalMatched: number }`，其中 `description` 截断至 `<= 256` UTF-8 安全字节前缀（检索仍针对完整原始描述），`totalMatched` 为分页前总命中数。仅当 `query` **区分大小写精确命中完整规范名**，或（在无完整名命中时）**唯一区分大小写精确命中 MCP 短名**，才自动准入该唯一工具并将其置于返回页首位（即使存在大小写折叠平局且 `limit = 1`）；模糊/描述命中或跨组短名歧义 MUST 返回 `admitted: []` 且不挂载新 Schema；
+- **显式批量准入形态 `search_tools({ names })`**：接受 `1..20` 个非空字符串精确规范名，按调用顺序去重保留首次出现并原子校验全部名称均位于当前有效延迟池内；任一名称不可用、存在未知字段或与 `query`/`group`/`limit` 混用均 MUST 整批失败报 `400 invalid-arguments` 且零部分准入；
+- **Journal 准入推导与既有 1.x 卷兼容**：同一 `Conversation` 分支内的已准入延迟工具集合 MUST 纯粹由当前分支上已成功提交的 `search_tools` 调用按 **Journal 物理 `commitSeq`（同批按声明下标）顺序**从回执显式 `admitted` 列表推导（`admitted: []` 零准入；仅在兼容重放无 `admitted` 字段的历史 `v1.0.0`–`v1.2.0` TypeScript Journal 记录时回退读取既有 `discovery.candidates`）并与当前有效延迟集求交，杜绝重放与跨语言排序漂移；重复选择已准入工具在回执中再次报告 `admitted` 但不改变原首次准入顺序。在下一步 `BoundaryCommit` 冻结普通模型请求时，新准入延迟工具按该物理准入顺序追加至出站 `tools` 数组尾部并按 Layer 4b 同步注入其 `usagePrompt`，且仅作用于该对话后续请求，不影响父对话或兄弟对话的工具快照。
 
 #### Scenario: 子对话调用 search_tools 不会发现父对话未授予的延迟工具
 - **WHEN** 全局存在延迟工具 `D1`、`D2`，父对话锁止 `toolPool` 仅含 `D1`，子对话调用 `search_tools`
 - **THEN** 搜索结果最多包含 `D1`，绝不暴露 `D2`
 
-### Requirement: 延迟工具的候选替换与请求冻结
-在同一 `Conversation` 分支内，已准入延迟工具集合 MUST 纯粹由当前分支上已成功提交的 `search_tools` 调用按 **Journal 物理 `commitSeq`（同批按声明下标）顺序**推导并与当前有效延迟集求交（杜绝重放与跨语言排序漂移）。在下一步 `BoundaryCommit` 冻结普通模型请求时，新准入延迟工具按该物理准入顺序追加至出站 `tools` 数组尾部并按 Layer 4b 同步注入其 `usagePrompt`，且仅作用于该对话后续请求，不影响父对话或兄弟对话的工具快照。
+#### Scenario: 模糊搜索与跨组短名歧义仅发现不准入，精确名排序先于分页
+- **WHEN** 延迟池中多个工具描述含关键词或两个组存在同名 MCP 短名，调用方执行描述词查询或 `limit = 1` 歧义短名查询；另在超出页长的匹配中查询按字母序排在末尾的精确 ID
+- **THEN** 模糊与歧义查询返回排序后的 `tools`、`totalMatched` 与 `admitted: []` 且下一轮不挂载新 Schema；精确 ID 查询在分页前排在首位，返回完整 `totalMatched` 与请求页长
 
-#### Scenario: 搜索准入延迟工具后下一轮采样同步获得完整 Schema 与 usagePrompt
-- **WHEN** 模型先后经两次 `search_tools` 准入延迟工具 `zeta_query` 与 `alpha_query`（带 `usagePrompt`），随后关闭服务并冷打开继续下一轮
-- **THEN** 两次请求与重启后的请求均按准入顺序 `[..., zeta_query, alpha_query]` 稳定排列于 `tools` 末尾并包含其 Layer 4b `usagePrompt`
+#### Scenario: 显式批量选择、单组限定精确搜索与冷重启均保首次准入序且非法批次原子失败
+- **WHEN** 模型依次执行单组限定精确搜索、含重复项的有序 `search_tools({ names: [B, A, B] })`、含未知名的混合/非法批次，随后关闭服务并冷打开继续下一轮
+- **THEN** 非法或含不可用名的批次报 `400 invalid-arguments` 且零部分准入；合法选择去重保序且冷重启后仍按首次物理准入顺序稳定排列于出站 `tools` 末尾并同步注入其 Layer 4b `usagePrompt`
 
 ### Requirement: 延迟工具原名派发与冻结身份恢复
 延迟工具准入后，模型 MUST 以该业务工具的原始注册名直接发起调用（系统不提供通用代理转发工具），运行时校验该工具确实位于当前冻结请求的已准入集合内，按原定义执行参数校验、宿主调用、产物落盘与崩溃重放判定，且不携带 SDK 侧 `submitter` 身份断言字段。
@@ -424,7 +436,7 @@ Schema v7 中持久化的 `call:<callRef>` 记录在三语言均 SHALL 记录顶
 对配置了允许技能集的 `Conversation` 主推理请求，SDK SHALL 基于当前轮次锁定的不可变内存 `HostSurfaceSnapshot.skills`、当前 `Profile.knowledge` 权限选择器（`effectiveAllowedSkillIds = liveCatalog ∩ profileAllowed`）与 `activeBinding.loadedSkills`（排除已固定在 Layer 3 的有效技能后形成 `onDemandEntries`，按 `id` 码点序排列）执行确定性非静默两阶段渐进披露（默认 `catalogBudgetTokens = 2048`，支持 `null` 不限）：
 - 当 `onDemandEntries` 为空时，不注入 `<available_skills>` 且不挂载 `load_skill` 与 `search_skills`；
 - 当 `disclosure === 'inline'`，或 `disclosure === 'auto'` 且内联目录估算 Token 未超过 `catalogBudgetTokens`（或为 `null`）时，在 Layer 3 注入完整 `<available_skills>` 目录并挂载 `load_skill({ id })`（不挂载 `search_skills`）；
-- 当 `disclosure === 'search_only'`，或 `disclosure === 'auto'` 且超出 `catalogBudgetTokens` 时，SHALL NOT 静默截断条目，MUST 在 Layer 3 注入含 `total="N"` 与顶层 `/` 命名空间分组计数的明确 `<available_skills mode="search" total="N">` 摘要，并从首轮起同时恒定挂载 `search_skills({ query, prefix?, limit? })`（搜索范围为 `onDemandEntries`，`query` 必填非空去空白［允许 `"*"`］、`prefix` 禁非法路径、`limit` 默认 `16` 超 `50` 限幅至 `50`）与 `load_skill({ id })`（出站 `tools` 前缀跨轮恒定、跨重启无状态）；
+- 当 `disclosure === 'search_only'`，或 `disclosure === 'auto'` 且超出 `catalogBudgetTokens` 时，SHALL NOT 静默截断条目，MUST 在 Layer 3 注入含 `total="N"` 与顶层 `/` 命名空间分组计数的明确 `<available_skills mode="search" total="N">` 摘要，并从首轮起同时恒定挂载 `search_skills({ query, prefix?, limit? })`（搜索范围为 `onDemandEntries`，`query` 必填非空去空白［允许 `"*"`］、`prefix` 禁非法路径、`limit` 默认 `16` 超 `50` 限幅至 `50`，与 `search_tools` 共享同一确定性全量排序规则后再分页并返回 `totalMatched` 与 `matches`）与 `load_skill({ id })`（出站 `tools` 前缀跨轮恒定、跨重启无状态）；
 - 三语言统一 `load_skill` 参数为 `{ id: string }`，严格仅允许加载 **`id ∈ pinnedSurface.skills ∩ effectiveAllowedSkillIds(profile, pinnedSurface)`** 的技能（含幂等读取仍在允许集内的已固定技能；非法路径或非法 `SKILL_ID` 返回 `400 invalid-arguments`，不在允许集或已从内存目录移除返回 `404 skill-not-found` 且不泄漏其他技能存在性）；`sideband` 旁路无工具请求不额外注入技能搜索要求。
 
 #### Scenario: 模型调用 load_skill 精确加载目录内技能并拒绝未授权路径猜测
@@ -510,7 +522,7 @@ SDK SHALL 在 `Profile` 上支持三档渐进式的可选任务黑板配置 `tas
 
 ### Requirement: 保护 KV Cache 的 Layer 7 尾部增量工具变动通知与在途竞态收口
 当对话的有效可用工具集合（`activeDomainTools ∪ deferredPool`）相比当前分支**最近一个结果已持久提交的 `purpose: 'turn'` 请求所保存的 `announcedToolPool`**发生新增或减少时，运行时 SHALL 在下一次 `purpose: 'turn'` 请求上下文末尾自动附加严格有界（UTF-8 `<= 2048` 字节，仅在条目边界截断并附 `... and N more`）的 `<tool_changes>` 通知标签：
-- **仅通知名称或工具组级别的增减**：`announcedToolPool` 与组级/单工具级输出、ASCII 码点升序、XML 转义及 `search_tools` 同源引导句维持既有契约不变；
+- **仅通知名称或工具组级别的增减**：`announcedToolPool` 与组级/单工具级输出、ASCII 码点升序、XML 转义维持既有契约不变；当挂载 `search_tools` 时四语言统一附加分离发现与选择的新同源引导句；
 - **统一 `layer7Notices` 与 KV Cache / Extended Thinking 保护**：`FrozenRequest` 统一承载有序 `layer7Notices`（固定序 `[task_board_notice, tool_changes_notice]`，以单条瞬态 `role: 'event'` 表达），`computeContextBudget` 与 `providerRequest` 共用单一投影函数；`<tool_changes>` SHALL NOT 写入顶部 `role: 'system'` / `system[0]`，SHALL NOT 污染持久历史 `rawMessages()`，`sideband` 永不携带 `layer7Notices`；三语言协议适配层 MUST 通过循环自尾向前剥离全部属于 `LAYER7_NOTICE_NAMES` 的连续瞬态 `role: 'event'` 消息，在安放 Breakpoint #3 与评估 Extended Thinking 签名约束之后再按原序折叠至末尾 `user` 文本块；
 - **持久观测基准、合并与提交 ACK**及**三处派发前原子复核与冻结请求指纹校验**维持既有契约不变。
 
