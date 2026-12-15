@@ -333,3 +333,53 @@ func TestPublicDiagnosticsAllowlist(t *testing.T) {
 		t.Fatalf("unexpected InvalidStreamError: %+v", ise)
 	}
 }
+
+func TestUpstreamRawErrorCloneAndWithRaw(t *testing.T) {
+	var nilRaw *UpstreamRawError
+	if nilRaw.Clone() != nil {
+		t.Fatal("expected nil UpstreamRawError.Clone() to return nil")
+	}
+
+	status := 502
+	orig := &UpstreamRawError{
+		HTTPStatus:  &status,
+		ContentType: "application/json",
+		RetryAfter:  "30",
+		RequestID:   "req-123",
+		Body:        `{"error":{"metadata":{"provider":"Bedrock"}}}`,
+		Truncated:   false,
+		JSON: map[string]any{
+			"error": map[string]any{
+				"metadata": map[string]any{"provider": "Bedrock"},
+				"list":     []any{"a", "b"},
+			},
+		},
+		Cause: "dial tcp: reset",
+	}
+
+	me := NewModel("transport", true, "", map[string]any{"transport": map[string]any{"source": "http-response-5xx"}}).WithRaw(orig)
+	if me.Raw == nil || me.Raw == orig || me.Raw.HTTPStatus == nil || *me.Raw.HTTPStatus != 502 {
+		t.Fatalf("unexpected attached Raw: %+v", me.Raw)
+	}
+
+	// Mutating original must NOT mutate me.Raw (deep clone isolation).
+	status = 400
+	orig.JSON.(map[string]any)["error"].(map[string]any)["metadata"].(map[string]any)["provider"] = "MUTATED"
+	orig.JSON.(map[string]any)["error"].(map[string]any)["list"].([]any)[0] = "MUTATED"
+
+	if *me.Raw.HTTPStatus != 502 {
+		t.Fatalf("HTTPStatus mutated through original pointer: got %d", *me.Raw.HTTPStatus)
+	}
+	gotMeta := me.Raw.JSON.(map[string]any)["error"].(map[string]any)["metadata"].(map[string]any)["provider"]
+	gotFirst := me.Raw.JSON.(map[string]any)["error"].(map[string]any)["list"].([]any)[0]
+	if gotMeta != "Bedrock" || gotFirst != "a" {
+		t.Fatalf("JSON mutated through original: meta=%v first=%v", gotMeta, gotFirst)
+	}
+
+	// AsServiceError preserves *ModelError (including Raw) via Unwrap without bloating ServiceError.Details.
+	se := me.AsServiceError()
+	recovered, ok := AsModelError(se)
+	if !ok || recovered.Raw == nil || recovered.Raw.RequestID != "req-123" {
+		t.Fatalf("expected AsModelError(AsServiceError()) to preserve Raw, got %+v", recovered)
+	}
+}

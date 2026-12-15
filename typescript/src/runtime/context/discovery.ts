@@ -71,24 +71,39 @@ export type SearchToolsArguments =
 
 /** Validate the two mutually exclusive search and selection forms. */
 export function parseSearchToolsArguments(value: unknown): SearchToolsArguments {
-  if (!isJsonObject(value)) throw new ServiceError('invalid-arguments');
+  if (!isJsonObject(value)) throw new ServiceError('invalid-arguments', 400, { field: 'query' });
   if (Object.hasOwn(value, 'names')) {
-    onlyKeys(value, ['names'], 'invalid-arguments');
+    const unexpectedKeys = Object.keys(value).filter(key => key !== 'names').sort();
+    if (unexpectedKeys.length > 0) {
+      throw new ServiceError('invalid-arguments', 400, {
+        field: 'names',
+        reason: 'mutually-exclusive',
+        unexpectedKeys,
+      });
+    }
     if (!Array.isArray(value.names) || value.names.length < 1 || value.names.length > MAX_SEARCH_TOOLS_LIMIT
       || value.names.some(name => typeof name !== 'string' || name.trim().length === 0)) {
-      throw new ServiceError('invalid-arguments');
+      throw new ServiceError('invalid-arguments', 400, { field: 'names' });
     }
     return { names: value.names };
   }
 
-  onlyKeys(value, ['query', 'group', 'limit'], 'invalid-arguments');
+  const unexpectedKeys = Object.keys(value).filter(key => key !== 'query' && key !== 'group' && key !== 'limit').sort();
+  if (unexpectedKeys.length > 0) {
+    throw new ServiceError('invalid-arguments', 400, {
+      reason: 'unexpected-keys',
+      unexpectedKeys,
+    });
+  }
   if (typeof value.query !== 'string' || value.query.trim().length === 0) {
-    throw new ServiceError('invalid-arguments');
+    throw new ServiceError('invalid-arguments', 400, { field: 'query' });
   }
   const { group, limit = DEFAULT_SEARCH_TOOLS_LIMIT } = value;
-  if ((group !== undefined && (typeof group !== 'string' || group.trim().length === 0))
-    || typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SEARCH_TOOLS_LIMIT) {
-    throw new ServiceError('invalid-arguments');
+  if (group !== undefined && (typeof group !== 'string' || group.trim().length === 0)) {
+    throw new ServiceError('invalid-arguments', 400, { field: 'group' });
+  }
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SEARCH_TOOLS_LIMIT) {
+    throw new ServiceError('invalid-arguments', 400, { field: 'limit' });
   }
   return { query: value.query.trim(), group, limit };
 }
@@ -120,7 +135,7 @@ export function searchDeferredTools(
     const admitted = [...new Set(args.names)];
     const tools = admitted.map(name => {
       const tool = byName.get(name);
-      if (tool === undefined) throw new ServiceError('invalid-arguments');
+      if (tool === undefined) throw new ServiceError('invalid-arguments', 400, { field: 'names', name });
       return toolDiscoveryEntry(tool);
     });
     return { tools, admitted, totalMatched: tools.length };

@@ -78,9 +78,11 @@ from solaris_agent import (
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
     DEFAULT_BINDING_FALLBACK,
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+    DEFAULT_MODEL_ERROR_POLICY,
     DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     DEFAULT_WATCH_QUEUE_BYTES,
     DEFAULT_WATCH_QUEUE_ITEMS,
+    DefaultModelErrorDecision,
     DefaultProtocol,
     ERROR_CONTENT_MAX_BYTES,
     MAX_CONFIGURED_WATCH_QUEUE_BYTES,
@@ -94,6 +96,9 @@ from solaris_agent import (
     MIN_WATCH_QUEUE_ITEMS,
     McpToolSource,
     ModelError,
+    ModelErrorContext,
+    ModelErrorDecision,
+    ModelErrorSnapshot,
     PERSISTENT_RUNTIME_EVENT_KINDS,
     ProxyConfig,
     REASONING_EFFORTS,
@@ -109,6 +114,7 @@ from solaris_agent import (
     TOOL_OUTPUT_BYTES_PER_TOKEN,
     TRANSIENT_RUNTIME_EVENT_KINDS,
     ToolGroupUpdate,
+    UpstreamRawError,
     WATCH_EVENT_TYPES,
     WatchOptions,
     WatchServerOptions,
@@ -307,7 +313,7 @@ async def main():
         # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity, context-aware output limits, conversation_terminate, conversation_configure,
         # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0, Pre-1.0 API Freeze
-        assert __version__ == "1.3.0"
+        assert __version__ == "1.4.0"
         assert REASONING_EFFORTS == ("none", "minimal", "low", "medium", "high", "xhigh", "max")
         assert "conversation_terminate" in RESERVED_TOOL_NAMES
         assert "conversation_close" not in RESERVED_TOOL_NAMES
@@ -1082,6 +1088,72 @@ async def main():
         finally:
             await srv_w12.close()
 
+        # v1.4.0 unified model error handling out-of-tree check: UpstreamRawError & model_error_policy
+        assert DEFAULT_MODEL_ERROR_POLICY == "default"
+        assert ModelErrorDecision.retry(10) == ModelErrorDecision(action="retry", delay_ms=10)
+        seen_err_ctxs = []
+
+        class _V14Proto:
+            def __init__(self):
+                self._n = 0
+
+            async def stream(self, _req):
+                self._n += 1
+                if self._n == 1:
+                    raise ModelError(
+                        "model-error",
+                        False,
+                        details={"upstream": {"type": "gateway_reset", "message": "reset"}, "vendorTag": "gw-1"},
+                        raw=UpstreamRawError(
+                            http_status=502,
+                            request_id="req-pkg-1",
+                            body='{"vendor":"gw-1"}',
+                            json={"vendor": "gw-1"},
+                        ),
+                    )
+                yield {
+                    "type": "result",
+                    "text": "v14-policy-ok",
+                    "blocks": [{"type": "text", "text": "v14-policy-ok"}],
+                    "stop": "stop",
+                    "usage": {"input": 8, "output": 4},
+                    "finalFields": ["input", "output"],
+                }
+
+        def _pkg_error_policy(ctx: ModelErrorContext) -> ModelErrorDecision:
+            seen_err_ctxs.append(ctx)
+            assert isinstance(ctx.error, ModelErrorSnapshot)
+            assert isinstance(ctx.default_decision, DefaultModelErrorDecision)
+            assert ctx.error.upstream_type == "gateway_reset"
+            assert ctx.error.details["vendorTag"] == "gw-1"
+            assert ctx.error.raw is not None and ctx.error.raw.json["vendor"] == "gw-1"
+            return ModelErrorDecision.retry(delay_ms=0)
+
+        srv_v14 = create_agent_server(
+            data_dir=Path(td) / "v140_policy",
+            profiles=[define_profile(
+                id="p14",
+                instructions="v1.4.0 policy check",
+                models={"default": "prov/fast"},
+                limits={"modelRetry": {"maxAttempts": 2, "initialDelayMs": 0, "maxDelayMs": 100}},
+            )],
+            providers=[PROV],
+            protocol=_V14Proto(),
+            model_error_policy=_pkg_error_policy,
+        )
+        try:
+            s14 = await srv_v14.create_session(session_id="S_V14", profile_id="p14")
+            try:
+                await s14.submit("retry custom model-error")
+                await s14.when_idle(timeout_s=5.0)
+                assert s14.turns("main")[-1]["status"] == "completed"
+                assert s14.turns("main")[-1]["output"] == "v14-policy-ok"
+                assert len(seen_err_ctxs) == 1
+            finally:
+                await s14.close()
+        finally:
+            await srv_v14.close()
+
 asyncio.run(main())
 print("CONSUMER_OK")
 '''
@@ -1208,6 +1280,7 @@ def _inspect_wheel(wheel: Path) -> dict[str, object]:
             "solaris_agent/runtime/collaboration/configure.py",
             "solaris_agent/runtime/collaboration/delegate.py",
             "solaris_agent/runtime/collaboration/settlement.py",
+            "solaris_agent/runtime/model_error_policy.py",
             "solaris_agent/runtime/tools/mcp_client.py",
             "solaris_agent/runtime/tools/mcp_tool.py",
             "solaris_agent/runtime/tools/image_artifact.py",

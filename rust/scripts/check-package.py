@@ -44,6 +44,7 @@ REQUIRED_ENTRIES = (
     "src/runtime/collaboration/delegate.rs",
     "src/runtime/collaboration/settlement.rs",
     "src/runtime/execution/recovery/mod.rs",
+    "src/runtime/model_error_policy.rs",
     "src/observation/indexed/mod.rs",
     "src/server/options.rs",
     "src/server/readonly.rs",
@@ -91,6 +92,7 @@ REQUIRED_ENTRIES = (
     "tests/v1_0_0_review_regressions.rs",
     "tests/v1_1_0_upstream_error_diagnostics.rs",
     "tests/v1_2_0_watch_decoupling_and_config.rs",
+    "tests/v1_4_0_unified_model_error_handling.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -148,7 +150,7 @@ use solaris_agent::{
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE,
     DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     DEFAULT_WATCH_QUEUE_BYTES, DEFAULT_WATCH_QUEUE_ITEMS,
-    DefaultProtocol, DelegationOptions, DirectiveBehavior, DirectiveOptions,
+    DefaultModelErrorDecision, DefaultProtocol, DelegationOptions, DirectiveBehavior, DirectiveOptions,
     DiscoverSkillsOptions, ERROR_CONTENT_MAX_BYTES, EffectiveOverrideScope, Error,
     ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, InspectorSessionView,
     KnowledgeOptions, MAX_CONFIGURED_WATCH_QUEUE_BYTES, MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
@@ -158,7 +160,9 @@ use solaris_agent::{
     MIN_WATCH_QUEUE_ITEMS,
     MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
     MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelCapabilitySummary,
-    ModelDefaultsSnapshot, ModelRetryOptions, ModelStream, OverrideScope,
+    ModelDefaultsSnapshot, ModelErrorContext, ModelErrorDecision, ModelErrorPolicy,
+    ModelErrorPolicyFn, ModelErrorPurpose, ModelErrorSnapshot, ModelProtocol, ModelRetryOptions,
+    ModelStream, OverrideScope,
     PERSISTENT_RUNTIME_EVENT_KINDS, ParseSkillOptions, PostToInboxOptions, ProbeOptions,
     ProfileModelDefaults, ProfileOptions, Protocol, ProxyConfig, REASONING_EFFORTS,
     RUNTIME_EVENT_KINDS, ReadArtifactOptions, ResolveSpawnFn, RetentionPolicy, RuntimeEventSpec,
@@ -172,7 +176,8 @@ use solaris_agent::{
     TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode, ToolFactsByRefsOptions,
     ToolFactsByRefsResult, ToolFactsOptions, ToolGroupUpdate, ToolListFilter, ToolOptions,
     ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
-    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, UsageQuery, WATCH_EVENT_TYPES,
+    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, UpstreamRawError, UsageQuery,
+    WATCH_EVENT_TYPES,
     WatchOptions, WatchServerOptions, WatchStream, create_agent_server,
     define_profile, define_tool, discover_skills, is_reserved_tool_name, parse_skill_dir,
     parse_skill_markdown, resolve_single_tool_output_limit, resolve_tool_output_limit,
@@ -1112,12 +1117,36 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     );
     let _opts_with_fb = AgentServerOptions::new(v17_dir.path(), vec![], vec![])
         .with_binding_fallback(BindingFallbackPolicy::Strict)
+        .with_model_error_policy(ModelErrorPolicy::custom(|ctx: &ModelErrorContext| {
+            let _ = (
+                ctx.purpose,
+                ctx.protocol,
+                ctx.default_decision,
+                ctx.error.upstream_type(),
+                ctx.error.http_status(),
+            );
+            match ctx.default_decision {
+                DefaultModelErrorDecision::Retry { .. } => ModelErrorDecision::use_default(),
+                DefaultModelErrorDecision::CompactAndRetry => ModelErrorDecision::compact_and_retry(),
+                DefaultModelErrorDecision::Fail => ModelErrorDecision::retry_after(Duration::from_millis(10)),
+            }
+        }))
         .with_watch(
             WatchServerOptions::new()
                 .with_max_queue_items(256)
                 .with_max_queue_bytes(2_097_152)
                 .with_coalesce_deltas(true),
         );
+    let _raw_smoke = UpstreamRawError {
+        http_status: Some(502),
+        ..Default::default()
+    };
+    let _policy_types_smoke: (
+        ModelErrorPurpose,
+        ModelProtocol,
+        Option<ModelErrorPolicyFn>,
+        Option<ModelErrorSnapshot>,
+    ) = (ModelErrorPurpose::Turn, ModelProtocol::ChatCompletions, None, None);
     // v1.2.0 (`session-service@1.2.0`) WatchStream decoupling & bounded configuration exports smoke check
     assert_eq!(WATCH_EVENT_TYPES.len(), 19);
     assert_eq!(DEFAULT_WATCH_QUEUE_ITEMS, 128);

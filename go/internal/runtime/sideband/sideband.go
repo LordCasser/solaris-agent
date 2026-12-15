@@ -16,8 +16,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"maps"
-	"math"
-	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -32,6 +30,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
 	"github.com/LordCasser/solaris-agent/go/internal/storage"
@@ -389,28 +388,7 @@ func matchesLiveBranchLocked(st *host.SessionState, live map[string]any, branchI
 //
 //	min(policy.MaxDelayMS, max(floor(expBase * (0.5 + 0.5*U)), retryAfterMS))
 func ComputeRetryDelayMS(policy definitions.ResolvedModelRetry, failedAttempt uint64, retryAfterMS uint64) uint64 {
-	var shift uint64
-	if failedAttempt > 1 {
-		shift = min(failedAttempt-1, uint64(30))
-	}
-	mult := uint64(1) << shift
-
-	var rawExp uint64
-	switch {
-	case policy.InitialDelayMS == 0:
-		rawExp = 0
-	case policy.InitialDelayMS >= policy.MaxDelayMS/mult:
-		rawExp = policy.MaxDelayMS
-	default:
-		rawExp = policy.InitialDelayMS * mult
-	}
-	expBase := min(policy.MaxDelayMS, rawExp)
-
-	var jittered uint64
-	if expBase > 0 {
-		jittered = uint64(math.Floor(float64(expBase) * (0.5 + 0.5*rand.Float64())))
-	}
-	return min(policy.MaxDelayMS, max(jittered, retryAfterMS))
+	return errorpolicy.ComputeRetryDelayMS(policy, failedAttempt, retryAfterMS)
 }
 
 // BuildAttemptRetryEvent constructs the 17th WatchStream transient event (`type: "attempt_retry"`).
@@ -590,24 +568,30 @@ func (g *sidebandCancelGuard) cleanupOnExit() {
 // ==================== Phase 1 Snapshot State ====================
 
 type sidebandSnapshot struct {
-	runID            string
-	reqRef           string
-	startedAt        string
-	purpose          string
-	conversationID   string
-	parentCID        string
-	branchID         string
-	activeBranchID   string
-	snapshotSeq      uint64
-	chosenModel      string
-	modelBindingHash string
-	credRef          string
-	artifactsDir     string
-	protocol         wire.Protocol
-	wireReq          wire.ModelRequest
-	reqRecord        map[string]any
-	runningRecord    records.SidebandRunRecord
-	modelRetry       definitions.ResolvedModelRetry
+	runID                  string
+	reqRef                 string
+	startedAt              string
+	purpose                string
+	sessionID              string
+	conversationID         string
+	parentCID              string
+	profileID              string
+	branchID               string
+	activeBranchID         string
+	snapshotSeq            uint64
+	targetClosedAtSnapshot bool
+	chosenModel            string
+	providerID             string
+	wireProtocol           errorpolicy.ModelProtocol
+	modelBindingHash       string
+	credRef                string
+	artifactsDir           string
+	protocol               wire.Protocol
+	wireReq                wire.ModelRequest
+	reqRecord              map[string]any
+	runningRecord          records.SidebandRunRecord
+	modelRetry             definitions.ResolvedModelRetry
+	errorPolicy            errorpolicy.ModelErrorPolicy
 }
 
 // ==================== 3-Phase Sideband Execution ====================
@@ -1038,25 +1022,39 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		}
 
 		credRef := extractCredentialRef(resolvedModel.effectiveProvider)
+		effectiveProviderID := providerID
+		if effectiveProviderID == "" {
+			if pid, _, ok := definitions.SplitModel(resolvedModel.modelKey); ok {
+				effectiveProviderID = pid
+			}
+		}
+		wireProtoStr, _ := resolvedModel.effectiveProvider["type"].(string)
+		effectiveProfileID := cmp.Or(profile.ID, profileKey)
 		snap = &sidebandSnapshot{
-			runID:            runID,
-			reqRef:           reqRef,
-			startedAt:        startedAt,
-			purpose:          purpose,
-			conversationID:   opts.ConversationID,
-			parentCID:        parentCID,
-			branchID:         branchID,
-			activeBranchID:   activeBranchID,
-			snapshotSeq:      snapshotSeq,
-			chosenModel:      resolvedModel.modelKey,
-			modelBindingHash: resolvedModel.bindingHash,
-			credRef:          credRef,
-			artifactsDir:     st.ArtifactsDir,
-			protocol:         st.Protocol,
-			wireReq:          wireReq,
-			reqRecord:        reqRecord,
-			runningRecord:    runningRec,
-			modelRetry:       modelRetry,
+			runID:                  runID,
+			reqRef:                 reqRef,
+			startedAt:              startedAt,
+			purpose:                purpose,
+			sessionID:              st.SessionID,
+			conversationID:         opts.ConversationID,
+			parentCID:              parentCID,
+			profileID:              effectiveProfileID,
+			branchID:               branchID,
+			activeBranchID:         activeBranchID,
+			snapshotSeq:            snapshotSeq,
+			targetClosedAtSnapshot: targetClosed,
+			chosenModel:            resolvedModel.modelKey,
+			providerID:             effectiveProviderID,
+			wireProtocol:           errorpolicy.ModelProtocol(cmp.Or(wireProtoStr, string(errorpolicy.ModelProtocolChatCompletions))),
+			modelBindingHash:       resolvedModel.bindingHash,
+			credRef:                credRef,
+			artifactsDir:           st.ArtifactsDir,
+			protocol:               st.Protocol,
+			wireReq:                wireReq,
+			reqRecord:              reqRecord,
+			runningRecord:          runningRec,
+			modelRetry:             modelRetry,
+			errorPolicy:            st.ModelErrorPolicy,
 		}
 		return nil
 	})
@@ -1209,10 +1207,58 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 			stderrors.Is(attemptErr, context.Canceled)
 
 		modelErr, isModelErr := errors.AsModelError(attemptErr)
+
+		// Evaluate unified ModelErrorPolicy strictly outside locks and AFTER cancellation/close checks.
+		// Mirror Rust's exact guard: preserve read-only `probe` on an already-closed conversation
+		// when `targetClosedAtSnapshot` was already true, while skipping policy evaluation if the
+		// session is closing/closed or an initially-open conversation starts closing or closes mid-flight.
+		var (
+			sessionClosedForPolicy bool
+			convClosedForPolicy    bool
+			evalRes                errorpolicy.EvaluateResult
+		)
+		if !isCancelled && isModelErr {
+			sessionClosedForPolicy, convClosedForPolicy = checkClosedForPolicy(core, snap.conversationID, snap.targetClosedAtSnapshot)
+		}
+		closedForPolicy := sessionClosedForPolicy || convClosedForPolicy
+		if !isCancelled && !closedForPolicy && isModelErr {
+			evalRes = errorpolicy.Evaluate(errorpolicy.EvaluateInput{
+				Policy:             snap.errorPolicy,
+				RetryPolicy:        snap.modelRetry,
+				SessionID:          snap.sessionID,
+				ConversationID:     snap.conversationID,
+				TurnID:             "",
+				ProfileID:          snap.profileID,
+				Purpose:            errorpolicy.ModelErrorPurpose(snap.purpose),
+				RequestRef:         snap.reqRef,
+				Model:              snap.chosenModel,
+				ProviderID:         snap.providerID,
+				Protocol:           snap.wireProtocol,
+				AttemptNumber:      attemptNum,
+				HadDelta:           false,
+				OverflowCompacted:  false,
+				CompactionEnabled:  false,
+				HasModelCallBudget: true,
+				Error:              modelErr,
+			})
+		}
+
+		// Re-check cancellation and session/conversation close after custom policy callback.
+		cancelledAfterEval := !isCancelled && runCtx.Err() != nil
+		var (
+			sessionClosedAfterEval bool
+			convClosedAfterEval    bool
+		)
+		if !isCancelled && !cancelledAfterEval && !closedForPolicy && isModelErr {
+			sessionClosedAfterEval, convClosedAfterEval = checkClosedForPolicy(core, snap.conversationID, snap.targetClosedAtSnapshot)
+		}
+		closedAfterEval := sessionClosedAfterEval || convClosedAfterEval
 		canRetry := !isCancelled &&
-			llm.IsRetryableModelError(attemptErr) &&
-			attemptNum < uint64(snap.modelRetry.MaxAttempts) &&
-			runCtx.Err() == nil
+			!cancelledAfterEval &&
+			!closedForPolicy &&
+			!closedAfterEval &&
+			isModelErr &&
+			evalRes.Kind == errorpolicy.OutcomeRetry
 
 		finishedAt := util.NowISO()
 		attStatus := "failed"
@@ -1249,7 +1295,7 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 
 		if !canRetry {
 			termSideband := snap.runningRecord
-			if isCancelled {
+			if isCancelled || cancelledAfterEval {
 				termSideband.Status = "cancelled"
 			} else {
 				termSideband.Status = "failed"
@@ -1265,8 +1311,14 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 				guard.disarm()
 				guard.sidebandLive.Store(false)
 			}
-			if isCancelled {
+			if isCancelled || cancelledAfterEval {
 				return nil, errors.NewService("cancelled", 499, "", nil).WithCause(cmp.Or(runCtx.Err(), attemptErr))
+			}
+			if sessionClosedForPolicy || sessionClosedAfterEval {
+				return nil, errors.NewService("session-closed", 503, "", nil)
+			}
+			if evalRes.Kind == errorpolicy.OutcomePolicyError && evalRes.PolicyErr != nil {
+				return nil, evalRes.PolicyErr
 			}
 			if isModelErr {
 				return nil, modelErr.AsServiceError()
@@ -1278,17 +1330,22 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		// Uses WithStateForShutdown so concurrent Session.Close() settles `:k` + sideband cleanly
 		// without EVER leaving an orphaned `"pending"` attempt!
 		var (
-			failedCommitSeq    uint64
-			closingDuringRetry bool
+			failedCommitSeq     uint64
+			sessionClosingRetry bool
+			convClosingRetry    bool
+			cancelDuringRetry   bool
 		)
 		if commitErr := core.WithStateForShutdown(func(st *host.SessionState) error {
-			closingDuringRetry = st.Closed || st.ResourcesClosing || st.ResourcesClosed || runCtx.Err() != nil
+			sessionClosingRetry = st.Closed || st.ResourcesClosing || st.ResourcesClosed
+			cancelDuringRetry = runCtx.Err() != nil
+			convClosingRetry = !snap.targetClosedAtSnapshot && st.IsConversationClosedOrClosing(snap.conversationID)
+			closingDuringRetry := sessionClosingRetry || cancelDuringRetry || convClosingRetry
 			changes := []storage.Change{
 				{ID: records.AttemptKey(snap.reqRef, attemptNum), Value: failedAtt},
 			}
 			if closingDuringRetry {
 				termSideband := snap.runningRecord
-				if runCtx.Err() != nil {
+				if cancelDuringRetry {
 					termSideband.Status = "cancelled"
 				} else {
 					termSideband.Status = "failed"
@@ -1311,19 +1368,18 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		// Disarm strictly AFTER `:k` terminal status is durably committed (keeps backoff sleep
 		// disarmed so cancellation during sleep never corrupts `:k` or writes ghost `:(k+1)`).
 		guard.disarm()
-		if closingDuringRetry {
+		if sessionClosingRetry || cancelDuringRetry || convClosingRetry {
 			guard.sidebandLive.Store(false)
-			if runCtx.Err() != nil {
+			if cancelDuringRetry {
 				return nil, errors.NewService("cancelled", 499, "", nil).WithCause(runCtx.Err())
 			}
-			return nil, errors.NewService("session-closed", 503, "", nil)
+			if sessionClosingRetry {
+				return nil, errors.NewService("session-closed", 503, "", nil)
+			}
+			return nil, modelErr.AsServiceError()
 		}
 
-		var retryAfterMS uint64
-		if modelErr.RetryAfterMS != nil {
-			retryAfterMS = *modelErr.RetryAfterMS
-		}
-		delayMS := ComputeRetryDelayMS(snap.modelRetry, attemptNum, retryAfterMS)
+		delayMS := evalRes.DelayMS
 
 		retryEv := BuildAttemptRetryEvent(
 			failedCommitSeq,
@@ -2418,4 +2474,26 @@ func cloneBlockSlice(blocks []map[string]any) []map[string]any {
 func stringOrEmpty(v any) string {
 	s, _ := v.(string)
 	return s
+}
+
+func checkClosedForPolicy(core *host.SessionCore, cid string, targetClosedAtSnapshot bool) (sessionClosed, convClosed bool) {
+	if core.IsClosedOrClosing() {
+		return true, false
+	}
+	if targetClosedAtSnapshot {
+		if err := core.WithState(context.Background(), func(_ *host.SessionState) error {
+			return nil
+		}); err != nil {
+			return true, false
+		}
+		return false, false
+	}
+	var cClosed bool
+	if err := core.WithState(context.Background(), func(st *host.SessionState) error {
+		cClosed = st.IsConversationClosedOrClosing(cid)
+		return nil
+	}); err != nil {
+		return true, false
+	}
+	return false, cClosed
 }

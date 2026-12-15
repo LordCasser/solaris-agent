@@ -2075,6 +2075,26 @@ func TestDeferredToolDiscoverySelectorsAndRanking(t *testing.T) {
 			t.Fatalf("search %s returned %+v, err %v; want atomic invalid-arguments", args, got, err)
 		}
 	}
+
+	// Verify structured diagnostics on mutually exclusive / unexpected / unknown search_tools errors.
+	_, err := SearchDeferredTools(pool, map[string]any{"names": []any{"fetch_logs"}, "query": "fetch", "limit": int64(1)})
+	se, ok := errors.AsServiceError(err)
+	if !ok || se.Details["field"] != "names" || se.Details["reason"] != "mutually-exclusive" {
+		t.Fatalf("expected mutually-exclusive details, got %#v", se)
+	}
+	if keys, _ := se.Details["unexpectedKeys"].([]string); !slices.Equal(keys, []string{"limit", "query"}) {
+		t.Fatalf("expected sorted unexpectedKeys [limit query], got %#v", se.Details["unexpectedKeys"])
+	}
+	_, err = SearchDeferredTools(pool, map[string]any{"query": "fetch", "extra": true})
+	se, ok = errors.AsServiceError(err)
+	if !ok || se.Details["reason"] != "unexpected-keys" {
+		t.Fatalf("expected unexpected-keys details, got %#v", se)
+	}
+	_, err = SearchDeferredTools(pool, map[string]any{"names": []any{"fetch_logs", "missing"}})
+	se, ok = errors.AsServiceError(err)
+	if !ok || se.Details["field"] != "names" || se.Details["name"] != "missing" {
+		t.Fatalf("expected missing tool name details, got %#v", se)
+	}
 }
 
 func TestSkillDiscoveryRanksExactIDBeforeLimit(t *testing.T) {

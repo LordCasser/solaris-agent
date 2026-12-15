@@ -884,13 +884,26 @@ def schedule_builtin_call(batch_ctx: Any, entry: dict[str, Any], tdef: Any, raw_
                 )
         except Exception as exc:
             if not driver._cancel_event.is_set():
-                code = exc.code if isinstance(exc, ServiceError) else "tool-error"
+                if isinstance(exc, ModelError):
+                    code = exc.code
+                    details = public_diagnostics(exc.code, exc.details)
+                elif isinstance(exc, ServiceError):
+                    code = exc.code
+                    details = exc.details
+                else:
+                    code = "tool-error"
+                    details = None
+                receipt_content, err_record = bounded_error_receipt_and_record(
+                    code,
+                    str(exc) or code,
+                    details,
+                )
                 await batch_ctx.commit_call_terminal(
                     _e,
                     status="failed",
-                    content=error_content(code, str(exc)),
+                    content=receipt_content,
                     is_error=True,
-                    error={"code": code, "message": str(exc)},
+                    error=err_record,
                     prepared=_rp,
                     dispatch_started=True,
                 )

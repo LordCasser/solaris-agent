@@ -523,7 +523,7 @@ export class ChatStreamDecoder implements StreamDecoder {
 
     const raw = parseJsonObjectFrame(sse.data);
     const errFrame = detectStreamErrorFrame(raw, false);
-    if (errFrame !== undefined) throw new DecoderStreamError(errFrame);
+    if (errFrame !== undefined) throw new DecoderStreamError(errFrame, raw);
 
     // Validate `choices` BEFORE extracting `usage` so malformed choices frames never leak usage events.
     let rawChoices: unknown[];

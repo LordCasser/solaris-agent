@@ -18,6 +18,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/observation"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/taskboard"
@@ -38,9 +39,10 @@ import (
 // *storage.Journal is strictly private and never exposed.
 type AgentServer struct {
 	layout          *storage.ResolvedStorageLayout
-	storageOpts     storage.StorageOptions
-	bindingFallback surface.BindingFallbackPolicy
-	watchDefaults   observation.ResolvedWatchDefaults
+	storageOpts      storage.StorageOptions
+	bindingFallback  surface.BindingFallbackPolicy
+	modelErrorPolicy errorpolicy.ModelErrorPolicy
+	watchDefaults    observation.ResolvedWatchDefaults
 	skillLoader     *surface.SkillLoader
 	inFlightTools   *surface.InFlightToolTracker
 
@@ -104,6 +106,11 @@ func CreateAgentServer(ctx context.Context, opts AgentServerOptions) (*AgentServ
 		rawPolicy = *opts.BindingFallback
 	}
 	bindingFallback, err := surface.ValidateBindingFallbackPolicy(rawPolicy)
+	if err != nil {
+		return nil, err
+	}
+
+	modelErrorPolicy, err := errorpolicy.ValidateModelErrorPolicy(opts.ModelErrorPolicy)
 	if err != nil {
 		return nil, err
 	}
@@ -308,6 +315,7 @@ func CreateAgentServer(ctx context.Context, opts AgentServerOptions) (*AgentServ
 		layout:               layout,
 		storageOpts:          resolvedStorageCopy,
 		bindingFallback:      bindingFallback,
+		modelErrorPolicy:     modelErrorPolicy,
 		watchDefaults:        watchDefaults,
 		skillLoader:          opts.SkillLoader,
 		inFlightTools:        surface.NewInFlightToolTracker(),
@@ -412,6 +420,7 @@ func (s *AgentServer) openJournalAndBuildSession(
 		Journal:           j,
 		Surface:           snap,
 		BindingFallback:   s.bindingFallback,
+		ModelErrorPolicy:  s.modelErrorPolicy,
 		Protocol:          s.protocol,
 		ResolveCredential: s.resolveCredential,
 		ResolveSpawn:      s.resolveSpawn,
@@ -769,6 +778,7 @@ func (s *AgentServer) CreateSession(ctx context.Context, opts CreateSessionOptio
 		Journal:           j,
 		Surface:           snap,
 		BindingFallback:   s.bindingFallback,
+		ModelErrorPolicy:  s.modelErrorPolicy,
 		Protocol:          s.protocol,
 		ResolveCredential: s.resolveCredential,
 		ResolveSpawn:      s.resolveSpawn,

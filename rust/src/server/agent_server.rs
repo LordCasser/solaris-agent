@@ -25,6 +25,7 @@ use crate::records::task_board::{build_initial_task_board, task_board_change};
 use crate::runtime::context::selection::resolve_initial_binding;
 use crate::runtime::host::commit_with_timeline;
 use crate::runtime::interaction::InteractionCallbackFn;
+use crate::runtime::model_error_policy::ModelErrorPolicy;
 use crate::runtime::tools::registry::child_cap_tools;
 use crate::session::{CredentialResolverFn, Session};
 use crate::storage::fork::{
@@ -73,6 +74,7 @@ pub struct AgentServer {
     pub(super) session_locks: Arc<Mutex<HashMap<String, VolumeLock>>>,
     pub(super) surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
     pub(super) binding_fallback: Arc<BindingFallbackPolicy>,
+    pub(super) model_error_policy: Arc<ModelErrorPolicy>,
     pub(super) watch: WatchServerOptions,
     pub(super) coordinator: Arc<SurfaceCoordinator>,
     pub(super) skill_loader: Option<Arc<SkillLoader>>,
@@ -376,6 +378,7 @@ impl AgentServer {
             paths.artifacts_dir.clone(),
             Arc::clone(&self.surface),
             Arc::clone(&self.binding_fallback),
+            Arc::clone(&self.model_error_policy),
             Arc::clone(&self.in_flight_tools),
             Arc::clone(&self.resolve_credential),
             self.resolve_spawn.clone(),
@@ -1129,6 +1132,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
 
     let surface = Arc::new(RwLock::new(Arc::new(initial_surface)));
     let binding_fallback = Arc::new(opts.binding_fallback);
+    let model_error_policy = Arc::new(opts.model_error_policy);
     let in_flight_tools = Arc::new(InFlightToolTracker::new());
     let open_sessions = Arc::new(Mutex::new(HashMap::new()));
     let lifecycle = Arc::new(Mutex::new(ServerLifecycle {
@@ -1205,6 +1209,7 @@ pub fn create_agent_server(opts: AgentServerOptions) -> Result<AgentServer> {
         session_locks: Arc::new(Mutex::new(HashMap::new())),
         surface,
         binding_fallback,
+        model_error_policy,
         watch: watch_defaults,
         coordinator,
         skill_loader: opts.skill_loader,

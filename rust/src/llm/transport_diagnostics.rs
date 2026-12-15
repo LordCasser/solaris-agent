@@ -81,6 +81,9 @@ pub(crate) const DAY_MS: u64 = 86_400_000;
 pub(crate) const MAX_COUNTED_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_RETRY_AFTER_MS: u64 = 300_000;
 pub(crate) const MAX_UPSTREAM_MESSAGE_BYTES: usize = 4096;
+pub(crate) const MAX_RAW_HEADER_BYTES: usize = 256;
+pub(crate) const MAX_RAW_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_RAW_CAUSE_BYTES: usize = 4096;
 const MAX_LINE_BYTES: usize = 256;
 
 /// Returns `true` iff `code` belongs to the closed retryable model failure set.
@@ -428,6 +431,72 @@ pub(crate) fn bound_upstream_message(text: &str) -> Option<&str> {
     } else {
         Some(bounded)
     }
+}
+
+/// Trim leading/trailing whitespace, drop empty strings, and bound a raw HTTP header value
+/// safely at a UTF-8 codepoint boundary to `<= MAX_RAW_HEADER_BYTES` (256 bytes).
+pub(crate) fn bound_raw_header_value(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8_bytes(trimmed, MAX_RAW_HEADER_BYTES);
+    if bounded.is_empty() {
+        None
+    } else {
+        Some(bounded.to_owned())
+    }
+}
+
+/// Scrub any URL userinfo credentials (`://userinfo@`) in a transport error cause string as
+/// `://***@` so proxy Basic auth credentials never leak into `Error.raw.cause`.
+pub(crate) fn scrub_cause_credentials(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("://") {
+        out.push_str(&rest[..pos + 3]);
+        let after_scheme = &rest[pos + 3..];
+        let mut auth_end = after_scheme
+            .find(|c: char| {
+                matches!(
+                    c,
+                    '/' | '?' | '#' | '"' | '\'' | ',' | ';' | ')' | '<' | '>'
+                ) || c.is_whitespace()
+            })
+            .unwrap_or(after_scheme.len());
+        if let Some(next_scheme) = after_scheme.find("://") {
+            auth_end = auth_end.min(next_scheme);
+        }
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_pos) = authority.rfind('@')
+            && at_pos > 0
+        {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after_scheme[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Format an underlying network/TLS/DNS/stream-read error chain into a bounded (`<= 4096 B`)
+/// UTF-8 string with all `://userinfo@` credentials scrubbed.
+pub(crate) fn format_error_cause(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && parts.last().is_none_or(|prev| !prev.contains(&s)) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    let joined = parts.join(": ");
+    let scrubbed = scrub_cause_credentials(&joined);
+    truncate_utf8_bytes(&scrubbed, MAX_RAW_CAUSE_BYTES).to_owned()
 }
 
 fn bounded_u64(val: Option<&Value>, min: u64, max: u64) -> Option<u64> {
@@ -1683,5 +1752,80 @@ mod tests {
         );
         assert_eq!(error.to_string(), "transport");
         assert!(!format!("{error:?}").contains(LEAK));
+    }
+
+    #[test]
+    fn raw_cause_scrubs_proxy_credentials_and_bounds_headers_and_cause() {
+        use super::{
+            MAX_RAW_CAUSE_BYTES, MAX_RAW_HEADER_BYTES, bound_raw_header_value,
+            scrub_cause_credentials,
+        };
+
+        // Proxy credentials scrubbed while preserving host, path, and multiple URLs.
+        assert_eq!(
+            scrub_cause_credentials("proxy connect failed via http://alice:s3cr3t!@proxy.internal:8080/v1"),
+            "proxy connect failed via http://***@proxy.internal:8080/v1"
+        );
+        // Password containing `@` must scrub up to the LAST `@` in the authority.
+        assert_eq!(
+            scrub_cause_credentials("https://user:p@ss@word@proxy.example.com:3128/path"),
+            "https://***@proxy.example.com:3128/path"
+        );
+        // `@` in the path after `/` is NOT userinfo and must remain untouched.
+        assert_eq!(
+            scrub_cause_credentials("GET https://api.example.com/users/alice@example.com failed"),
+            "GET https://api.example.com/users/alice@example.com failed"
+        );
+        // Multiple proxy URLs in one cause string are all scrubbed.
+        assert_eq!(
+            scrub_cause_credentials("from http://u1:p1@a:1 to https://u2:p2@b:2"),
+            "from http://***@a:1 to https://***@b:2"
+        );
+        // Comma-separated target + proxy URLs: first authority MUST stop before `,` and `://`
+        // so the target host is preserved and the proxy credentials are scrubbed.
+        assert_eq!(
+            scrub_cause_credentials(
+                "target=https://api.openai.com,proxy=http://alice:s3cr3t@proxy:8080/v1"
+            ),
+            "target=https://api.openai.com,proxy=http://***@proxy:8080/v1"
+        );
+        // Comma-separated multiple credentialed URLs are both scrubbed without cross-URL clobbering.
+        assert_eq!(
+            scrub_cause_credentials("http://u1:p1@a:1,http://u2:p2@b:2"),
+            "http://***@a:1,http://***@b:2"
+        );
+        // Query string containing `@` after `?` is NOT userinfo and remains unchanged.
+        assert_eq!(
+            scrub_cause_credentials("https://api.example.com?user=a@b.com"),
+            "https://api.example.com?user=a@b.com"
+        );
+        // IPv6 host literal preserves `]` and `:` while scrubbing userinfo.
+        assert_eq!(
+            scrub_cause_credentials("http://u:p@[::1]:8080/v1"),
+            "http://***@[::1]:8080/v1"
+        );
+        // Delimiter-free adjacent `://` still bounds the preceding authority cleanly.
+        assert_eq!(
+            scrub_cause_credentials("https://api.openai.com|http://alice:s3cr3t@proxy:8080/v1"),
+            "https://api.openai.com|http://***@proxy:8080/v1"
+        );
+        // Parenthesized / quoted / angle-bracketed URLs stop at closing punctuation.
+        assert_eq!(
+            scrub_cause_credentials("connect (http://alice:pw@proxy:8080) failed"),
+            "connect (http://***@proxy:8080) failed"
+        );
+        // Header value trimming & 256-byte UTF-8 boundary truncation.
+        assert_eq!(bound_raw_header_value("   "), None);
+        assert_eq!(bound_raw_header_value("  req_123  ").as_deref(), Some("req_123"));
+        let long_hdr = "é".repeat(200); // 400 UTF-8 bytes
+        let bounded = bound_raw_header_value(&long_hdr).expect("bounded");
+        assert!(bounded.len() <= MAX_RAW_HEADER_BYTES);
+        assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+
+        // Cause truncation stays <= 4096 UTF-8 bytes.
+        let huge = format!("http://user:pw@host:8080 {}", "x".repeat(MAX_RAW_CAUSE_BYTES + 100));
+        let scrubbed = scrub_cause_credentials(&huge);
+        assert!(!scrubbed.contains("user:pw"));
+        assert!(scrubbed.contains("http://***@host:8080"));
     }
 }

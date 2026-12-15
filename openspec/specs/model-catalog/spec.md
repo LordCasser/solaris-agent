@@ -3,7 +3,7 @@
 ## Purpose
 定义唯一 provider/model 目录身份、wire 映射、内置协议适配与冻结请求。
 
-共同 Schema：`model-catalog@1.1.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)（Pre-1.0 冻结归档见 [v0.20.0 提案](../../changes/archive/2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor/proposal.md)）。
+共同 Schema：`model-catalog@1.2.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)（Pre-1.0 冻结归档见 [v0.20.0 提案](../../changes/archive/2026-12-05-v0-20-0-pre-1-0-api-freeze-and-structural-refactor/proposal.md)）。
 
 ## Requirements
 
@@ -153,7 +153,7 @@ Provider 声明的 `type` 字段 SHALL 支持 `"chat-completions"`（缺省）�
   - 三协议用量归一化 MUST 共用宽容安全非负整数原语：子字段缺省或显式 `null` 视作未知（绝不触发 `invalid-usage` 或降级已有已确认字段），接受 `0..=2^53-1` 有限整数（含整值浮点 `12.0`），拒绝非法类型/负数/小数/非有限值（报 `invalid-usage`），忽略非对象 `*_details` 与未知附加字段；`chat-completions` 同时兼容 `x_groq.usage` 回退与 `prompt_cache_hit_tokens` / `cache_read_input_tokens` / `cache_write_tokens` / `cache_creation_tokens` / `cache_creation_input_tokens` 缓存别名，`anthropic-messages` 同时识别 `output_tokens_details.thinking_tokens` 为 `reasoning`；
   - 三协议均 MUST 遵守核心边界：统一强制 `toolChoice === "none"` 拒收任何工具调用（`disallowed-tool-call`，先于 `length` 截断清空）、64 工具调用上限（`tool-call-limit`，仅计工具调用不误限其他内容块）、重复工具 ID 拒收（`duplicate-tool-id`）、非空 `id`/`name` 校验（`incomplete-tool-call`）、空参数归一 `"{}"`、`stop === "tools"` 非空工具校验（`empty-tool-stop`）、幂等工具 `id`/`name` 合并（重复相同值无操作、冲突非空值报 `conflicting-tool-identity` 绝不拼接污染）及终态后防重复输出/重复 `result`（`unexpected-post-terminal-output`）；
 - `"chat-completions"` 适配器在合并投影后的相邻 `role: "user"` 消息时 MUST 保持真实用户消息中的 `[text, image, text]` 交错顺序且严禁发出空数组 `content: []`，并按统一 `pushChatAssistant` 规则合并相邻无 `tool_calls` 的 `role: "assistant"` 文本消息（缺失/`null` `content` 归一为 `""`，**严格通过同源模型门控 `isSameOriginModel`：仅同源助手消息才发射 `reasoning_content`，跨模型/同键换网关异源一律剥离 `reasoning_content`，且任意既无 `toolCalls` 又无待发 `reasoning_content` 且 `content === ""` 的空助手步直接跳过不发出空 `{"role":"assistant","content":""}`**，同源非空 `content` 与非空 `reasoning_content` 按 `"\n\n"` 合并保留而不产生连续 `assistant`）；在处理含多模态 `image` 块的 `role: "tool"` 回执时，MUST 在该 `role: "tool"` 字符串内容中原位降级追加结构化图片占位说明（含 `mediaType`、`bytes` 与 `artifactRef`/`sha256`），**严禁在真实工具回执后伪造或插入额外的 `role: "user"` 消息承载工具图片**；`"openai-responses"` 与 `"anthropic-messages"` 在目标模型支持 `"image"` 模态时直接在工具回执结构内传图；入站 SSE 解码中转兼容形态与错误归类维持既有契约不变；
-- `"openai-responses"` 适配器 MUST 采用无状态全量输入组装（`"store": false`），其余出站推理通道（含孤立 `encrypted_content` 守卫）与入站 SSE 解码维持既有契约不变；
+- `"openai-responses"` 适配器 MUST 采用无状态全量输入组装（`"store": false`），并在序列化全部 `type: "function"` 工具对象时显式写入 **`"strict": false`**（避免 OpenAI Responses API 省略 `strict` 时默认按 `strict: true` 启用强约束解码，进而强迫模型填满所有可选字段并导致 `search_tools` 等互斥平铺 Schema 死锁；`text.format` 的 `json_schema` 维持原有 `strict` 语义），其余出站推理通道（含孤立 `encrypted_content` 守卫）与入站 SSE 解码维持既有契约不变；
 - `"anthropic-messages"` 适配器 MUST 保证出站 `messages[0].role === "user"`，维护不超过 4 个 `cache_control` 断点，将 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` 归一化为 `Usage.input`，相邻 `assistant` 合并剥离后续 `thinking`/`redacted_thinking` 块并标记未签名，以及按既有规则映射 `effort` 至 `thinking.budget_tokens`；**若出站消息序列中最后一条纯 `user` 消息（内容非空且不含任何 `tool_result` 块；仅独立未与 `tool_result` 合并的 `role: "event"` 投影 `user` 消息——如前缀 `compacted_context_anchor` 或纯文本助手后的 `conversation_inbox_delivery`/`delegation_settled`——属于纯 `user` 边界并更新 `lastPureUserIdx`，而紧随 `role: "tool"` 合并进含 `tool_result` 消息的 `role: "event"`［含 `route_handoff`］保持含 `tool_result` 判定绝不刷新 `lastPureUserIdx`，从而在跨路由工具续行遇无签名旧路由助手时正确降级省略 `thinking` 防 HTTP 400）之后的任意 `assistant` 消息未以合法签名的 `thinking` 或 `redacted_thinking` 块开头，本次出站请求 MUST 自动降级省略 `thinking` 字段以避免上游 HTTP 400**；
 - **全三协议同源路由门控（`model` + `modelBindingHash`）**：`assistant` 消息落盘时 MUST 同时持久化可选 `modelBindingHash`；全三协议对历史 `assistant` 推理块携带的不透明签名、加密状态、通道元数据或 `reasoning_content` MUST 统一通过 `isSameOriginModel(msg, activeModelKey, activeModelBindingHash)` 门控：仅当历史消息具有非空 `msg.model === activeModelKey`，且当双端均具非空 `modelBindingHash` 时二者相等（任一方缺失向下兼容退化为 `msg.model === activeModelKey`）才视为同源并允许回传；缺失 `model`、跨模型切换或同键换底层路由/网关热切时 MUST 一律视为异源并自动剥离；
 - **线层上游错误详情提取与上下文溢出分类对齐（三协议共用）**：
@@ -208,3 +208,37 @@ Provider 声明的 `type` 字段 SHALL 支持 `"chat-completions"`（缺省）�
 #### Scenario: 含图历史对话热切至纯文本模型时自动降级占位而不阻断推理
 - **WHEN** 对话在视觉模型下保存了一张截图，随后通过 `steer` 切换至纯文本模型继续追问文字结论
 - **THEN** 切换成功，发往纯文本模型的历史消息将图片替换为结构化省略说明，而持久日志中的原图引用完好保留
+
+### Requirement: 内置 SSE 协议识别上游明确报告的流协议错误
+
+内置协议适配器（`chat-completions`、`openai-responses`、`anthropic-messages`）SHALL 仅在已识别的 SSE 错误对象原本会落入未知错误兜底（未命中既有 `TOKEN_CLASSES` 显式分类［含 `api_error`］、未命中嵌入状态码分类且未命中上下文溢出分类）时，精确匹配结构化字段 `type`（扁平信封跳过外壳 `type === 'error'`）、`error_type` 或字符串 `code` 的值 `provider_protocol_error`，将其归为可重试的 `transport`（`details.transport.source = 'sse-error-token'`），并按 `publicDiagnostics` 保留有界 `details.upstream`。适配器 MUST NOT 根据消息文本推断该类别，MUST NOT 覆盖已有的明确分类或嵌入状态分类，且 MUST NOT 改变非 SSE 响应、畸形 SSE JSON 与缺终止事件 EOF 的既有分类语义。实际重试遵守既有步内策略及可选 `AgentServerOptions.modelErrorPolicy`。
+
+#### Scenario: 在首个增量前收到上游协议错误
+- **WHEN** 上游发送 SSE 错误帧 `{"error":{"type":"provider_protocol_error"}}`（以及分别以 `error_type`、字符串 `code` 或扁平信封 `{"type":"error","code":"provider_protocol_error"}` 承载），尚未发出预览，策略允许第二次尝试且第二次成功
+- **THEN** 首次尝试记录 `transport`、`details.transport.source = sse-error-token` 与对应的有界 `details.upstream`，第二次使用同一冻结请求，最终仅提交成功结果
+
+#### Scenario: 已有预览时恢复并保留诊断
+- **WHEN** 首次尝试发出非空预览后收到该错误，允许流中重试且预算充足，第二次成功
+- **THEN** 退避前发出带 `hadDelta: true` 的 `attempt_retry`，保留首次尝试的有界上游详情和已观测用量，分别记录两次尝试，失败草稿不进入最终消息，已执行工具不重复派发
+
+#### Scenario: 禁用重试或耗尽预算
+- **WHEN** 已发出预览且关闭流中重试，或最大尝试次数为 1，或连续收到该错误直至耗尽尝试次数，或宿主经 `modelErrorPolicy` 对其返回 `fail`
+- **THEN** 不再发起新请求，最终保留最后一次真实的 `transport` 失败与上游详情
+
+#### Scenario: 退避中停止
+- **WHEN** 收到该错误后的退避期间发生取消、打断或轮次超时
+- **THEN** 按已有停止优先级结束，保留已失败的尝试，不创建下一次尝试
+
+#### Scenario: 排除相似输入及冲突信号
+- **WHEN** 分别收到仅消息提及 `provider_protocol_error` 的未知错误、同时含 `type: "api_error"` 与 `code: "provider_protocol_error"` 的错误、同时含 `type: "provider_protocol_error"` 与嵌入状态码 `401` 的错误、畸形 SSE JSON、缺少终止事件的 EOF，或 HTTP 200 非 SSE 响应返回同一错误对象
+- **THEN** 前五种分别保持 `model-error`、`model-error`、`model-auth`、`invalid-stream` 和 `incomplete-stream`，非 SSE 响应沿用原 HTTP 分类（`invalid-request`），均不因该标识触发误分类
+
+### Requirement: 线层上游原始错误零屏障直传（UpstreamRawError）
+
+内置协议适配器在产出任意 `ModelError`（覆盖 HTTP 非 2xx、HTTP 2xx 非 SSE、SSE 错误帧［含裸字符串错误］、SSE 畸形/非法帧以及传输发送或流读异常）时，SHALL 在保持既有 `ModelError.details` 与持久化 `publicDiagnostics` 白名单零破坏的前提下，附加正交、有界且零出站凭据泄露的 `raw`（`UpstreamRawError`）快照，直接将上游原始错误交由下游业务与 `modelErrorPolicy` 处理：
+- `raw` 按可得性保留 `httpStatus`（真实 HTTP 状态码）、`contentType`（`<= 256 B`）、`retryAfter`（原始头值，`<= 256 B`）、`requestId`（按 `x-request-id` / `request-id` / `openai-request-id` / `anthropic-request-id` / `cf-ray` 提取，`<= 256 B`）、`body`（安全 UTF-8 码点边界截断至 `<= 64 KiB` 且零 SDK 脱敏改写，含 `truncated` 标志）、`json`（上游响应体或 SSE 帧为合法 JSON 时的完整未裁剪解析值，保留厂商私有字段如 `metadata`/`detail` 数组/`sub_code`）与 `cause`（网络发送或流读异常的底层错误描述，`<= 4096 B`，且必须剥离 `://userinfo@` 代理凭据）；
+- HTTP `407` 代理认证错误维持零读体快速返回（`details` 为空、`raw` 仅含 `httpStatus: 407`，不泄露代理凭据）。
+
+#### Scenario: 厂商私有 JSON 字段、HTML 502 错误页、畸形 SSE 帧与网络异常通过 ModelError.raw 完整送达下游
+- **WHEN** 分别收到：① OpenRouter 风格 SSE 错误帧 `{"error":{"type":"gateway_reset","code":502,"metadata":{"provider_name":"Bedrock","raw":"upstream reset"}}}`（携带 `x-request-id: req-xyz`）；② HTTP 400 FastAPI 风格 `{"detail":[{"loc":["body"],"msg":"bad field"}]}`；③ HTTP 502 HTML 网关页；④ SSE 帧 `data: <html>502</html>`（`invalid-stream`）；⑤ 带 Basic 认证代理的传输连接失败与 HTTP 407 响应
+- **THEN** ①–④ 的 `ModelError.raw` 分别完整保留 `httpStatus`、`requestId`、`contentType`、有界原始 `body` 与未裁剪 `json`（如 `metadata.provider_name === 'Bedrock'`、`detail[0].msg === 'bad field'`、`<html>502</html>`），同时既有 `ModelError.details` 与持久化 `publicDiagnostics` 契约保持不变；⑤ 中 `raw.cause` 保留底层连接错误且绝不包含代理用户名/密码，HTTP 407 维持零读体且仅记录 `raw.httpStatus === 407`

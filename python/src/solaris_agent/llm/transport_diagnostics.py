@@ -22,7 +22,7 @@ import re
 import time
 from typing import Any
 
-from ..errors import ModelError
+from ..errors import ModelError, UpstreamRawError
 from ..util.json_copy import utf8_codepoint_prefix
 from ..util.time import clock
 
@@ -69,9 +69,14 @@ _MAX_COUNTED_BYTES = 64 * 1024 * 1024
 _MAX_LINE_BYTES = 256
 MAX_RETRY_AFTER_MS = 300_000
 MAX_UPSTREAM_MESSAGE_BYTES = 4096
+MAX_RAW_HEADER_BYTES = 256
+MAX_RAW_BODY_BYTES = 65_536
+MAX_RAW_CAUSE_BYTES = 4096
 
 _SOURCES = frozenset(TRANSPORT_SOURCES)
 SAFE_DIAGNOSTIC_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,64}$", re.ASCII)
+_URL_AUTHORITY_TERMINATORS = frozenset("/?#\"',;)<>")
+_MAX_RAW_CAUSE_DEPTH = 6
 
 _DELTA_SECONDS_RE = re.compile(r"^[0-9]+$", re.ASCII)
 _IMF_FIXDATE_RE = re.compile(
@@ -181,11 +186,80 @@ def emit_transport_diagnostic(
     return dict(event)
 
 
-def invalid_stream_error(reason: str) -> ModelError:
+def scrub_url_credentials(text: str) -> str:
+    """Scrub URL userinfo (``://userinfo@`` -> ``://***@``) in linear time.
+
+    Scans each ``://`` authority segment up to the earliest terminator
+    character (``/?#\"',;)<>`` or whitespace) or the next ``://``, then
+    replaces everything before the LAST ``@`` inside the authority with ``***``
+    so passwords containing unencoded ``@`` are fully scrubbed while host,
+    port, IPv6 ``[::1]:8080``, query, and fragment ``@`` remain intact.
+    """
+    if "://" not in text:
+        return text
+    parts: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        scheme_idx = text.find("://", pos)
+        if scheme_idx < 0:
+            parts.append(text[pos:])
+            break
+        after_start = scheme_idx + 3
+        parts.append(text[pos:after_start])
+        next_scheme = text.find("://", after_start)
+        limit = next_scheme if next_scheme >= 0 else n
+        auth_end = limit
+        for i in range(after_start, limit):
+            ch = text[i]
+            if ch in _URL_AUTHORITY_TERMINATORS or ch.isspace():
+                auth_end = i
+                break
+        authority = text[after_start:auth_end]
+        at = authority.rfind("@")
+        if at >= 0:
+            parts.append("***")
+            parts.append(authority[at:])
+        else:
+            parts.append(authority)
+        pos = auth_end
+    return "".join(parts)
+
+
+def _describe_single_cause(exc: BaseException) -> str:
+    try:
+        msg = str(exc).strip()
+    except Exception:
+        msg = ""
+    name = type(exc).__name__
+    return f"{name}: {msg}" if msg else name
+
+
+def format_raw_cause(exc: BaseException) -> str | None:
+    """Format a bounded (<= 4096 UTF-8 B), credential-scrubbed cause chain for transport exceptions."""
+    parts: list[str] = []
+    seen: list[BaseException] = []
+    cur: BaseException | None = exc
+    for _ in range(_MAX_RAW_CAUSE_DEPTH):
+        if cur is None or any(cur is prev for prev in seen):
+            break
+        seen.append(cur)
+        desc = _describe_single_cause(cur)
+        if desc and desc not in parts:
+            parts.append(desc)
+        nxt = getattr(cur, "__cause__", None)
+        cur = nxt if isinstance(nxt, BaseException) else None
+    if not parts:
+        return None
+    joined = "; caused by: ".join(parts)
+    return truncate_utf8_bytes(scrub_url_credentials(joined), MAX_RAW_CAUSE_BYTES)
+
+
+def invalid_stream_error(reason: str, *, raw: UpstreamRawError | None = None) -> ModelError:
     """Build a non-retryable ``ModelError('invalid-stream')`` carrying closed-enum ``details.reason``."""
     if not isinstance(reason, str) or reason not in INVALID_STREAM_REASONS:
         raise ValueError(f"invalid-stream reason must belong to INVALID_STREAM_REASONS: {reason!r}")
-    return ModelError("invalid-stream", False, 0, details={"reason": reason})
+    return ModelError("invalid-stream", False, 0, details={"reason": reason}, raw=raw)
 
 
 def transport_error(
@@ -195,15 +269,16 @@ def transport_error(
     *,
     retry_after_ms: int = 0,
     upstream: dict[str, str] | None = None,
+    raw: UpstreamRawError | None = None,
 ) -> ModelError:
     """Build a retryable ``ModelError('transport')`` carrying bounded ``details.transport`` and optional ``upstream``."""
     diag = emit_transport_diagnostic(source, started, extra)
     if diag is None:
-        return ModelError("transport", True, retry_after_ms, details=None)
+        return ModelError("transport", True, retry_after_ms, details=None, raw=raw)
     details: dict[str, Any] = {"transport": diag}
     if upstream:
         details["upstream"] = dict(upstream)
-    return ModelError("transport", True, retry_after_ms, details=details)
+    return ModelError("transport", True, retry_after_ms, details=details, raw=raw)
 
 
 def incomplete_stream_details(started: float, nbytes: int | None = None) -> dict[str, int]:

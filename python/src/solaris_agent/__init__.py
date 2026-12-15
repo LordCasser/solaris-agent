@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 from .definitions import (
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
@@ -48,7 +48,7 @@ from .definitions import (
     resolve_single_tool_output_limit,
     resolve_tool_output_limit,
 )
-from .errors import ModelError, ServiceError
+from .errors import ModelError, ServiceError, UpstreamRawError
 from .llm.default_protocol import DefaultProtocol
 from .llm.proxy import ProxyConfig
 from .observation import (
@@ -70,6 +70,19 @@ from .records.runtime_event import (
     TRANSIENT_RUNTIME_EVENT_KINDS,
 )
 from .runtime.interaction import InteractionChannel
+from .runtime.model_error_policy import (
+    DEFAULT_MODEL_ERROR_POLICY,
+    DefaultModelErrorAction,
+    DefaultModelErrorDecision,
+    ModelErrorAction,
+    ModelErrorContext,
+    ModelErrorDecision,
+    ModelErrorPolicy,
+    ModelErrorPolicyResolver,
+    ModelErrorPurpose,
+    ModelErrorSnapshot,
+    ModelProtocol,
+)
 from .runtime.sideband import SidebandCommit
 from .runtime.tools.mcp_tool import McpToolSource, define_mcp_tools
 from .server import AgentServer, create_agent_server
@@ -109,6 +122,7 @@ __all__ = [
     "DEFAULT_BINDING_FALLBACK",
     "DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES",
     "DEFAULT_MAX_SETTLE_BOUNCES",
+    "DEFAULT_MODEL_ERROR_POLICY",
     "DEFAULT_SKILL_CATALOG_BUDGET_TOKENS",
     "DEFAULT_TASK_BOARD_MAX_ITEMS",
     "DEFAULT_TASK_BOARD_STALE_STEPS",
@@ -118,6 +132,8 @@ __all__ = [
     "DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO",
     "DEFAULT_WATCH_QUEUE_BYTES",
     "DEFAULT_WATCH_QUEUE_ITEMS",
+    "DefaultModelErrorAction",
+    "DefaultModelErrorDecision",
     "DefaultProtocol",
     "DiscoveredSkill",
     "ERROR_CONTENT_MAX_BYTES",
@@ -136,6 +152,14 @@ __all__ = [
     "MIN_WATCH_QUEUE_ITEMS",
     "McpToolSource",
     "ModelError",
+    "ModelErrorAction",
+    "ModelErrorContext",
+    "ModelErrorDecision",
+    "ModelErrorPolicy",
+    "ModelErrorPolicyResolver",
+    "ModelErrorPurpose",
+    "ModelErrorSnapshot",
+    "ModelProtocol",
     "PERSISTENT_RUNTIME_EVENT_KINDS",
     "ParsedSkill",
     "ProfileDefinition",
@@ -166,6 +190,7 @@ __all__ = [
     "TRANSIENT_RUNTIME_EVENT_KINDS",
     "ToolDefinition",
     "ToolGroupUpdate",
+    "UpstreamRawError",
     "WATCH_EVENT_TYPES",
     "WatchOptions",
     "WatchServerOptions",

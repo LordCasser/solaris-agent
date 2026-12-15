@@ -13,10 +13,7 @@ use crate::definitions::provider::{
 };
 use crate::definitions::{ProfileDefinition, ToolDefinition, resolve_model_retry};
 use crate::errors::{Error, Result};
-use crate::llm::attempt::{
-    PartialUsage, build_attempt_retry_event, compute_retry_delay_ms, is_retryable_model_error,
-    run_model_attempt,
-};
+use crate::llm::attempt::{PartialUsage, build_attempt_retry_event, run_model_attempt};
 use crate::llm::estimate::estimate_input_tokens;
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
@@ -32,6 +29,10 @@ use crate::runtime::context::selection::{
     lookup_catalog_model, resolve_context_budget,
 };
 use crate::runtime::execution::quotas::resolve_turn_duration_ms;
+use crate::runtime::model_error_policy::{
+    EffectiveModelErrorAction, ModelErrorEvalInput, ModelErrorPurpose, ModelProtocol,
+    evaluate_model_error_policy, provider_id_from_model_key,
+};
 use crate::runtime::tools::arguments::{
     MessageToolArgInput, is_oversized_raw_arguments, persist_raw_arguments,
     select_message_tool_arguments,
@@ -766,7 +767,24 @@ impl ConversationTurnDriver {
                                 Some(&p_ff),
                             );
 
-                            // Closed retry eligibility check.
+                            // Re-check preemption and close state BEFORE invoking `modelErrorPolicy`.
+                            if *self.cancel_rx.borrow() {
+                                return Ok(StepSamplingOutcome::Cancelled);
+                            }
+                            if *self.interrupt_rx.borrow() {
+                                return Ok(StepSamplingOutcome::RetryLoop);
+                            }
+                            let closed_for_policy = self.core.is_closed_or_closing()
+                                || self
+                                    .core
+                                    .with_state(|st| {
+                                        Ok(st.is_conversation_closed_or_closing(&self.cid))
+                                    })
+                                    .unwrap_or(true);
+                            if closed_for_policy {
+                                return Ok(StepSamplingOutcome::Cancelled);
+                            }
+
                             let had_delta = had_delta_flag.load(Ordering::SeqCst);
                             let cur_limits = self
                                 .core
@@ -775,24 +793,60 @@ impl ConversationTurnDriver {
                             let has_model_budget = cur_limits
                                 .max_turn_model_calls
                                 .is_none_or(|max_mc| self.quota_tracker.model_calls() < max_mc);
-                            let can_retry = is_retryable_model_error(&model_err)
-                                && attempt_number < u64::from(retry_policy.max_attempts)
-                                && (!had_delta || retry_policy.retry_on_mid_stream)
-                                && !*self.cancel_rx.borrow()
-                                && !*self.interrupt_rx.borrow()
-                                && has_model_budget;
-                            if !can_retry {
-                                // v0.18.0: Single-shot upstream `context-overflow` -> `BlockingCompact` recovery.
-                                let compaction_enabled = profile
-                                    .context
-                                    .as_ref()
-                                    .and_then(|c| c.compaction.as_ref())
-                                    .is_some();
-                                if model_err.code == "context-overflow"
-                                    && !overflow_retried
-                                    && compaction_enabled
-                                    && has_model_budget
-                                {
+                            let compaction_configured = profile
+                                .context
+                                .as_ref()
+                                .and_then(|c| c.compaction.as_ref())
+                                .is_some();
+                            let provider_id = provider_id_from_model_key(
+                                &model_key,
+                                provider["id"].as_str().unwrap_or_default(),
+                            );
+                            let protocol =
+                                ModelProtocol::from_provider_type(provider["type"].as_str());
+
+                            let action = evaluate_model_error_policy(
+                                ModelErrorEvalInput {
+                                    policy: self.core.model_error_policy(),
+                                    session_id: self.core.session_id(),
+                                    conversation_id: &self.cid,
+                                    turn_id: Some(turn_id),
+                                    profile_id: &profile.id,
+                                    purpose: ModelErrorPurpose::Turn,
+                                    request_ref: &req_ref,
+                                    model: &model_key,
+                                    provider_id,
+                                    protocol,
+                                    attempt_number,
+                                    retry_policy: &retry_policy,
+                                    had_delta,
+                                    overflow_compacted: overflow_retried,
+                                    compaction_configured,
+                                    has_model_call_budget: has_model_budget,
+                                    error: &model_err,
+                                },
+                                || {
+                                    self.quota_tracker
+                                        .remaining_duration(get_turn_duration_ms())
+                                },
+                            );
+
+                            if *self.cancel_rx.borrow() {
+                                return Ok(StepSamplingOutcome::Cancelled);
+                            }
+                            if *self.interrupt_rx.borrow() {
+                                return Ok(StepSamplingOutcome::RetryLoop);
+                            }
+
+                            let delay_ms = match action {
+                                EffectiveModelErrorAction::Fail => return Err(model_err),
+                                EffectiveModelErrorAction::TurnDurationExceeded => {
+                                    return Err(Error::new("turn-duration-exceeded", 408));
+                                }
+                                EffectiveModelErrorAction::PolicyError(policy_err) => {
+                                    return Err(policy_err);
+                                }
+                                EffectiveModelErrorAction::CompactAndRetry => {
                                     let rem_before = self
                                         .quota_tracker
                                         .remaining_duration(get_turn_duration_ms());
@@ -877,26 +931,10 @@ impl ConversationTurnDriver {
                                             continue 'overflow_retry;
                                         }
                                     }
-                                }
-                                return Err(model_err);
-                            }
-
-                            let delay_ms = compute_retry_delay_ms(
-                                &retry_policy,
-                                attempt_number,
-                                model_err.retry_after_ms,
-                            );
-                            if let Some(rem_dur) = self
-                                .quota_tracker
-                                .remaining_duration(get_turn_duration_ms())
-                            {
-                                if rem_dur.is_zero() {
-                                    return Err(Error::new("turn-duration-exceeded", 408));
-                                }
-                                if rem_dur <= Duration::from_millis(delay_ms) {
                                     return Err(model_err);
                                 }
-                            }
+                                EffectiveModelErrorAction::Retry { delay_ms } => delay_ms,
+                            };
 
                             // Emit 17th Watch event `attempt_retry` strictly AFTER failed attempt commits
                             // (so partial `usage` emits BEFORE `attempt_retry`) and ONLY while open.

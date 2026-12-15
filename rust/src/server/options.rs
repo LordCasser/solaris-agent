@@ -15,6 +15,7 @@ use crate::definitions::{
 use crate::llm::Protocol;
 use crate::observation::watch::WatchServerOptions;
 use crate::runtime::interaction::InteractionCallbackFn;
+use crate::runtime::model_error_policy::ModelErrorPolicy;
 use crate::session::CredentialResolverFn;
 use crate::storage::{StorageLayout, StorageLockScope, StorageOptions};
 use crate::surface::{BindingFallbackPolicy, SkillLoader, ToolGroupUpdate};
@@ -52,6 +53,10 @@ pub struct AgentServerOptions {
     /// Open policy governing persisted `(model, effort)` bindings invalidated by `update_surface`,
     /// cold restart, or `rewind` (default: [`BindingFallbackPolicy::Fallback`]).
     pub binding_fallback: BindingFallbackPolicy,
+    /// Synchronous, runtime-only policy overriding built-in model error handling across all 5
+    /// sampling purposes (`turn`, `sideband`, `probe`, `compaction`, `recall`). Excluded from
+    /// `implementationHash` v7 and `update_surface` (default: [`ModelErrorPolicy::Default`]).
+    pub model_error_policy: ModelErrorPolicy,
     /// Process-level default transport and backpressure settings for [`crate::WatchStream`]
     /// subscriptions (`session-service@1.2.0`; runtime-only, excluded from `implementationHash` v7).
     pub watch: WatchServerOptions,
@@ -81,6 +86,7 @@ impl AgentServerOptions {
             protocol: None,
             on_interaction: None,
             binding_fallback: BindingFallbackPolicy::Fallback,
+            model_error_policy: ModelErrorPolicy::Default,
             watch: WatchServerOptions::default(),
         }
     }
@@ -92,6 +98,11 @@ impl AgentServerOptions {
 
     pub fn with_binding_fallback(mut self, policy: BindingFallbackPolicy) -> Self {
         self.binding_fallback = policy;
+        self
+    }
+
+    pub fn with_model_error_policy(mut self, policy: ModelErrorPolicy) -> Self {
+        self.model_error_policy = policy;
         self
     }
 

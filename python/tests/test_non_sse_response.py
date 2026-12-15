@@ -15,7 +15,7 @@ import time
 import unittest
 
 from solaris_agent.errors import ModelError
-from solaris_agent.llm import ChatCompletions
+from solaris_agent.llm import ChatCompletions, public_diagnostics
 
 LIMIT = 64 * 1024
 
@@ -138,8 +138,10 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
         return error
 
     def _no_leak(self, error, secret: str):
-        blob = repr(error.__dict__)
-        self.assertNotIn(secret, blob)
+        # Raw body passthrough lives solely on the orthogonal in-memory `error.raw`;
+        # public/persisted diagnostics (`details`, `public_diagnostics`, `str(error)`) MUST NOT leak raw body prose.
+        self.assertNotIn(secret, repr(error.details))
+        self.assertNotIn(secret, repr(public_diagnostics(error.code, error.details)))
         self.assertNotIn(secret, str(error))
 
     async def test_rate_limit_code_on_200_is_retryable(self):
@@ -208,6 +210,10 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(error.retryable, False)
         self.assertEqual(error.details, {"status": 200})
         self._no_leak(error, "MARKER-SECRET-TAIL")
+        # Bytes past the 64 KiB bound MUST NOT even be read into `error.raw`.
+        self.assertIsNotNone(error.raw)
+        self.assertTrue(error.raw.truncated)
+        self.assertNotIn("MARKER-SECRET-TAIL", repr(error.raw))
 
     async def test_error_object_inside_the_bound_is_classified_and_tail_dropped(self):
         payload = json.dumps({"error": {"code": "rate_limit_exceeded"}}).encode()
@@ -233,6 +239,10 @@ class NonSseResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(error.retryable, False)
         self.assertEqual(error.details, {"status": 200})
         self._no_leak(error, "MARKER-SECRET-TAIL")
+        # Bytes past the 64 KiB bound MUST NOT even be read into `error.raw`.
+        self.assertIsNotNone(error.raw)
+        self.assertTrue(error.raw.truncated)
+        self.assertNotIn("MARKER-SECRET-TAIL", repr(error.raw))
         # The declared length is never satisfied: waiting for it or for EOF
         # would hold until the server gives up, not return a bounded sample.
         self.assertLess(elapsed, 1)

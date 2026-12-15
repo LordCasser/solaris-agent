@@ -17,6 +17,7 @@ import {
   type TransportDiagnostic,
   type TransportSource,
   type UpstreamDiagnostic,
+  type UpstreamRawError,
 } from '../errors/modelError.js';
 import { isJsonObject } from '../util/json.js';
 import { epochMs, now } from '../util/time.js';
@@ -46,6 +47,145 @@ export const MAX_DIAGNOSTIC_BYTES = 64 * 1024 * 1024;
 export const MAX_RETRY_AFTER_MS = 300_000;
 /** Deterministic UTF-8 byte ceiling for retained `upstream.message` diagnostics (4 KiB, zero SDK redaction). */
 export const MAX_UPSTREAM_MESSAGE_BYTES = 4096;
+/** Bounded UTF-8 ceiling for retained raw upstream response header values (`contentType`/`retryAfter`/`requestId`). */
+export const MAX_RAW_HEADER_BYTES = 256;
+/** Bounded UTF-8 ceiling for retained raw upstream error body or SSE frame text (64 KiB, zero SDK redaction). */
+export const MAX_RAW_BODY_BYTES = 64 * 1024;
+/** Bounded UTF-8 ceiling for scrubbed underlying transport/stream error cause strings (4 KiB). */
+export const MAX_RAW_CAUSE_BYTES = 4096;
+
+/** Truncate raw text to at most `maxBytes` UTF-8 bytes on a valid UTF-8 codepoint boundary WITHOUT trimming
+ *  whitespace or performing SDK-side content redaction. */
+export function truncateRawUtf8Bytes(
+  text: string,
+  maxBytes = MAX_RAW_BODY_BYTES,
+): { readonly text: string; readonly truncated: boolean } | undefined {
+  if (text.length === 0 || maxBytes <= 0) return undefined;
+  const data = Buffer.from(text, 'utf8');
+  if (data.length <= maxBytes) {
+    return { text: data.toString('utf8'), truncated: false };
+  }
+  let end = maxBytes;
+  while (end > 0 && (data[end]! & 0xc0) === 0x80) end -= 1;
+  if (end === 0) return undefined;
+  return { text: data.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+function isUrlAuthorityTerminator(ch: string): boolean {
+  switch (ch) {
+    case '/':
+    case '?':
+    case '#':
+    case '"':
+    case "'":
+    case ',':
+    case ';':
+    case ')':
+    case '<':
+    case '>':
+      return true;
+    default:
+      return /\s/.test(ch);
+  }
+}
+
+/** Scrub any URL userinfo credentials (`://userinfo@` -> `://***@`) so proxy credentials never leak in `raw.cause`.
+ *
+ *  Scans each `://` authority segment linearly until the earliest delimiter (`/`, `?`, `#`, `"`, `'`, `,`, `;`, `)`,
+ *  `<`, `>`, whitespace, or next `://`) and replaces up to the LAST `@` inside that authority with `***`, so
+ *  unencoded `@` in passwords are scrubbed completely while IPv6 literals and `@` in paths/queries/fragments stay intact. */
+export function scrubUrlCredentials(text: string): string {
+  let schemeIdx = text.indexOf('://');
+  if (schemeIdx === -1) return text;
+
+  let out = '';
+  let cursor = 0;
+
+  while (schemeIdx !== -1) {
+    const authStart = schemeIdx + 3;
+    const nextSchemeIdx = text.indexOf('://', authStart);
+    const limit = nextSchemeIdx === -1 ? text.length : nextSchemeIdx;
+    let authEnd = authStart;
+    let lastAt = -1;
+    while (authEnd < limit) {
+      const ch = text[authEnd]!;
+      if (ch === '@') {
+        lastAt = authEnd;
+      } else if (isUrlAuthorityTerminator(ch)) {
+        break;
+      }
+      authEnd += 1;
+    }
+
+    if (lastAt >= authStart) {
+      out += text.slice(cursor, authStart);
+      out += '***';
+      out += text.slice(lastAt, authEnd);
+      cursor = authEnd;
+    }
+
+    schemeIdx = nextSchemeIdx;
+  }
+
+  if (cursor === 0) return text;
+  out += text.slice(cursor);
+  return out;
+}
+
+function describeSingleCause(err: unknown): string {
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) {
+    const rawCode = (err as { code?: unknown }).code;
+    const code = typeof rawCode === 'string' ? rawCode : '';
+    const msg = typeof err.message === 'string' ? err.message : '';
+    const name = typeof err.name === 'string' && err.name.length > 0 ? err.name : 'Error';
+    if (msg.length > 0) {
+      return code.length > 0 && !msg.includes(code) ? `${name} (${code}): ${msg}` : `${name}: ${msg}`;
+    }
+    const rawErrors = (err as { errors?: unknown }).errors;
+    if (Array.isArray(rawErrors)) {
+      const sub = rawErrors
+        .slice(0, 4)
+        .map(describeSingleCause)
+        .filter(s => s.length > 0);
+      if (sub.length > 0) {
+        return code.length > 0 ? `${name} (${code}): ${sub.join('; ')}` : `${name}: ${sub.join('; ')}`;
+      }
+    }
+    return code.length > 0 ? `${name} (${code})` : name;
+  }
+  if (err === null || err === undefined) return '';
+  try {
+    return String(err);
+  } catch {
+    return '';
+  }
+}
+
+/** Format an underlying send/stream exception into a bounded (`<= 4096 B`), credential-scrubbed `raw.cause` string. */
+export function formatRawCause(err: unknown): string | undefined {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  for (let depth = 0; depth < 6 && current !== undefined && current !== null; depth += 1) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break;
+      seen.add(current);
+    }
+    const desc = describeSingleCause(current).trim();
+    if (desc.length > 0 && !parts.includes(desc)) {
+      parts.push(desc);
+    }
+    if (typeof current === 'object' && 'cause' in current) {
+      current = (current as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  if (parts.length === 0) return undefined;
+  const scrubbed = scrubUrlCredentials(parts.join('; caused by: '));
+  return truncateUtf8Bytes(scrubbed, MAX_RAW_CAUSE_BYTES);
+}
 
 /** Trim whitespace and truncate `text` at a valid UTF-8 codepoint boundary to at most `maxBytes` UTF-8 bytes.
  *  Returns `undefined` when empty after trimming or when `maxBytes` cannot hold a single codepoint.
@@ -152,28 +292,29 @@ export function emitTransportDiagnostic(
 }
 
 /** Construct a non-retryable `ModelError('invalid-stream')` carrying a closed prose-free `reason`. */
-export function invalidStreamError(reason: InvalidStreamReason): ModelError {
-  return new ModelError('invalid-stream', false, 0, { reason });
+export function invalidStreamError(reason: InvalidStreamReason, raw?: UpstreamRawError): ModelError {
+  return new ModelError('invalid-stream', false, 0, { reason }, raw);
 }
 
 /** Construct a retryable `ModelError('transport')` emitting and attaching bounded `TransportDiagnostic`
- *  (plus optional bounded `upstream` attribution). */
+ *  (plus optional bounded `upstream` attribution and orthogonal `raw` snapshot). */
 export function transportError(
   source: TransportSource,
   started: number,
   extra?: { readonly bytes?: number; readonly status?: number; readonly upstream?: UpstreamDiagnostic },
   retryAfterMs = 0,
+  raw?: UpstreamRawError,
 ): ModelError {
   const diag = emitTransportDiagnostic(source, started, extra);
   const upstream = extra?.upstream;
   if (diag === undefined && upstream === undefined) {
-    return new ModelError('transport', true, retryAfterMs);
+    return new ModelError('transport', true, retryAfterMs, undefined, raw);
   }
   const details: ModelErrorDetails = {
     ...(diag === undefined ? {} : { transport: diag }),
     ...(upstream === undefined ? {} : { upstream }),
   };
-  return new ModelError('transport', true, retryAfterMs, details);
+  return new ModelError('transport', true, retryAfterMs, details, raw);
 }
 
 /** Bounded `{ elapsedMs, bytes? }` details for `incomplete-stream`. */

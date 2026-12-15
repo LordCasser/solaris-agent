@@ -13,6 +13,7 @@ use crate::definitions::{
     MIN_BATCH_PER_CALL_OUTPUT_BYTES, ProfileDefinition,
 };
 use crate::errors::{Error, Result};
+use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::conversation::{is_descendant_in_records, load_compaction_view};
 use crate::records::task_board::{
     apply_task_board_update, empty_task_board_summary, load_task_board, task_board_change,
@@ -30,7 +31,9 @@ use crate::runtime::taskboard::{
 use crate::runtime::tools::arguments::{reference_prepared, serialized_inner_json_bytes};
 use crate::runtime::tools::evidence::{read_artifact_slice, store_evidence};
 use crate::runtime::tools::projection::format_skill_overflow_receipt;
-use crate::runtime::tools::records::{call_change, error_content};
+use crate::runtime::tools::records::{
+    bounded_error_receipt_and_record, call_change, error_content,
+};
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::surface::skills::{
     DEFAULT_SEARCH_SKILLS_LIMIT, effective_allowed_skill_ids, search_allowed_skills,
@@ -405,18 +408,30 @@ impl ConversationTurnDriver {
                         None,
                         Some(true),
                     ),
-                    Err(err) => cct_s(
-                        &e_s,
-                        "failed",
-                        error_content(&err.code, Some(&err.to_string())),
-                        true,
-                        Some(&rp_s),
-                        None,
-                        None,
-                        Some(json!({"code": err.code})),
-                        None,
-                        Some(true),
-                    ),
+                    Err(err) => {
+                        let safe_details = if err.is_model_error {
+                            public_diagnostics(&err.code, err.details.as_ref())
+                        } else {
+                            err.details.clone()
+                        };
+                        let (receipt, err_record) = bounded_error_receipt_and_record(
+                            &err.code,
+                            Some(&err.to_string()),
+                            safe_details.as_ref(),
+                        );
+                        cct_s(
+                            &e_s,
+                            "failed",
+                            receipt,
+                            true,
+                            Some(&rp_s),
+                            None,
+                            None,
+                            Some(err_record),
+                            None,
+                            Some(true),
+                        );
+                    }
                 }
             }) as BoxFuture<()>
         });

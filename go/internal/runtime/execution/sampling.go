@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
@@ -465,22 +467,22 @@ overflowLoop:
 			// Strict preemption order: cancel > interrupt > turnDurationMs > model error!
 			if d.isCancelled() || (waitErr != nil && errors.IsCode(waitErr, "cancelled")) {
 				u, ff := snapUsage()
-				d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "cancelled", "cancelled", nil, u, ff, false)
+				_, _ = d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "cancelled", "cancelled", nil, u, ff, false)
 				return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
 			}
 			if d.isInterrupted() || (waitErr != nil && errors.IsCode(waitErr, "interrupted")) {
 				u, ff := snapUsage()
-				d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "cancelled", "interrupted", nil, u, ff, true)
+				_, _ = d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "cancelled", "interrupted", nil, u, ff, true)
 				return stepSamplingOutcome{kind: stepSamplingRetryBoundary}, nil
 			}
 			if waitErr != nil && errors.IsCode(waitErr, "turn-duration-exceeded") {
 				u, ff := snapUsage()
-				d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "failed", "turn-duration-exceeded", nil, u, ff, false)
+				_, _ = d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "failed", "turn-duration-exceeded", nil, u, ff, false)
 				return stepSamplingOutcome{}, waitErr
 			}
 			if err := d.quotaTracker.CheckTurnDuration(getTurnDurationMS()); err != nil {
 				u, ff := snapUsage()
-				d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "failed", "turn-duration-exceeded", nil, u, ff, false)
+				_, _ = d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "failed", "turn-duration-exceeded", nil, u, ff, false)
 				return stepSamplingOutcome{}, err
 			}
 
@@ -497,8 +499,8 @@ overflowLoop:
 				modelErr = errors.NewModel("model-error", false, "empty attempt outcome", nil)
 			}
 			u, ff := snapUsage()
-			errCode, sanitizedDetails, retryAfterMS := classifyAttemptError(modelErr)
-			failedCommitSeq := d.recordAttemptTerminal(
+			errCode, sanitizedDetails, _ := classifyAttemptError(modelErr)
+			failedCommitSeq, attemptCommitted := d.recordAttemptTerminal(
 				reqRef,
 				attemptNumber,
 				turnID,
@@ -511,184 +513,11 @@ overflowLoop:
 				ff,
 				false,
 			)
-
-			// Re-check effective limits for retry budget.
-			var curLimits definitions.ProfileLimits
-			_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
-				curLimits = st.EffectiveLimits(profile)
-				return nil
-			})
-			hasModelBudget := d.quotaTracker.HasModelCallBudget(curLimits)
-			didDelta := hadDelta.Load()
-
-			canRetry := llm.IsRetryableModelError(modelErr) &&
-				attemptNumber < uint64(retryPolicy.MaxAttempts) &&
-				(!didDelta || retryPolicy.RetryOnMidStream) &&
-				!d.isCancelled() &&
-				!d.isInterrupted() &&
-				hasModelBudget
-
-			if !canRetry {
-				// Single-shot upstream `context-overflow` -> `BlockingCompact` recovery with fresh request:<newRef>.
-				if errCode == "context-overflow" && !overflowRetried && compactionEnabled && hasModelBudget {
-					if err := d.quotaTracker.CheckTurnDuration(getTurnDurationMS()); err != nil {
-						return stepSamplingOutcome{}, err
-					}
-					overflowRetried = true
-					d.setPhase(PhaseBlockingCompact)
-
-					// Compare against the CompactionCoveredThroughSeq ACTUALLY used when stepBuilt
-					// built the failed request (so if background compaction committed while the
-					// request was in flight, we still retry once against the newer view!).
-					prevCoveredSeq := stepBuilt.CompactionCoveredThroughSeq
-					liveCoveredSeq := func() uint64 {
-						var cov uint64
-						_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
-							if cv := loadActiveCompactionView(st.Journal.WorkingSet(), d.cid); cv != nil {
-								cov = cv.CoveredThroughSeq
-							}
-							return nil
-						})
-						return cov
-					}
-
-					var compRes CompactResult
-					if liveCoveredSeq() <= prevCoveredSeq {
-						rem, bounded := d.quotaTracker.RemainingDuration(getTurnDurationMS())
-						var (
-							compactCtx    context.Context
-							compactCancel context.CancelFunc
-						)
-						if bounded {
-							compactCtx, compactCancel = context.WithTimeout(ctx, rem)
-						} else {
-							compactCtx, compactCancel = context.WithCancel(ctx)
-						}
-						compRes, _ = d.host.Compactor().RunBlocking(
-							compactCtx,
-							d.core,
-							d.cid,
-							d.cancelCh(),
-							d.interruptCh(),
-							func() bool {
-								return liveCoveredSeq() <= prevCoveredSeq
-							},
-						)
-						compactCancel()
-					}
-
-					// Preemption precedence BEFORE inspecting compRes.Compacted / live view.
-					if d.isCancelled() {
-						return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
-					}
-					if d.isInterrupted() {
-						return stepSamplingOutcome{kind: stepSamplingRetryBoundary}, nil
-					}
-					if err := d.quotaTracker.CheckTurnDuration(getTurnDurationMS()); err != nil {
-						return stepSamplingOutcome{}, err
-					}
-
-					if compRes.Compacted || liveCoveredSeq() > prevCoveredSeq {
-						var postLimits definitions.ProfileLimits
-						_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
-							postLimits = st.EffectiveLimits(profile)
-							return nil
-						})
-						if d.quotaTracker.HasModelCallBudget(postLimits) {
-							rebuilt, rErr := d.buildStepPayload(ctx, turnID, schedulingEnabled, pinnedCore, profile)
-							if rErr == nil && !rebuilt.Budget.IsOverBudget {
-								stepBuilt = rebuilt
-								d.setPhase(PhaseSampling)
-								continue overflowLoop
-							}
-						}
-					}
-				}
-				return stepSamplingOutcome{}, modelErr
+			if !attemptCommitted {
+				return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
 			}
 
-			var retryAfterVal uint64
-			if retryAfterMS != nil {
-				retryAfterVal = *retryAfterMS
-			}
-			delayMS := sideband.ComputeRetryDelayMS(retryPolicy, attemptNumber, retryAfterVal)
-			if rem, bounded := d.quotaTracker.RemainingDuration(getTurnDurationMS()); bounded {
-				if rem <= 0 {
-					return stepSamplingOutcome{}, d.turnDurationExceededErr(getTurnDurationMS)
-				}
-				if rem <= util.SafeDurationMS(delayMS) {
-					// Insufficient turnDurationMs left for backoff + retry: surface real model error.
-					return stepSamplingOutcome{}, modelErr
-				}
-			}
-
-			// Emit `attempt_retry` strictly AFTER failed attempt commits (so partial usage precedes it).
-			if failedCommitSeq > 0 {
-				var rawDetails map[string]any
-				if me, ok := errors.AsModelError(modelErr); ok {
-					rawDetails = me.Details
-				} else if se, ok := errors.AsServiceError(modelErr); ok {
-					rawDetails = se.Details
-				}
-				retryEv := sideband.BuildAttemptRetryEvent(
-					failedCommitSeq,
-					d.cid,
-					turnID,
-					reqRef,
-					"turn",
-					stepBuilt.ModelKey,
-					attemptNumber,
-					retryPolicy.MaxAttempts,
-					delayMS,
-					errCode,
-					didDelta,
-					rawDetails,
-				)
-				d.core.EmitTransientIfOpen(retryEv)
-			}
-
-			// Backoff sleep with 0ms preemption (cancel > interrupt > turnDurationMs).
-			if delayMS > 0 {
-				sleepDone := make(chan struct{})
-				var timer *time.Timer
-				var timerCh <-chan time.Time
-				dur := util.SafeDurationMS(delayMS)
-				if _, isSys := util.CurrentClock().(util.SystemClock); isSys {
-					timer = time.NewTimer(dur)
-					timerCh = timer.C
-				} else {
-					timerCh = util.CurrentClock().After(dur)
-				}
-				sleepStop := make(chan struct{})
-				go func() {
-					defer close(sleepDone)
-					select {
-					case <-timerCh:
-					case <-sleepStop:
-					}
-				}()
-				sleepWaitErr := d.quotaTracker.WaitForWorkWithTurnDuration(
-					ctx,
-					sleepDone,
-					getTurnDurationMS,
-					d.cancelCh(),
-					d.interruptCh(),
-				)
-				close(sleepStop)
-				stopTimer(timer)
-				<-sleepDone
-				if sleepWaitErr != nil {
-					if errors.IsCode(sleepWaitErr, "cancelled") {
-						return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
-					}
-					if errors.IsCode(sleepWaitErr, "interrupted") {
-						return stepSamplingOutcome{kind: stepSamplingRetryBoundary}, nil
-					}
-					return stepSamplingOutcome{}, sleepWaitErr
-				}
-			}
-
-			// Armed cancel guard post-sleep: zero ghost `attempt:k+1` and zero leaked `modelCalls`!
+			// Preemption & close guard strictly BEFORE policy evaluation.
 			if d.isCancelled() {
 				return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
 			}
@@ -698,16 +527,253 @@ overflowLoop:
 			if err := d.quotaTracker.CheckTurnDuration(getTurnDurationMS()); err != nil {
 				return stepSamplingOutcome{}, err
 			}
-			var postLimits definitions.ProfileLimits
-			_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
-				postLimits = st.EffectiveLimits(profile)
-				return nil
-			})
-			if !d.quotaTracker.HasModelCallBudget(postLimits) {
+
+			me, isModelErr := errors.AsModelError(modelErr)
+			if !isModelErr {
 				return stepSamplingOutcome{}, modelErr
 			}
 
-			attemptNumber++
+			// Snapshot effective limits, session ID, and ModelErrorPolicy under short lock,
+			// then release SessionCore.mu BEFORE invoking ModelErrorPolicyFn.
+			var (
+				convClosed       bool
+				curLimits        definitions.ProfileLimits
+				sessionID        string
+				modelErrorPolicy errorpolicy.ModelErrorPolicy
+			)
+			if stErr := d.core.WithState(context.Background(), func(st *host.SessionState) error {
+				if st.IsConversationClosedOrClosing(d.cid) {
+					convClosed = true
+					return nil
+				}
+				curLimits = st.EffectiveLimits(profile)
+				sessionID = st.SessionID
+				modelErrorPolicy = st.ModelErrorPolicy
+				return nil
+			}); stErr != nil || convClosed {
+				return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
+			}
+
+			hasModelBudget := d.quotaTracker.HasModelCallBudget(curLimits)
+			didDelta := hadDelta.Load()
+
+			providerID := stepBuilt.ProviderID
+			if providerID == "" {
+				if pid, _, ok := definitions.SplitModel(stepBuilt.ModelKey); ok {
+					providerID = pid
+				}
+			}
+			wireProto := errorpolicy.ModelProtocol(cmp.Or(strField(stepBuilt.Provider, "type"), string(errorpolicy.ModelProtocolChatCompletions)))
+			profileID := ""
+			if profile != nil {
+				profileID = profile.ID
+			}
+			if profileID == "" {
+				profileID = strField(conv, "profileKey")
+			}
+
+			evalRes := errorpolicy.Evaluate(errorpolicy.EvaluateInput{
+				Policy:             modelErrorPolicy,
+				RetryPolicy:        retryPolicy,
+				SessionID:          sessionID,
+				ConversationID:     d.cid,
+				TurnID:             turnID,
+				ProfileID:          profileID,
+				Purpose:            errorpolicy.ModelErrorPurposeTurn,
+				RequestRef:         reqRef,
+				Model:              stepBuilt.ModelKey,
+				ProviderID:         providerID,
+				Protocol:           wireProto,
+				AttemptNumber:      attemptNumber,
+				HadDelta:           didDelta,
+				OverflowCompacted:  overflowRetried,
+				CompactionEnabled:  compactionEnabled,
+				HasModelCallBudget: hasModelBudget,
+				RemainingTurnFn: func() (time.Duration, bool) {
+					return d.quotaTracker.RemainingDuration(getTurnDurationMS())
+				},
+				Error: me,
+			})
+
+			// Re-check preemption after unlocked policy evaluation before acting on decision.
+			if d.isCancelled() {
+				return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
+			}
+			if d.isInterrupted() {
+				return stepSamplingOutcome{kind: stepSamplingRetryBoundary}, nil
+			}
+
+			switch evalRes.Kind {
+			case errorpolicy.OutcomePolicyError:
+				return stepSamplingOutcome{}, evalRes.PolicyErr
+
+			case errorpolicy.OutcomeTurnDurationExceeded:
+				return stepSamplingOutcome{}, d.turnDurationExceededErr(getTurnDurationMS)
+
+			case errorpolicy.OutcomeCompactAndRetry:
+				// Single-shot `BlockingCompact` recovery with fresh request:<newRef>.
+				if err := d.quotaTracker.CheckTurnDuration(getTurnDurationMS()); err != nil {
+					return stepSamplingOutcome{}, err
+				}
+				overflowRetried = true
+				d.setPhase(PhaseBlockingCompact)
+
+				// Compare against the CompactionCoveredThroughSeq ACTUALLY used when stepBuilt
+				// built the failed request (so if background compaction committed while the
+				// request was in flight, we still retry once against the newer view!).
+				prevCoveredSeq := stepBuilt.CompactionCoveredThroughSeq
+				liveCoveredSeq := func() uint64 {
+					var cov uint64
+					_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
+						if cv := loadActiveCompactionView(st.Journal.WorkingSet(), d.cid); cv != nil {
+							cov = cv.CoveredThroughSeq
+						}
+						return nil
+					})
+					return cov
+				}
+
+				var compRes CompactResult
+				if liveCoveredSeq() <= prevCoveredSeq {
+					rem, bounded := d.quotaTracker.RemainingDuration(getTurnDurationMS())
+					var (
+						compactCtx    context.Context
+						compactCancel context.CancelFunc
+					)
+					if bounded {
+						compactCtx, compactCancel = context.WithTimeout(ctx, rem)
+					} else {
+						compactCtx, compactCancel = context.WithCancel(ctx)
+					}
+					compRes, _ = d.host.Compactor().RunBlocking(
+						compactCtx,
+						d.core,
+						d.cid,
+						d.cancelCh(),
+						d.interruptCh(),
+						func() bool {
+							return liveCoveredSeq() <= prevCoveredSeq
+						},
+					)
+					compactCancel()
+				}
+
+				// Preemption precedence BEFORE inspecting compRes.Compacted / live view.
+				if d.isCancelled() {
+					return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
+				}
+				if d.isInterrupted() {
+					return stepSamplingOutcome{kind: stepSamplingRetryBoundary}, nil
+				}
+				if err := d.quotaTracker.CheckTurnDuration(getTurnDurationMS()); err != nil {
+					return stepSamplingOutcome{}, err
+				}
+
+				if compRes.Compacted || liveCoveredSeq() > prevCoveredSeq {
+					var postLimits definitions.ProfileLimits
+					_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
+						postLimits = st.EffectiveLimits(profile)
+						return nil
+					})
+					if d.quotaTracker.HasModelCallBudget(postLimits) {
+						rebuilt, rErr := d.buildStepPayload(ctx, turnID, schedulingEnabled, pinnedCore, profile)
+						if rErr == nil && !rebuilt.Budget.IsOverBudget {
+							stepBuilt = rebuilt
+							d.setPhase(PhaseSampling)
+							continue overflowLoop
+						}
+					}
+				}
+				return stepSamplingOutcome{}, modelErr
+
+			case errorpolicy.OutcomeRetry:
+				delayMS := evalRes.DelayMS
+
+				// Emit `attempt_retry` strictly AFTER failed attempt commits (so partial usage precedes it),
+				// carrying the real failed ModelError code and bounded PublicDiagnostics.
+				if failedCommitSeq > 0 {
+					retryEv := sideband.BuildAttemptRetryEvent(
+						failedCommitSeq,
+						d.cid,
+						turnID,
+						reqRef,
+						"turn",
+						stepBuilt.ModelKey,
+						attemptNumber,
+						retryPolicy.MaxAttempts,
+						delayMS,
+						me.Code,
+						didDelta,
+						me.Details,
+					)
+					d.core.EmitTransientIfOpen(retryEv)
+				}
+
+				// Backoff sleep with 0ms preemption (cancel > interrupt > turnDurationMs).
+				if delayMS > 0 {
+					sleepDone := make(chan struct{})
+					var timer *time.Timer
+					var timerCh <-chan time.Time
+					dur := util.SafeDurationMS(delayMS)
+					if _, isSys := util.CurrentClock().(util.SystemClock); isSys {
+						timer = time.NewTimer(dur)
+						timerCh = timer.C
+					} else {
+						timerCh = util.CurrentClock().After(dur)
+					}
+					sleepStop := make(chan struct{})
+					go func() {
+						defer close(sleepDone)
+						select {
+						case <-timerCh:
+						case <-sleepStop:
+						}
+					}()
+					sleepWaitErr := d.quotaTracker.WaitForWorkWithTurnDuration(
+						ctx,
+						sleepDone,
+						getTurnDurationMS,
+						d.cancelCh(),
+						d.interruptCh(),
+					)
+					close(sleepStop)
+					stopTimer(timer)
+					<-sleepDone
+					if sleepWaitErr != nil {
+						if errors.IsCode(sleepWaitErr, "cancelled") {
+							return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
+						}
+						if errors.IsCode(sleepWaitErr, "interrupted") {
+							return stepSamplingOutcome{kind: stepSamplingRetryBoundary}, nil
+						}
+						return stepSamplingOutcome{}, sleepWaitErr
+					}
+				}
+
+				// Armed cancel guard post-sleep: zero ghost `attempt:k+1` and zero leaked `modelCalls`!
+				if d.isCancelled() {
+					return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
+				}
+				if d.isInterrupted() {
+					return stepSamplingOutcome{kind: stepSamplingRetryBoundary}, nil
+				}
+				if err := d.quotaTracker.CheckTurnDuration(getTurnDurationMS()); err != nil {
+					return stepSamplingOutcome{}, err
+				}
+				var postLimits definitions.ProfileLimits
+				_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
+					postLimits = st.EffectiveLimits(profile)
+					return nil
+				})
+				if !d.quotaTracker.HasModelCallBudget(postLimits) {
+					return stepSamplingOutcome{}, modelErr
+				}
+
+				attemptNumber++
+
+			default:
+				return stepSamplingOutcome{}, modelErr
+			}
 		}
 	}
 
@@ -1004,8 +1070,11 @@ func (d *ConversationTurnDriver) recordAttemptTerminal(
 	usage wire.Usage,
 	finalFields []string,
 	recordInterruptMarker bool,
-) uint64 {
-	var seq uint64
+) (uint64, bool) {
+	var (
+		seq       uint64
+		committed bool
+	)
 	_ = d.core.WithState(context.Background(), func(st *host.SessionState) error {
 		if st.IsConversationClosedOrClosing(d.cid) {
 			return nil
@@ -1046,12 +1115,16 @@ func (d *ConversationTurnDriver) recordAttemptTerminal(
 		}
 		changes = append(changes, attemptChange(reqRef, attemptNumber, attRec))
 		batch, err := d.core.CommitAccountingChangesLocked(st, changes)
+		if err != nil {
+			return err
+		}
 		if batch != nil {
 			seq = batch.Seq
 		}
-		return err
+		committed = true
+		return nil
 	})
-	return seq
+	return seq, committed
 }
 
 func classifyAttemptError(err error) (code string, sanitizedDetails map[string]any, retryAfterMS *uint64) {

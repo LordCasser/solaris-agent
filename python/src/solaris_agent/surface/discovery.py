@@ -100,37 +100,47 @@ def _tool_group(tool: ToolDefinition) -> str:
 def search_deferred_tools(pool: Sequence[ToolDefinition], arguments: Any) -> dict[str, Any]:
     """Search eligible tools or select a validated batch of exact canonical names."""
     if not isinstance(arguments, dict):
-        raise ServiceError("invalid-arguments", 400)
+        raise ServiceError("invalid-arguments", 400, {"field": "query"})
 
     if "names" in arguments:
+        unexpected = sorted(k for k in arguments if k != "names")
+        if unexpected:
+            raise ServiceError(
+                "invalid-arguments",
+                400,
+                {"field": "names", "reason": "mutually-exclusive", "unexpectedKeys": unexpected},
+            )
         names = arguments["names"]
         if (
-            arguments.keys() != {"names"}
-            or not isinstance(names, list)
+            not isinstance(names, list)
             or not 1 <= len(names) <= MAX_SEARCH_TOOLS_LIMIT
             or any(not isinstance(name, str) or not name.strip() for name in names)
         ):
-            raise ServiceError("invalid-arguments", 400)
+            raise ServiceError("invalid-arguments", 400, {"field": "names"})
         tools = {tool.name: tool for tool in pool}
         page = list(dict.fromkeys(names))
         for name in page:
             if name not in tools:
-                raise ServiceError("invalid-arguments", 400, {"name": name})
+                raise ServiceError("invalid-arguments", 400, {"field": "names", "name": name})
         admitted = page
         total = len(page)
     else:
+        unexpected = sorted(k for k in arguments if k not in ("query", "group", "limit"))
+        if unexpected:
+            raise ServiceError(
+                "invalid-arguments",
+                400,
+                {"reason": "unexpected-keys", "unexpectedKeys": unexpected},
+            )
         query = arguments.get("query")
         group = arguments.get("group")
         limit = arguments.get("limit", DEFAULT_SEARCH_TOOLS_LIMIT)
-        if (
-            arguments.keys() - {"query", "group", "limit"}
-            or not isinstance(query, str)
-            or not query.strip()
-            or ("group" in arguments and (not isinstance(group, str) or not group.strip()))
-            or type(limit) is not int
-            or not 1 <= limit <= MAX_SEARCH_TOOLS_LIMIT
-        ):
-            raise ServiceError("invalid-arguments", 400)
+        if not isinstance(query, str) or not query.strip():
+            raise ServiceError("invalid-arguments", 400, {"field": "query"})
+        if "group" in arguments and (not isinstance(group, str) or not group.strip()):
+            raise ServiceError("invalid-arguments", 400, {"field": "group"})
+        if type(limit) is not int or not 1 <= limit <= MAX_SEARCH_TOOLS_LIMIT:
+            raise ServiceError("invalid-arguments", 400, {"field": "limit"})
 
         query = query.strip()
         tools = {tool.name: tool for tool in pool if group is None or _tool_group(tool) == group}

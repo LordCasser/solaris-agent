@@ -6,7 +6,7 @@ All three built-in protocol adapters (``chat_completions``, ``openai_responses``
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 import json
 import math
@@ -14,7 +14,8 @@ import re
 import time
 from typing import Any, Protocol
 
-from ..errors import ModelError, ServiceError
+from ..errors import ModelError, ServiceError, UpstreamRawError
+from ..util.json_copy import sanitize_utf8, utf8_codepoint_prefix
 from .proxy import ProxyConfig, apply_proxy_request_options
 from .sse import (
     FRAME_LIMIT,
@@ -25,7 +26,10 @@ from .sse import (
     SseStreamTooLargeError,
 )
 from .transport_diagnostics import (
+    MAX_RAW_BODY_BYTES,
+    MAX_RAW_HEADER_BYTES,
     MAX_UPSTREAM_MESSAGE_BYTES,
+    format_raw_cause,
     incomplete_stream_details,
     invalid_stream_error,
     parse_retry_after_ms,
@@ -54,6 +58,15 @@ TOKEN_SHAPE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$", re.ASCII)
 # Direct ``stream`` has no catalog identity. ``_UNBOUND`` asks for the unique wire
 # entry; an explicit entry, including ``None``, is never replaced by a wire search.
 _UNBOUND = object()
+_UNSET_RAW_JSON = object()
+
+_REQUEST_ID_HEADERS: tuple[str, ...] = (
+    "x-request-id",
+    "request-id",
+    "openai-request-id",
+    "anthropic-request-id",
+    "cf-ray",
+)
 
 _CONTEXT_OVERFLOW_CODES = frozenset((
     "context_length_exceeded",
@@ -203,6 +216,133 @@ def _parse_finite_float(token: str) -> float:
     return val
 
 
+def _get_header_ci(headers: Any, name: str) -> str | None:
+    """Read header ``name`` (expected ASCII lowercase) case-insensitively."""
+    if headers is None:
+        return None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        val = getter(name)
+        if isinstance(val, str):
+            return val
+    if isinstance(headers, Mapping):
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == name and isinstance(v, str):
+                return v
+    return None
+
+
+def _bounded_header(headers: Any, name: str) -> str | None:
+    raw = _get_header_ci(headers, name)
+    if raw is None:
+        return None
+    return truncate_utf8_bytes(raw, MAX_RAW_HEADER_BYTES)
+
+
+def _extract_request_id(headers: Any) -> str | None:
+    for header_name in _REQUEST_ID_HEADERS:
+        val = _bounded_header(headers, header_name)
+        if val is not None:
+            return val
+    return None
+
+
+def extract_sse_response_meta(response: Any) -> tuple[int | None, str | None, str | None]:
+    """Extract bounded ``(http_status, content_type, request_id)`` from an HTTP SSE response."""
+    status = getattr(response, "status", None)
+    http_status = status if type(status) is int else None
+    headers = getattr(response, "headers", None)
+    return (
+        http_status,
+        _bounded_header(headers, "content-type"),
+        _extract_request_id(headers),
+    )
+
+
+def _try_parse_strict_json(text: str) -> tuple[bool, Any]:
+    try:
+        parsed = json.loads(
+            text,
+            parse_constant=_reject_non_finite,
+            parse_float=_parse_finite_float,
+        )
+    except (json.JSONDecodeError, ValueError, RecursionError):
+        return False, None
+    return True, parsed
+
+
+def _build_raw_from_text(
+    raw_text: str,
+    *,
+    http_status: int | None = None,
+    content_type: str | None = None,
+    retry_after: str | None = None,
+    request_id: str | None = None,
+    parsed_json: Any = _UNSET_RAW_JSON,
+) -> UpstreamRawError:
+    clean = sanitize_utf8(raw_text)
+    encoded = clean.encode("utf-8")
+    if len(encoded) > MAX_RAW_BODY_BYTES:
+        truncated = True
+        body: str | None = utf8_codepoint_prefix(clean, MAX_RAW_BODY_BYTES) or None
+    else:
+        truncated = False
+        body = clean if clean else None
+
+    if truncated:
+        json_val: Any = None
+    elif parsed_json is _UNSET_RAW_JSON:
+        if body is not None:
+            ok, parsed = _try_parse_strict_json(body)
+            json_val = parsed if ok else None
+        else:
+            json_val = None
+    else:
+        json_val = parsed_json
+
+    return UpstreamRawError(
+        http_status=http_status,
+        content_type=content_type,
+        retry_after=retry_after,
+        request_id=request_id,
+        body=body,
+        truncated=truncated,
+        json=json_val,
+    )
+
+
+def _build_raw_from_bytes(
+    http_status: int | None,
+    sample: bytes,
+    truncated: bool,
+    *,
+    content_type: str | None = None,
+    retry_after: str | None = None,
+    request_id: str | None = None,
+    parsed_json: Any = _UNSET_RAW_JSON,
+) -> UpstreamRawError:
+    body = _valid_utf8_prefix(sample)
+    if truncated:
+        json_val: Any = None
+    elif parsed_json is _UNSET_RAW_JSON:
+        if body is not None:
+            ok, parsed = _try_parse_strict_json(body)
+            json_val = parsed if ok else None
+        else:
+            json_val = None
+    else:
+        json_val = parsed_json
+    return UpstreamRawError(
+        http_status=http_status,
+        content_type=content_type,
+        retry_after=retry_after,
+        request_id=request_id,
+        body=body,
+        truncated=bool(truncated),
+        json=json_val,
+    )
+
+
 def parse_json_object_frame(raw_text: str) -> dict[str, Any]:
     """Parse strict finite RFC 8259 JSON and require a top-level JSON object."""
     try:
@@ -212,9 +352,15 @@ def parse_json_object_frame(raw_text: str) -> dict[str, Any]:
             parse_float=_parse_finite_float,
         )
     except (json.JSONDecodeError, ValueError, RecursionError):
-        raise invalid_stream_error("malformed-json") from None
+        raise invalid_stream_error(
+            "malformed-json",
+            raw=_build_raw_from_text(raw_text, http_status=200, parsed_json=None),
+        ) from None
     if not isinstance(parsed, dict):
-        raise invalid_stream_error("non-object-frame")
+        raise invalid_stream_error(
+            "non-object-frame",
+            raw=_build_raw_from_text(raw_text, http_status=200, parsed_json=parsed),
+        )
     return parsed
 
 
@@ -326,11 +472,17 @@ def _add_semantic(total: int, value: str, limit: int) -> int:
     return total
 
 
-def _incomplete_stream_error(started: float, nbytes: int | None = None) -> ModelError:
+def _incomplete_stream_error(
+    started: float,
+    nbytes: int | None = None,
+    *,
+    raw: UpstreamRawError | None = None,
+) -> ModelError:
     return ModelError(
         "incomplete-stream",
         True,
         details=incomplete_stream_details(started, nbytes),
+        raw=raw,
     )
 
 
@@ -625,11 +777,12 @@ def _non_2xx_error(
     *,
     is_flat_envelope: bool = False,
     raw_text: str | None = None,
+    raw: UpstreamRawError | None = None,
 ) -> ModelError:
     """Classify a real non-2xx HTTP response once with bounded diagnostics and ``Retry-After``."""
-    # Forward proxy 407 is always non-retryable invalid-request with zero details.
+    # Forward proxy 407 is always non-retryable invalid-request with zero details and zero body read.
     if status == 407:
-        return ModelError("invalid-request")
+        return ModelError("invalid-request", raw=UpstreamRawError(http_status=407))
     upstream = (
         _extract_upstream(err_obj, is_flat_envelope=is_flat_envelope)
         if isinstance(err_obj, dict)
@@ -651,6 +804,7 @@ def _non_2xx_error(
                 "context-overflow",
                 False,
                 details=_error_details(status=overflow_status, upstream=upstream),
+                raw=raw,
             )
     if status in (400, 413):
         if isinstance(err_obj, dict) and _error_object_is_context_overflow(
@@ -660,18 +814,21 @@ def _non_2xx_error(
                 "context-overflow",
                 False,
                 details=_error_details(status=status, upstream=upstream),
+                raw=raw,
             )
         if err_obj is None and upstream is not None and raw_text is not None and _message_indicates_context_overflow(raw_text):
             return ModelError(
                 "context-overflow",
                 False,
                 details=_error_details(status=status, upstream=upstream),
+                raw=raw,
             )
     if status in (401, 403):
         return ModelError(
             "model-auth",
             False,
             details=_error_details(status=status, upstream=upstream),
+            raw=raw,
         )
     if status == 429:
         ra = parsed_retry_after if parsed_retry_after is not None else 0
@@ -684,6 +841,7 @@ def _non_2xx_error(
                 retry_after_ms=parsed_retry_after,
                 upstream=upstream,
             ),
+            raw=raw,
         )
     if status >= 500:
         ra = (
@@ -697,12 +855,14 @@ def _non_2xx_error(
             {"status": status},
             retry_after_ms=ra,
             upstream=upstream,
+            raw=raw,
         )
     eff_status = status if 400 <= status <= 499 else None
     return ModelError(
         "invalid-request",
         False,
         details=_error_details(status=eff_status, upstream=upstream),
+        raw=raw,
     )
 
 
@@ -713,6 +873,7 @@ def _from_error_object(
     nbytes: int,
     *,
     is_flat_envelope: bool = False,
+    raw: UpstreamRawError | None = None,
 ) -> ModelError:
     """Map a parsed error object from a 2xx non-SSE response with the wire token table."""
     upstream = _extract_upstream(error, is_flat_envelope=is_flat_envelope)
@@ -721,6 +882,7 @@ def _from_error_object(
             "context-overflow",
             False,
             details=_error_details(upstream=upstream),
+            raw=raw,
         )
     placed = _token_class(error, is_flat_envelope=is_flat_envelope)
     if placed is not None:
@@ -731,8 +893,9 @@ def _from_error_object(
                 started,
                 {"bytes": nbytes},
                 upstream=upstream,
+                raw=raw,
             )
-        return ModelError(code, retryable, details=_error_details(upstream=upstream))
+        return ModelError(code, retryable, details=_error_details(upstream=upstream), raw=raw)
     embedded = _embedded_status(error)
     if embedded is not None:
         failure = _response_error(embedded, None)
@@ -742,17 +905,20 @@ def _from_error_object(
                 started,
                 {"bytes": nbytes, "status": embedded},
                 upstream=upstream,
+                raw=raw,
             )
         return ModelError(
             failure.code,
             failure.retryable,
             details=_error_details(status=embedded, upstream=upstream),
+            raw=raw,
         )
     failure = _response_error(status, None)
     return ModelError(
         failure.code,
         failure.retryable,
         details=_error_details(upstream=upstream),
+        raw=raw,
     )
 
 
@@ -762,16 +928,18 @@ def _stream_error(
     nbytes: int,
     *,
     is_flat_envelope: bool = False,
+    raw: UpstreamRawError | None = None,
 ) -> ModelError:
     """Classify one SSE stream frame's error value."""
     if not isinstance(value, dict):
-        return ModelError("model-error")
+        return ModelError("model-error", raw=raw)
     upstream = _extract_upstream(value, is_flat_envelope=is_flat_envelope)
     if _error_object_is_context_overflow(value, is_flat_envelope=is_flat_envelope):
         return ModelError(
             "context-overflow",
             False,
             details=_error_details(upstream=upstream),
+            raw=raw,
         )
     placed = _token_class(value, is_flat_envelope=is_flat_envelope)
     if placed is None:
@@ -784,16 +952,32 @@ def _stream_error(
                     started,
                     {"bytes": nbytes, "status": embedded},
                     upstream=upstream,
+                    raw=raw,
                 )
             return ModelError(
                 failure.code,
                 failure.retryable,
                 details=_error_details(status=embedded, upstream=upstream),
+                raw=raw,
+            )
+        raw_type = value.get("type")
+        type_candidate = None if (is_flat_envelope and raw_type == "error") else raw_type
+        if any(
+            isinstance(cand, str) and cand == "provider_protocol_error"
+            for cand in (value.get("code"), value.get("error_type"), type_candidate)
+        ):
+            return transport_error(
+                "sse-error-token",
+                started,
+                {"bytes": nbytes},
+                upstream=upstream,
+                raw=raw,
             )
         return ModelError(
             "model-error",
             False,
             details=_error_details(upstream=upstream),
+            raw=raw,
         )
     code, retryable = placed
     if code == "transport":
@@ -802,8 +986,9 @@ def _stream_error(
             started,
             {"bytes": nbytes},
             upstream=upstream,
+            raw=raw,
         )
-    return ModelError(code, retryable, details=_error_details(upstream=upstream))
+    return ModelError(code, retryable, details=_error_details(upstream=upstream), raw=raw)
 
 
 def _bounded_text(sample: bytes, truncated: bool) -> str | None:
@@ -833,12 +1018,17 @@ def _diagnostic_code(parsed: Any) -> str | None:
     return None
 
 
-def _invalid_stream_seen(status: int, parsed: Any) -> ModelError:
+def _invalid_stream_seen(
+    status: int,
+    parsed: Any,
+    *,
+    raw: UpstreamRawError | None = None,
+) -> ModelError:
     details: dict[str, Any] = {"status": status}
     code = _diagnostic_code(parsed)
     if code is not None:
         details["code"] = code
-    return ModelError("invalid-stream", details=details)
+    return ModelError("invalid-stream", details=details, raw=raw)
 
 
 def _non_sse_error(
@@ -847,8 +1037,15 @@ def _non_sse_error(
     truncated: bool,
     started: float,
     nbytes: int,
+    *,
+    raw: UpstreamRawError | None = None,
 ) -> ModelError:
     """Classify a 2xx body that is not ``text/event-stream`` (byte-0 ``{`` + 64 KiB cap)."""
+    eff_raw = (
+        raw
+        if raw is not None
+        else _build_raw_from_bytes(status, sample, truncated)
+    )
     parsed: Any = None
     if sample[:1] == b"{":
         text = _bounded_text(sample, truncated)
@@ -869,8 +1066,9 @@ def _non_sse_error(
             started,
             nbytes,
             is_flat_envelope=is_flat,
+            raw=eff_raw,
         )
-    return _invalid_stream_seen(status, parsed)
+    return _invalid_stream_seen(status, parsed, raw=eff_raw)
 
 
 async def _read_bounded_body(stream: Any, limit: int) -> tuple[bytes, bool, int]:
@@ -921,6 +1119,10 @@ async def open_sse_response(
     started = time.monotonic()
     phase = "send"
     stream_bytes_box: list[int | None] = [None]
+    resp_http_status: int | None = None
+    resp_content_type: str | None = None
+    resp_retry_after_2xx: str | None = None
+    resp_request_id: str | None = None
     try:
         post_kwargs: dict[str, Any] = {
             "data": encoded_body,
@@ -939,7 +1141,11 @@ async def open_sse_response(
             phase = "response"
             if response.status < 200 or response.status >= 300:
                 if response.status == 407:
-                    raise ModelError("invalid-request")
+                    raise ModelError("invalid-request", raw=UpstreamRawError(http_status=407))
+                resp_http_status = response.status
+                resp_content_type = _bounded_header(response.headers, "content-type")
+                resp_retry_after = _bounded_header(response.headers, "retry-after")
+                resp_request_id = _extract_request_id(response.headers)
                 parsed_retry_after = (
                     parse_retry_after_ms(response.headers.get("retry-after"))
                     if response.status in (429, 503, 529)
@@ -949,12 +1155,18 @@ async def open_sse_response(
                 code: str | None = None
                 is_flat = False
                 raw_text: str | None = None
+                raw_body: str | None = None
+                raw_truncated = False
+                raw_json: Any = None
+                raw_read_cause: str | None = None
                 try:
                     if response.content is not None:
                         sample, truncated, _n = await _read_bounded_body(
                             response.content, _NON_2XX_LIMIT
                         )
+                        raw_truncated = truncated
                         decoded = _valid_utf8_prefix(sample)
+                        raw_body = decoded
                         ct = response.headers.get("content-type", "")
                         trimmed_decoded = decoded.lstrip("\ufeff").strip() if decoded else ""
                         is_json_like = _is_json_content_type(ct) or (
@@ -989,6 +1201,7 @@ async def open_sse_response(
                                 parsed_err = None
                             else:
                                 parsed_ok = True
+                                raw_json = parsed_err
                                 extracted = extract_error_object(
                                     parsed_err, allow_flat_fallback=True
                                 )
@@ -1008,8 +1221,18 @@ async def open_sse_response(
                                         code = raw_code
                         if not parsed_ok and not is_json_like and not is_html_like and decoded:
                             raw_text = decoded
-                except Exception:
-                    pass
+                except Exception as read_exc:
+                    raw_read_cause = format_raw_cause(read_exc)
+                non_2xx_raw = UpstreamRawError(
+                    http_status=response.status,
+                    content_type=resp_content_type,
+                    retry_after=resp_retry_after,
+                    request_id=resp_request_id,
+                    body=raw_body,
+                    truncated=raw_truncated,
+                    json=raw_json,
+                    cause=raw_read_cause,
+                )
                 raise _non_2xx_error(
                     response.status,
                     err_obj,
@@ -1018,18 +1241,52 @@ async def open_sse_response(
                     parsed_retry_after,
                     is_flat_envelope=is_flat,
                     raw_text=raw_text,
+                    raw=non_2xx_raw,
                 )
+
+            resp_http_status = response.status
+            resp_content_type = _bounded_header(response.headers, "content-type")
+            resp_retry_after_2xx = _bounded_header(response.headers, "retry-after")
+            resp_request_id = _extract_request_id(response.headers)
 
             if not _is_sse_content_type(response.headers.get("content-type", "")):
                 if response.content is None:
-                    raise invalid_stream_error("missing-response-body")
+                    raise invalid_stream_error(
+                        "missing-response-body",
+                        raw=UpstreamRawError(
+                            http_status=response.status,
+                            content_type=resp_content_type,
+                            retry_after=resp_retry_after_2xx,
+                            request_id=resp_request_id,
+                        ),
+                    )
                 sample, truncated, nbytes = await _read_non_sse_body(response.content)
+                non_sse_raw = _build_raw_from_bytes(
+                    response.status,
+                    sample,
+                    truncated,
+                    content_type=resp_content_type,
+                    retry_after=resp_retry_after_2xx,
+                    request_id=resp_request_id,
+                )
                 raise _non_sse_error(
-                    response.status, sample, truncated, started, nbytes
+                    response.status,
+                    sample,
+                    truncated,
+                    started,
+                    nbytes,
+                    raw=non_sse_raw,
                 )
 
             if response.content is None:
-                raise invalid_stream_error("missing-response-body")
+                raise invalid_stream_error(
+                    "missing-response-body",
+                    raw=UpstreamRawError(
+                        http_status=response.status,
+                        content_type=resp_content_type,
+                        request_id=resp_request_id,
+                    ),
+                )
 
             stream_bytes_box[0] = 0
             yield response, started, stream_bytes_box
@@ -1037,31 +1294,80 @@ async def open_sse_response(
         raise
     except ModelError:
         raise
-    except Exception:
+    except Exception as exc:
+        cause = format_raw_cause(exc)
         if phase == "send":
-            raise transport_error("send-exception", started) from None
+            raise transport_error(
+                "send-exception",
+                started,
+                raw=UpstreamRawError(cause=cause),
+            ) from None
         sb = stream_bytes_box[0]
         extra = None if sb is None else {"bytes": sb}
-        raise transport_error("stream-read-exception", started, extra) from None
+        raise transport_error(
+            "stream-read-exception",
+            started,
+            extra,
+            raw=UpstreamRawError(
+                http_status=resp_http_status,
+                content_type=resp_content_type,
+                retry_after=resp_retry_after_2xx,
+                request_id=resp_request_id,
+                cause=cause,
+            ),
+        ) from None
 
 
 def _translate_stream_error(
     err: DecoderStreamError,
     started: float,
     total_bytes: int,
+    *,
+    raw: UpstreamRawError | None = None,
 ) -> ModelError:
     if err.value is None and err.upstream_fallback is not None:
         return ModelError(
             "model-error",
             False,
             details={"upstream": {"type": err.upstream_fallback}},
+            raw=raw,
         )
     return _stream_error(
         err.value,
         started,
         total_bytes,
         is_flat_envelope=err.is_flat_envelope,
+        raw=raw,
     )
+
+
+def _enrich_sse_model_error(
+    exc: ModelError,
+    raw_data: str,
+    *,
+    http_status: int,
+    content_type: str | None,
+    request_id: str | None,
+) -> ModelError:
+    if exc.raw is None:
+        exc.raw = _build_raw_from_text(
+            raw_data,
+            http_status=http_status,
+            content_type=content_type,
+            request_id=request_id,
+        )
+    else:
+        exc.raw = UpstreamRawError(
+            http_status=http_status if exc.raw.http_status is None or exc.raw.http_status == 200 else exc.raw.http_status,
+            content_type=exc.raw.content_type if exc.raw.content_type is not None else content_type,
+            retry_after=exc.raw.retry_after,
+            request_id=exc.raw.request_id if exc.raw.request_id is not None else request_id,
+            body=exc.raw.body,
+            truncated=exc.raw.truncated,
+            json=exc.raw.json,
+            cause=exc.raw.cause,
+        )
+    return exc
 
 
 async def run_sse_stream(
@@ -1072,9 +1378,21 @@ async def run_sse_stream(
     started: float,
     frame_limit: int = FRAME_LIMIT,
     on_bytes: Callable[[int], None] | None = None,
+    http_status: int | None = None,
+    content_type: str | None = None,
+    request_id: str | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``SseParser`` + a pure ``StreamDecoder`` over bounded 8 KiB sub-chunks until EOF."""
     parser = SseParser(stream_limit=stream_limit, frame_limit=frame_limit)
+    eff_status = 200 if http_status is None else http_status
+
+    def _stream_meta_raw(*, cause: str | None = None) -> UpstreamRawError:
+        return UpstreamRawError(
+            http_status=eff_status,
+            content_type=content_type,
+            request_id=request_id,
+            cause=cause,
+        )
 
     def _emit_events(sse_events: list[SseEvent]) -> Iterator[dict[str, Any]]:
         for sse_ev in sse_events:
@@ -1082,9 +1400,27 @@ async def run_sse_stream(
                 for out_ev in decoder.push(sse_ev):
                     yield out_ev
             except DecoderIncompleteStream:
-                raise _incomplete_stream_error(started, parser.total_bytes) from None
+                raise _incomplete_stream_error(
+                    started, parser.total_bytes, raw=_stream_meta_raw()
+                ) from None
             except DecoderStreamError as err:
-                raise _translate_stream_error(err, started, parser.total_bytes) from None
+                frame_raw = _build_raw_from_text(
+                    sse_ev.data,
+                    http_status=eff_status,
+                    content_type=content_type,
+                    request_id=request_id,
+                )
+                raise _translate_stream_error(
+                    err, started, parser.total_bytes, raw=frame_raw
+                ) from None
+            except ModelError as exc:
+                raise _enrich_sse_model_error(
+                    exc,
+                    sse_ev.data,
+                    http_status=eff_status,
+                    content_type=content_type,
+                    request_id=request_id,
+                )
 
     async for raw_chunk in byte_chunks:
         if not raw_chunk:
@@ -1099,12 +1435,15 @@ async def run_sse_stream(
             except (SseStreamTooLargeError, SseFrameTooLargeError):
                 if on_bytes is not None:
                     on_bytes(parser.total_bytes)
-                raise ModelError("model-stream-too-large") from None
-            except SseInvalidUtf8Error:
+                raise ModelError("model-stream-too-large", raw=_stream_meta_raw()) from None
+            except SseInvalidUtf8Error as exc:
                 if on_bytes is not None:
                     on_bytes(parser.total_bytes)
                 raise transport_error(
-                    "stream-read-exception", started, {"bytes": parser.total_bytes}
+                    "stream-read-exception",
+                    started,
+                    {"bytes": parser.total_bytes},
+                    raw=_stream_meta_raw(cause=format_raw_cause(exc)),
                 ) from None
             if on_bytes is not None:
                 on_bytes(parser.total_bytes)
@@ -1114,14 +1453,17 @@ async def run_sse_stream(
     try:
         finished = parser.finish()
     except (SseStreamTooLargeError, SseFrameTooLargeError):
-        raise ModelError("model-stream-too-large") from None
-    except SseInvalidUtf8Error:
+        raise ModelError("model-stream-too-large", raw=_stream_meta_raw()) from None
+    except SseInvalidUtf8Error as exc:
         raise transport_error(
-            "stream-read-exception", started, {"bytes": parser.total_bytes}
+            "stream-read-exception",
+            started,
+            {"bytes": parser.total_bytes},
+            raw=_stream_meta_raw(cause=format_raw_cause(exc)),
         ) from None
 
     if finished.truncated_tail:
-        raise _incomplete_stream_error(started, parser.total_bytes)
+        raise _incomplete_stream_error(started, parser.total_bytes, raw=_stream_meta_raw())
 
     if finished.trailing_event is not None:
         for out_ev in _emit_events([finished.trailing_event]):
@@ -1130,7 +1472,13 @@ async def run_sse_stream(
     try:
         result = decoder.finish()
     except DecoderIncompleteStream:
-        raise _incomplete_stream_error(started, parser.total_bytes) from None
+        raise _incomplete_stream_error(started, parser.total_bytes, raw=_stream_meta_raw()) from None
     except DecoderStreamError as err:
-        raise _translate_stream_error(err, started, parser.total_bytes) from None
+        raise _translate_stream_error(
+            err, started, parser.total_bytes, raw=_stream_meta_raw()
+        ) from None
+    except ModelError as exc:
+        if exc.raw is None:
+            exc.raw = _stream_meta_raw()
+        raise
     yield result

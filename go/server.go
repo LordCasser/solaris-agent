@@ -31,6 +31,7 @@ type AgentServerOptions struct {
 	Protocol              Protocol
 	OnInteraction         func(InteractionRecord)
 	BindingFallback       *BindingFallbackPolicy
+	ModelErrorPolicy      *ModelErrorPolicy
 	Watch                 *WatchServerOptions
 }
 
@@ -75,6 +76,7 @@ func CreateAgentServer(ctx context.Context, opts AgentServerOptions) (*AgentServ
 		Protocol:              proto,
 		OnInteraction:         opts.OnInteraction,
 		BindingFallback:       opts.BindingFallback,
+		ModelErrorPolicy:      opts.ModelErrorPolicy,
 		Watch:                 opts.Watch,
 	})
 	if err != nil {

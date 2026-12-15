@@ -45,6 +45,7 @@ var declaredInternalPackages = map[string]pkgSpec{
 	"internal/surface": {layer: 3, subRank: 0, group: "surface"},
 
 	// L4
+	"internal/runtime/errorpolicy":   {layer: 4, subRank: 0, group: "runtime"},
 	"internal/runtime/prompts":       {layer: 4, subRank: 0, group: "runtime"},
 	"internal/runtime/scheduler":     {layer: 4, subRank: 0, group: "runtime"},
 	"internal/runtime/taskboard":     {layer: 4, subRank: 0, group: "runtime"},

@@ -31,6 +31,7 @@ import type { InteractionChannelImpl } from '../interaction.js';
 import type { BackgroundTasks } from '../scheduler/background.js';
 import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
 import type { AttemptRetryWatchEvent } from '../modelRetry.js';
+import type { ModelErrorPolicy } from '../modelErrorPolicy.js';
 import type { SidebandOutcome, SidebandPort, SidebandSpec } from '../sideband.js';
 import type { CallRecord } from '../tools/records.js';
 import type {
@@ -160,6 +161,7 @@ export type TurnDriverHost = {
   readonly firstCommitSeq: (recordId: string) => number | undefined;
   readonly getSurface: () => HostSurfaceSnapshot;
   readonly bindingFallback: BindingFallbackPolicy;
+  readonly modelErrorPolicy?: ModelErrorPolicy;
   readonly getOverrides: () => SessionOverridesPair;
   readonly isCompatible: () => boolean;
   readonly acquireToolLease: (def: ToolDefinition) => () => void;

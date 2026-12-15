@@ -65,6 +65,7 @@ from ..runtime.execution.compaction import ConversationCompactor
 from ..runtime.execution.recovery import pair_unpaired_calls_locked, recover_session
 from ..runtime.execution.turn_driver import ConversationTurnDriver
 from ..runtime.interaction import InteractionChannel
+from ..runtime.model_error_policy import DEFAULT_MODEL_ERROR_POLICY, ModelErrorPolicy
 from ..runtime.scheduler.background import BackgroundTaskManager
 from ..runtime.sideband import run_sideband
 from ..runtime.taskboard import can_read_conversation_task_board
@@ -129,6 +130,7 @@ class Session:
         artifacts_dir: str | Path | None = None,
         on_close: Callable[[str], None] | None = None,
         binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+        model_error_policy: ModelErrorPolicy = DEFAULT_MODEL_ERROR_POLICY,
         watch_options: WatchServerOptions | None = None,
         cold_open: bool = False,
     ) -> None:
@@ -142,6 +144,7 @@ class Session:
         self._resolve_spawn = resolve_spawn
         self._on_close = on_close
         self._binding_fallback: BindingFallbackPolicy = binding_fallback
+        self._model_error_policy: ModelErrorPolicy = model_error_policy
         self._cold_open_drifted: bool = False
         self._closed = False
         self._resources_closed = False
@@ -225,6 +228,10 @@ class Session:
     @property
     def binding_fallback(self) -> BindingFallbackPolicy:
         return self._binding_fallback
+
+    @property
+    def model_error_policy(self) -> ModelErrorPolicy:
+        return self._model_error_policy
 
     def acquire_tool_lease(self, tdef: ToolDefinition) -> Callable[[], None]:
         return self._acquire_tool_lease(tdef)

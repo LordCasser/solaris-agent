@@ -41,6 +41,7 @@ import {
   BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
   COLLABORATION_TOOL_NAMES,
   DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+  DEFAULT_MODEL_ERROR_POLICY,
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
   DEFAULT_WATCH_QUEUE_BYTES,
@@ -83,6 +84,7 @@ import {
 } from 'solaris-agent';
 
 assert.equal(SESSION_SCHEMA_VERSION, 7);
+assert.equal(DEFAULT_MODEL_ERROR_POLICY, 'default');
 assert.equal(DEFAULT_MODEL_RETRY_MAX_ATTEMPTS, 4);
 assert.equal(RETRYABLE_MODEL_CODES.has('stream-idle-timeout'), true);
 assert.equal(TRANSPORT_SOURCES.includes('send-exception'), true);
@@ -321,6 +323,10 @@ const server = await createAgentServer({
   skillLoader,
   resolveCredential: () => 'secret',
   resolveSpawn: ({ childConversationId }) => ({ metadata: { sandbox: childConversationId } }),
+  modelErrorPolicy: ctx => {
+    assert.equal(typeof ctx.error.code, 'string');
+    return { action: 'default' };
+  },
   watch: { maxQueueItems: 256, maxQueueBytes: 2_097_152, coalesceDeltas: false },
   protocol,
 });
@@ -585,6 +591,7 @@ console.log('CONSUMER_ESM_OK');
 const CONSUMER_TS = `import {
   BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
   DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
+  DEFAULT_MODEL_ERROR_POLICY,
   DEFAULT_MODEL_RETRY_INITIAL_DELAY_MS,
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
   DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
@@ -661,6 +668,7 @@ const CONSUMER_TS = `import {
   type ConversationToolPool,
   type ConversationWatchOptions,
   type CustomProxyConfig,
+  type DefaultModelErrorDecision,
   type DefaultProtocolOptions,
   type DirectiveBehavior,
   type DiscoveredSkill,
@@ -682,7 +690,11 @@ const CONSUMER_TS = `import {
   type MessageSummaryPage,
   type ModelCapabilitySummary,
   type ModelDefaultsSnapshot,
+  type ModelErrorContext,
+  type ModelErrorDecision,
   type ModelErrorDetails,
+  type ModelErrorPolicy,
+  type ModelErrorSnapshot,
   type ModelMessage,
   type ModelRetryOptions,
   type NormalizedModelRetryPolicy,
@@ -702,6 +714,7 @@ const CONSUMER_TS = `import {
   type ReadArtifactOptions,
   type RequestPurpose,
   type ResolveBindingFallback,
+  type ResolveModelErrorPolicy,
   type ResolveSpawn,
   type ResumeResult,
   type RetryableModelCode,
@@ -746,6 +759,7 @@ const CONSUMER_TS = `import {
   type UpdateSurfacePatch,
   type UpdateSurfaceResult,
   type UpstreamDiagnostic,
+  type UpstreamRawError,
   type UsageWatchEvent,
   type WatchEvent,
   type WatchEventType,
@@ -1104,6 +1118,23 @@ export async function typeCheck(server: AgentServer): Promise<void> {
   void retryOpts;
   void _normRetry;
   void retryCode;
+  const errRaw: UpstreamRawError = { httpStatus: 502, requestId: 'req-1', body: '<html>502</html>', truncated: false };
+  const errWithRaw = new ModelError('transport', true, 0, errDetails, errRaw);
+  const rawRef: UpstreamRawError | undefined = errWithRaw.raw;
+  const errPolicyFn: ResolveModelErrorPolicy = (ctx: ModelErrorContext): ModelErrorDecision => {
+    const defDec: DefaultModelErrorDecision = ctx.defaultDecision;
+    const snap: ModelErrorSnapshot = ctx.error;
+    void defDec;
+    void snap.raw?.httpStatus;
+    return { action: 'default' };
+  };
+  const errPolicy: ModelErrorPolicy = errPolicyFn;
+  const srvErrPolicyField: AgentServerOptions['modelErrorPolicy'] = errPolicy;
+  const retryEventWideCode: string = _retryEv?.code ?? 'model-error';
+  void DEFAULT_MODEL_ERROR_POLICY;
+  void rawRef;
+  void srvErrPolicyField;
+  void retryEventWideCode;
   void errDetails;
   void proxiedProto;
   void MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES;
@@ -1289,6 +1320,9 @@ try {
     'SessionWatchObserver',
     'resolveWatchServerOptions',
     'resolveWatchOptions',
+    'validateModelErrorPolicy',
+    'evaluateModelErrorPolicy',
+    'computeDefaultModelErrorDecision',
   ]) {
     assert.equal(new RegExp(`\\b${forbiddenExport}\\b`).test(indexDts), false, `index.d.ts MUST NOT export internal/legacy symbol: ${forbiddenExport}`);
   }

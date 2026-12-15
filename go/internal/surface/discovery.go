@@ -103,8 +103,19 @@ func SearchDeferredTools(pool []*definitions.ToolDefinition, raw any) (DeferredT
 		return invalid("query")
 	}
 	if rawNames, byName := obj["names"]; byName {
-		if err := util.OnlyKeys(obj, []string{"names"}, "invalid-arguments"); err != nil {
-			return DeferredToolSearch{}, err
+		var unexpected []string
+		for k := range obj {
+			if k != "names" {
+				unexpected = append(unexpected, k)
+			}
+		}
+		if len(unexpected) > 0 {
+			slices.Sort(unexpected)
+			return DeferredToolSearch{}, errors.NewService("invalid-arguments", 400, "", map[string]any{
+				"field":          "names",
+				"reason":         "mutually-exclusive",
+				"unexpectedKeys": unexpected,
+			})
 		}
 		names, ok := rawNames.([]any)
 		if !ok || len(names) < 1 || len(names) > maxToolSearchItems {
@@ -118,9 +129,15 @@ func SearchDeferredTools(pool []*definitions.ToolDefinition, raw any) (DeferredT
 		result := DeferredToolSearch{}
 		for _, rawName := range names {
 			name, ok := rawName.(string)
-			tool := byCanonicalName[name]
-			if !ok || strings.TrimSpace(name) == "" || tool == nil {
+			if !ok || strings.TrimSpace(name) == "" {
 				return invalid("names")
+			}
+			tool := byCanonicalName[name]
+			if tool == nil {
+				return DeferredToolSearch{}, errors.NewService("invalid-arguments", 400, "", map[string]any{
+					"field": "names",
+					"name":  name,
+				})
 			}
 			if _, duplicate := seen[name]; duplicate {
 				continue
@@ -133,8 +150,18 @@ func SearchDeferredTools(pool []*definitions.ToolDefinition, raw any) (DeferredT
 		return result, nil
 	}
 
-	if err := util.OnlyKeys(obj, []string{"query", "group", "limit"}, "invalid-arguments"); err != nil {
-		return DeferredToolSearch{}, err
+	var unexpected []string
+	for k := range obj {
+		if k != "query" && k != "group" && k != "limit" {
+			unexpected = append(unexpected, k)
+		}
+	}
+	if len(unexpected) > 0 {
+		slices.Sort(unexpected)
+		return DeferredToolSearch{}, errors.NewService("invalid-arguments", 400, "", map[string]any{
+			"reason":         "unexpected-keys",
+			"unexpectedKeys": unexpected,
+		})
 	}
 	query, ok := obj["query"].(string)
 	query = strings.TrimSpace(query)

@@ -701,7 +701,7 @@ fn append_block(blocks: &mut Vec<Value>, kind: &str, text: &str) -> usize {
 impl SseStreamDecoder for ChatStreamDecoder {
     fn push(
         &mut self,
-        event: SseEvent,
+        event: &SseEvent,
         out: &mut Vec<Value>,
     ) -> std::result::Result<(), DecoderError> {
         let trimmed = event.data.trim();

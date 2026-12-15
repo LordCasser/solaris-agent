@@ -1238,6 +1238,34 @@ def test_deferred_tool_discovery_and_selection_across_restart(tmp_path: Path):
             assert result("group") == {"tools": [], "admitted": [], "totalMatched": 0}
             for call_id in ("invalid_names", "mixed", "blank", "null", "limit", "unknown_field"):
                 assert facts[call_id]["error"]["code"] == "invalid-arguments"
+            assert facts["mixed"]["error"]["details"] == {
+                "field": "names",
+                "reason": "mutually-exclusive",
+                "unexpectedKeys": ["query"],
+            }
+            assert facts["unknown_field"]["error"]["details"] == {
+                "reason": "unexpected-keys",
+                "unexpectedKeys": ["extra"],
+            }
+            assert facts["invalid_names"]["error"]["details"] == {
+                "field": "names",
+                "name": "disabled_lookup",
+            }
+            assert facts["limit"]["error"]["details"] == {"field": "limit"}
+            tool_receipts = {
+                m["callId"]: json.loads(m["content"])
+                for m in protocol.requests[1]["payload"]["messages"]
+                if m.get("role") == "tool"
+            }
+            assert tool_receipts["mixed"]["error"]["details"] == {
+                "field": "names",
+                "reason": "mutually-exclusive",
+                "unexpectedKeys": ["query"],
+            }
+            assert tool_receipts["unknown_field"]["error"]["details"] == {
+                "reason": "unexpected-keys",
+                "unexpectedKeys": ["extra"],
+            }
             assert not facts["too_early"]["dispatchStarted"]
             assert result("full")["admitted"] == [zeta]
             assert result("full")["totalMatched"] == 2

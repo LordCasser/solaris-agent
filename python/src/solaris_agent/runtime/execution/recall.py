@@ -134,9 +134,11 @@ async def run_recall_context(
             purpose="recall",
             tools_mode="disabled",
         )
-    except ModelError as exc:
-        if exc.code == "context-overflow":
-            return verbatim_result
+    except ModelError:
+        return {**verbatim_result, "synthesisStatus": "unavailable"}
+    except ServiceError as exc:
+        if exc.code == "invalid-model-error-policy":
+            return {**verbatim_result, "synthesisStatus": "unavailable"}
         raise
     if res is None:
         return verbatim_result

@@ -30,8 +30,6 @@ from ..definitions.provider import (
 from ..errors import ModelError, ServiceError
 from ..llm.attempt import (
     build_attempt_retry_event,
-    compute_retry_delay_ms,
-    is_retryable_model_error,
     run_model_attempt,
 )
 from ..llm.estimate import estimate_input_tokens
@@ -72,6 +70,7 @@ from .context.selection import (
     validate_model_for_profile,
 )
 from .context.tool_assembly import assemble_conversation_tools
+from .model_error_policy import DEFAULT_MODEL_ERROR_POLICY, evaluate_model_error_policy
 from .tools.evidence import has_delivered_inbox_artifacts, has_own_persisted_artifacts
 from .tools.schema import argument_violation
 
@@ -535,10 +534,23 @@ async def run_sideband(
     started_at = ""
     outcome: dict[str, Any] | None = None
 
+    def _is_closed_for_policy(conv_closed: bool | None = None) -> bool:
+        if getattr(host, "_closed", False) or getattr(host, "_resources_closed", False):
+            return True
+        if snap["target_closed"]:
+            return False
+        if conv_closed is not None:
+            return conv_closed
+        if hasattr(host, "is_closing") and host.is_closing(conversation_id):
+            return True
+        live_c = host.get_conversation(conversation_id)
+        return live_c is None or live_c.get("lifecycle") == "closed"
+
     while True:
         secret = await host.resolve_credential_value(cred_ref)
         started_at = now()
         in_flight_pending = False
+        last_model_error: ModelError | None = None
 
         def _record_pending(
             _num: int = attempt_number,
@@ -636,7 +648,7 @@ async def run_sideband(
                 _started: str = started_at,
                 _code: str = exc.code,
                 _det: dict[str, Any] | None = sanitized_details,
-            ) -> int:
+            ) -> tuple[int, bool]:
                 err_obj: dict[str, Any] = {"code": _code}
                 if isinstance(_det, dict) and _det:
                     err_obj["details"] = clone(_det)
@@ -655,36 +667,65 @@ async def run_sideband(
                     rec["usage"] = dict(stream_usage)
                 if stream_final_fields:
                     rec["finalFields"] = list(stream_final_fields)
-                return int(host.commit_accounting_changes([attempt_change(rec)]))
-
-            commit_seq = int(await host.run_with_commit_lock(_record_model_fail))
-
-            if (
-                is_retryable_model_error(exc)
-                and attempt_number < max_attempts
-                and not getattr(host, "_closed", False)
-            ):
-                retry_delay_ms = compute_retry_delay_ms(
-                    retry_policy, attempt_number, exc.retry_after_ms
+                cseq = int(host.commit_accounting_changes([attempt_change(rec)]))
+                live_after_fail = host.get_conversation(conversation_id)
+                conv_closed_or_closing = (
+                    live_after_fail is None
+                    or live_after_fail.get("lifecycle") == "closed"
+                    or (hasattr(host, "is_closing") and host.is_closing(conversation_id))
                 )
-                if not getattr(host, "_closed", False):
-                    host.emit_watch(
-                        build_attempt_retry_event(
-                            commit_seq=commit_seq,
-                            conversation_id=conversation_id,
-                            turn_id=None,
-                            request_ref=req_ref,
-                            purpose=purpose,
-                            model=snap["model_key"],
-                            failed_attempt=attempt_number,
-                            next_attempt=attempt_number + 1,
-                            max_attempts=max_attempts,
-                            delay_ms=retry_delay_ms,
-                            code=exc.code,
-                            had_delta=False,
-                            details=sanitized_details,
-                        )
+                return cseq, conv_closed_or_closing
+
+            commit_seq, conv_closed_or_closing = await host.run_with_commit_lock(_record_model_fail)
+
+            if _is_closed_for_policy(conv_closed_or_closing):
+                raise
+
+            policy_outcome = evaluate_model_error_policy(
+                policy=getattr(host, "model_error_policy", DEFAULT_MODEL_ERROR_POLICY),
+                session_id=host.session_id,
+                conversation_id=conversation_id,
+                turn_id=None,
+                profile_id=snap["profile"].id,
+                purpose=purpose,  # type: ignore[arg-type]
+                request_ref=req_ref,
+                model=snap["model_key"],
+                provider_id=snap["provider"]["id"],
+                protocol=snap["provider"].get("type", "chat-completions"),
+                attempt_number=attempt_number,
+                retry_policy=retry_policy,
+                had_delta=False,
+                overflow_compacted=False,
+                compaction_configured=False,
+                has_model_call_budget=True,
+                get_remaining_turn_ms=None,
+                error=exc,
+            )
+
+            if policy_outcome.action == "policy_error":
+                assert policy_outcome.policy_error is not None
+                raise policy_outcome.policy_error from None
+
+            if policy_outcome.action == "retry" and not _is_closed_for_policy():
+                last_model_error = exc
+                retry_delay_ms = int(policy_outcome.delay_ms or 0)
+                host.emit_watch(
+                    build_attempt_retry_event(
+                        commit_seq=commit_seq,
+                        conversation_id=conversation_id,
+                        turn_id=None,
+                        request_ref=req_ref,
+                        purpose=purpose,
+                        model=snap["model_key"],
+                        failed_attempt=attempt_number,
+                        next_attempt=attempt_number + 1,
+                        max_attempts=max_attempts,
+                        delay_ms=retry_delay_ms,
+                        code=exc.code,
+                        had_delta=False,
+                        details=sanitized_details,
                     )
+                )
             else:
                 raise
         except Exception as exc:
@@ -721,6 +762,10 @@ async def run_sideband(
             # during backoff sleep never overwrites committed :k or writes phantom :(k+1).
             if retry_delay_ms > 0:
                 await asyncio.sleep(retry_delay_ms / 1000.0)
+            if getattr(host, "_closed", False) or getattr(host, "_resources_closed", False):
+                raise ServiceError("session-closed", 503)
+            if _is_closed_for_policy() and last_model_error is not None:
+                raise last_model_error
             attempt_number += 1
             continue
         break

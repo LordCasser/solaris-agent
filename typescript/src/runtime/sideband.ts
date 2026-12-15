@@ -39,9 +39,12 @@ import { foldToolHistoryToPlainText } from './context/messages.js';
 import { computeBudgetWithRaw, providerRequest, type FrozenRequest, type RequestPurpose } from './context/request.js';
 import type { ContextUnit } from './context/units.js';
 import {
+  DEFAULT_MODEL_ERROR_POLICY,
+  evaluateModelErrorPolicy,
+  type ModelErrorPolicy,
+} from './modelErrorPolicy.js';
+import {
   buildAttemptRetryEvent,
-  computeRetryDelayMs,
-  isRetryableModelError,
   sleepRetryBackoff,
   type AttemptRetryWatchEvent,
 } from './modelRetry.js';
@@ -287,12 +290,14 @@ export type SidebandModelChoice = {
 };
 
 export type SidebandPort = {
+  readonly sessionId?: string;
   readonly conversationId: string;
   readonly protocol: ProviderProtocol;
   readonly sessionSignal: AbortSignal;
   readonly artifactsDir?: string;
   readonly streamIdleTimeoutMs?: number;
   readonly modelRetry?: ModelRetryOptions;
+  readonly modelErrorPolicy?: ModelErrorPolicy;
   readonly headroomTokens?: number;
   captureSnapshot(includeDeferredToolCatalog?: boolean): SidebandSnapshot;
   resolveModel(
@@ -307,6 +312,7 @@ export type SidebandPort = {
   currentConversation(): ConversationRecord | undefined;
   isClosing?(): boolean;
   isClosed?(): boolean;
+  isSessionClosed?(): boolean;
   currentBranchId(): string;
   currentCompactionView(): CompactionViewRecord | null;
   commitChanges(changes: readonly Change[]): number;
@@ -393,6 +399,7 @@ export async function runConversationSideband<TOutput = string>(
     cleanup();
     throw new ServiceError('cancelled');
   }
+  const targetClosedAtSnapshot = initialConv.lifecycle === 'closed' || port.isClosed?.() === true;
 
   port.onSidebandStart(runId);
   try {
@@ -475,13 +482,25 @@ export async function runConversationSideband<TOutput = string>(
 
     const retryPolicy = resolveModelRetryPolicy(port.modelRetry);
     const supportsImage = (modelChoice.entry.inputModalities ?? ['text']).includes('image');
+    const isConversationClosed = (): boolean => {
+      if (port.isClosed?.() === true) return true;
+      const liveConv = port.currentConversation();
+      return liveConv === undefined || liveConv.lifecycle === 'closed';
+    };
+    const isConversationClosing = (): boolean => port.isClosing?.() === true;
     const isCompactionAlreadyClosed = (): boolean =>
-      purpose === 'compaction'
-      && (port.isClosed?.() === true || port.currentConversation()?.lifecycle === 'closed');
+      purpose === 'compaction' && isConversationClosed();
     const isCompactionDeferredToCloseBarrier = (): boolean =>
       purpose === 'compaction'
-      && port.isClosing?.() === true
+      && isConversationClosing()
       && !isCompactionAlreadyClosed();
+    // Mirror cross-language close/closing policy guard for all sideband purposes (`sideband`, `probe`, `compaction`)
+    // without breaking read-only `probe` started against an already-closed conversation.
+    const isClosedForPolicy = (): boolean =>
+      signal.aborted
+      || port.sessionSignal.aborted
+      || port.isSessionClosed?.() === true
+      || (!targetClosedAtSnapshot && (isConversationClosing() || isConversationClosed()));
     let attemptNumber = 1;
     let lastPendingStartedAt = '';
     let result!: ModelResult;
@@ -538,13 +557,39 @@ export async function runConversationSideband<TOutput = string>(
             ? error.code
             : 'model-failed';
 
-        const canRetry = isRetryableModelError(error)
-          && attemptNumber < retryPolicy.maxAttempts
-          && !signal.aborted
+        const preemptedOrClosed = isClosedForPolicy()
+          || isCompactionDeferredToCloseBarrier()
+          || isCompactionAlreadyClosed();
+
+        // Evaluate `modelErrorPolicy` strictly OUTSIDE `commitMutex` and AFTER preemption/close checks.
+        const policyOutcome = !preemptedOrClosed && error instanceof ModelError
+          ? evaluateModelErrorPolicy({
+              policy: port.modelErrorPolicy ?? DEFAULT_MODEL_ERROR_POLICY,
+              sessionId: port.sessionId ?? '',
+              conversationId: snapshot.conversationId,
+              // `turnId` MUST be omitted for non-turn purposes (`sideband` / `probe` / `compaction`).
+              profileId: port.currentConversation()?.profileKey ?? initialConv.profileKey,
+              purpose,
+              requestRef,
+              model: modelChoice.model,
+              providerId: modelChoice.provider.id,
+              protocol: modelChoice.provider.type ?? 'chat-completions',
+              attemptNumber,
+              retryPolicy,
+              hadDelta: false,
+              overflowCompacted: false,
+              compactionConfigured: false,
+              hasModelCallBudget: true,
+              error,
+            })
+          : undefined;
+
+        const shouldRetry = policyOutcome?.action === 'retry'
+          && !isClosedForPolicy()
           && !isCompactionDeferredToCloseBarrier()
           && !isCompactionAlreadyClosed();
 
-        if (!canRetry) {
+        if (!shouldRetry) {
           const failedRun: SidebandRunRecord = {
             ...runningRun,
             status: code === 'cancelled' ? 'cancelled' : 'failed',
@@ -577,30 +622,37 @@ export async function runConversationSideband<TOutput = string>(
           if (deferredToCloseBarrier || alreadyClosed) {
             throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
           }
+          if (policyOutcome?.action === 'invalid-policy') {
+            throw policyOutcome.error;
+          }
           if (error instanceof AttemptAborted) {
             throw new ServiceError(error.reason === 'deadline' ? 'deadline' : 'cancelled');
           }
           throw error;
         }
 
-        const delayMs = computeRetryDelayMs(retryPolicy, attemptNumber, error.retryAfterMs);
+        const delayMs = policyOutcome.delayMs;
         let failedCommitSeq = 0;
         let deferredToCloseBarrier = false;
         let alreadyClosed = false;
+        let closedAfterPolicy = false;
         await port.runWithCommitLock(async () => {
           if (isCompactionDeferredToCloseBarrier()) {
             deferredToCloseBarrier = true;
             return;
           }
           alreadyClosed = isCompactionAlreadyClosed();
+          closedAfterPolicy = !alreadyClosed && isClosedForPolicy();
           const retryChanges: Change[] = [
             {
               id: `attempt:${requestRef}:${attemptNumber}`,
-              value: failedAttempt(error.code, pending.startedAt, error, attemptNumber),
+              value: failedAttempt((error as ModelError).code, pending.startedAt, error, attemptNumber),
             },
           ];
           if (alreadyClosed) {
             retryChanges.unshift(sidebandChange({ ...runningRun, status: 'cancelled', finishedAt: now() }));
+          } else if (closedAfterPolicy) {
+            retryChanges.unshift(sidebandChange({ ...runningRun, status: 'failed', finishedAt: now() }));
           }
           failedCommitSeq = port.commitChanges(retryChanges);
         });
@@ -609,6 +661,12 @@ export async function runConversationSideband<TOutput = string>(
         }
         // Attempt `:k` is now settled; cancellation during backoff sleep MUST NOT overwrite `:k` or write phantom `:(k+1)`.
         inFlightPending = false;
+        if (closedAfterPolicy) {
+          if (signal.aborted) {
+            throw new ServiceError('cancelled');
+          }
+          throw error;
+        }
 
         port.onAttemptRetry?.(
           buildAttemptRetryEvent({
@@ -620,17 +678,18 @@ export async function runConversationSideband<TOutput = string>(
             failedAttempt: attemptNumber,
             maxAttempts: retryPolicy.maxAttempts,
             delayMs,
-            code: error.code,
+            code: (error as ModelError).code,
             hadDelta: false,
-            rawDetails: error.details,
+            rawDetails: (error as ModelError).details,
           }),
         );
 
         const sleepOutcome = await sleepRetryBackoff(delayMs, [signal]);
-        if (sleepOutcome === 'aborted' || signal.aborted) {
-          const cancelledRun: SidebandRunRecord = {
+        if (sleepOutcome === 'aborted' || signal.aborted || isClosedForPolicy()) {
+          const abortedBySignal = sleepOutcome === 'aborted' || signal.aborted;
+          const settledRun: SidebandRunRecord = {
             ...runningRun,
-            status: 'cancelled',
+            status: abortedBySignal || purpose === 'compaction' ? 'cancelled' : 'failed',
             finishedAt: now(),
           };
           let deferredToCloseBarrier = false;
@@ -642,7 +701,7 @@ export async function runConversationSideband<TOutput = string>(
                 return;
               }
               alreadyClosed = isCompactionAlreadyClosed();
-              port.commitChanges([sidebandChange(cancelledRun)]);
+              port.commitChanges([sidebandChange(settledRun)]);
             });
           } catch {
             // Best effort when session is closing.
@@ -650,7 +709,10 @@ export async function runConversationSideband<TOutput = string>(
           if (deferredToCloseBarrier || alreadyClosed) {
             throw new ServiceError('conversation-closed', 409, { conversationId: port.conversationId });
           }
-          throw new ServiceError('cancelled');
+          if (abortedBySignal) {
+            throw new ServiceError('cancelled');
+          }
+          throw error;
         }
         attemptNumber += 1;
       }

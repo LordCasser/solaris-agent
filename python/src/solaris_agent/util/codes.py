@@ -50,6 +50,7 @@ ERROR_STATUS: dict[str, int] = {
     "invalid-limits": 400,
     "invalid-metadata": 400,
     "invalid-model": 400,
+    "invalid-model-error-policy": 400,
     "invalid-models": 400,
     "invalid-normalized-output": 500,
     "invalid-output": 400,

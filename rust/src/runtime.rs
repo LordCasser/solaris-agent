@@ -7,6 +7,7 @@ pub(crate) mod context;
 pub(crate) mod execution;
 pub(crate) mod host;
 pub(crate) mod interaction;
+pub(crate) mod model_error_policy;
 pub(crate) mod prompts;
 pub(crate) mod scheduler;
 pub(crate) mod sideband;

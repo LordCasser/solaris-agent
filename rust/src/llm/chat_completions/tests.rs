@@ -942,7 +942,7 @@ mod pure_decoder {
         let mut dec = ChatStreamDecoder::new(1024 * 1024, disallow_tools);
         let mut all = Vec::new();
         for f in frames {
-            dec.push(f, &mut all)?;
+            dec.push(&f, &mut all)?;
         }
         dec.finish(&mut all)?;
         Ok(all)
@@ -1041,7 +1041,7 @@ mod pure_decoder {
         let mut out = Vec::new();
         let err = dec
             .push(
-                ev(json!({"choices": [null], "usage": {"prompt_tokens": 50}})),
+                &ev(json!({"choices": [null], "usage": {"prompt_tokens": 50}})),
                 &mut out,
             )
             .unwrap_err();

@@ -48,6 +48,7 @@ use crate::runtime::execution::recovery::recover_session;
 use crate::runtime::execution::turn_driver::{ConversationTurnDriver, ExecutionHost};
 use crate::runtime::host::{SessionCore, WatchEventSink};
 use crate::runtime::interaction::{InteractionCallbackFn, InteractionChannel};
+use crate::runtime::model_error_policy::ModelErrorPolicy;
 use crate::runtime::scheduler::background::{BackgroundTaskManager, DEFAULT_MAX_BACKGROUND_TASKS};
 use crate::runtime::sideband::{SidebandOptions, run_sideband};
 use crate::runtime::tools::records::{call_change, error_content, is_persisted_call_replay_safe};
@@ -99,6 +100,7 @@ impl Session {
         artifacts_dir: std::path::PathBuf,
         surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
         binding_fallback: Arc<BindingFallbackPolicy>,
+        model_error_policy: Arc<ModelErrorPolicy>,
         in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
         resolve_spawn: Option<ResolveSpawnFn>,
@@ -131,6 +133,7 @@ impl Session {
             artifacts_dir,
             surface,
             binding_fallback,
+            model_error_policy,
             in_flight_tools,
             resolve_credential_fn,
             resolve_spawn,

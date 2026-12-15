@@ -1303,3 +1303,60 @@ test('v0.11.1 Review regressions (P1-1 empty deltas, P1-2 unindexed & completed 
     { type: 'reasoning', text: 'Sum 2', reasoningId: 'rs_2', encryptedContent: 'ENC_2' },
   ]);
 });
+
+test('v1.4.0: openai-responses explicitly sets strict:false on function tools while keeping text.format json_schema strict:true', () => {
+  const body = wireOpenaiResponsesInput({
+    model: 'gpt-5',
+    maxOutputTokens: 1024,
+    messages: [{ role: 'user', content: 'search alerts' }],
+    tools: [
+      {
+        name: 'search_tools',
+        description: 'Search or admit deferred tools',
+        parameters: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            query: { type: 'string' },
+            group: { type: 'string' },
+            limit: { type: 'integer' },
+            names: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+      {
+        name: 'triage_alert',
+        description: 'Triage alert with optional note',
+        parameters: {
+          type: 'object',
+          properties: {
+            alert_id: { type: 'string' },
+            note: { type: 'string' },
+          },
+          required: ['alert_id'],
+        },
+      },
+    ],
+    responseFormat: {
+      type: 'json_schema',
+      name: 'triage_result',
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { ok: { type: 'boolean' } },
+        required: ['ok'],
+      },
+    },
+  }) as {
+    tools: Array<Record<string, unknown>>;
+    text: { format: Record<string, unknown> };
+  };
+
+  assert.equal(body.tools.length, 2);
+  for (const tool of body.tools) {
+    assert.equal(tool.type, 'function');
+    assert.equal(tool.strict, false);
+  }
+  assert.equal(body.text.format.type, 'json_schema');
+  assert.equal(body.text.format.strict, true);
+});

@@ -32,6 +32,7 @@ use crate::records::timeline::{
     current_record, new_branch, new_current, new_node, new_point, node_record, point_record,
     with_head,
 };
+use crate::runtime::model_error_policy::ModelErrorPolicy;
 use crate::runtime::scheduler::background::BackgroundTaskManager;
 use crate::runtime::tools::records::{call_change, error_content};
 use crate::storage::Journal;
@@ -799,6 +800,7 @@ pub(crate) struct SessionCore {
     artifacts_dir: PathBuf,
     surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
     binding_fallback: Arc<BindingFallbackPolicy>,
+    model_error_policy: Arc<ModelErrorPolicy>,
     in_flight_tools: Arc<InFlightToolTracker>,
     resolve_credential_fn: CredentialResolverFn,
     resolve_spawn: Option<ResolveSpawnFn>,
@@ -818,6 +820,7 @@ impl SessionCore {
         artifacts_dir: PathBuf,
         surface: Arc<RwLock<Arc<HostSurfaceSnapshot>>>,
         binding_fallback: Arc<BindingFallbackPolicy>,
+        model_error_policy: Arc<ModelErrorPolicy>,
         in_flight_tools: Arc<InFlightToolTracker>,
         resolve_credential_fn: CredentialResolverFn,
         resolve_spawn: Option<ResolveSpawnFn>,
@@ -846,6 +849,7 @@ impl SessionCore {
             artifacts_dir,
             surface: Arc::clone(&surface),
             binding_fallback,
+            model_error_policy,
             in_flight_tools,
             resolve_credential_fn,
             resolve_spawn,
@@ -880,6 +884,10 @@ impl SessionCore {
 
     pub(crate) fn binding_fallback(&self) -> &BindingFallbackPolicy {
         &self.binding_fallback
+    }
+
+    pub(crate) fn model_error_policy(&self) -> &ModelErrorPolicy {
+        &self.model_error_policy
     }
 
     pub(crate) fn is_closing(&self) -> bool {

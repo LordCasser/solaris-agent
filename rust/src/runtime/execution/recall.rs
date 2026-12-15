@@ -166,8 +166,8 @@ pub(crate) async fn run_recall_context(
     opts.tools_mode = SidebandToolsMode::Disabled;
     opts.cancel = cancel;
     opts.abort_if_over_budget = true;
-    if let Some(res) = run_sideband(session, conversation_id, opts).await? {
-        return Ok(json!({
+    match run_sideband(session, conversation_id, opts).await {
+        Ok(Some(res)) => Ok(json!({
             "mode": "synthesized",
             "startUnitId": start_uid,
             "endUnitId": end_uid,
@@ -176,19 +176,32 @@ pub(crate) async fn run_recall_context(
             "answer": res["text"],
             "synthesized": true,
             "requestRef": res["requestRef"],
-        }));
+        })),
+        // Preflight exceeded availableInputBudget: graceful 0-call fallback to verbatim (which
+        // `format_recall_receipt` seamlessly externalizes via `p1.` if oversized).
+        Ok(None) => Ok(json!({
+            "mode": "verbatim",
+            "startUnitId": start_uid,
+            "endUnitId": end_uid,
+            "startMsgIndex": start_idx,
+            "endMsgIndex": end_idx,
+            "messages": verbatim,
+            "synthesized": false,
+        })),
+        // Model or policy failure during recall synthesis degrades gracefully to verbatim
+        // with `synthesisStatus: "unavailable"` instead of crashing the parent turn.
+        Err(err) if err.code == "invalid-model-error-policy" || err.is_model_error => Ok(json!({
+            "mode": "verbatim",
+            "startUnitId": start_uid,
+            "endUnitId": end_uid,
+            "startMsgIndex": start_idx,
+            "endMsgIndex": end_idx,
+            "messages": verbatim,
+            "synthesized": false,
+            "synthesisStatus": "unavailable",
+        })),
+        Err(err) => Err(err),
     }
-    // Preflight exceeded availableInputBudget: graceful 0-call fallback to verbatim (which
-    // `format_recall_receipt` seamlessly externalizes via `p1.` if oversized).
-    Ok(json!({
-        "mode": "verbatim",
-        "startUnitId": start_uid,
-        "endUnitId": end_uid,
-        "startMsgIndex": start_idx,
-        "endMsgIndex": end_idx,
-        "messages": verbatim,
-        "synthesized": false,
-    }))
 }
 
 #[allow(clippy::too_many_arguments)]

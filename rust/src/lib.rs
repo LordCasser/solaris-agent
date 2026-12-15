@@ -48,7 +48,7 @@ pub use crate::definitions::{
     is_valid_skill_pattern, is_valid_skill_resource_path, match_skill_pattern,
     resolve_single_tool_output_limit, resolve_tool_output_limit,
 };
-pub use crate::errors::{Error, Result};
+pub use crate::errors::{Error, Result, UpstreamRawError};
 pub use crate::llm::{CustomProxyConfig, DefaultProtocol, ModelStream, Protocol, ProxyConfig};
 pub use crate::records::attempt::UsageQuery;
 pub use crate::records::conversation::{ConversationToolPool, SESSION_SCHEMA_VERSION};
@@ -64,11 +64,13 @@ pub use crate::server::{
     AgentServer, AgentServerOptions, BindingFallbackContext, BindingFallbackDecision,
     BindingFallbackFn, BindingFallbackPhase, BindingFallbackPolicy, BindingFallbackReason,
     CreateSessionOptions, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE, DEFAULT_SESSIONS_DIR,
-    EffectiveOverrideScope, ForkSessionOptions, InspectorSessionView, ModelCapabilitySummary,
-    ModelDefaultsSnapshot, OverrideScope, OverridesLayer, ProfileModelDefaults, ServerToolEntry,
-    SessionInspector, SessionOverridesPatch, SessionOverridesView, SessionSummary,
-    SessionSummaryStatus, SessionToolEntry, StorageLayout, StorageLockScope, StorageOptions,
-    ToolGroupUpdate, ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
+    DefaultModelErrorDecision, EffectiveOverrideScope, ForkSessionOptions, InspectorSessionView,
+    ModelCapabilitySummary, ModelDefaultsSnapshot, ModelErrorContext, ModelErrorDecision,
+    ModelErrorPolicy, ModelErrorPolicyFn, ModelErrorPurpose, ModelErrorSnapshot, ModelProtocol,
+    OverrideScope, OverridesLayer, ProfileModelDefaults, ServerToolEntry, SessionInspector,
+    SessionOverridesPatch, SessionOverridesView, SessionSummary, SessionSummaryStatus,
+    SessionToolEntry, StorageLayout, StorageLockScope, StorageOptions, ToolGroupUpdate,
+    ToolListFilter, ToolOverrideState, UpdateSurfacePatch, UpdateSurfaceResult,
     create_agent_server,
 };
 pub use crate::session::{

@@ -15,8 +15,6 @@ from ...definitions.provider import (
 from ...errors import ModelError, ServiceError
 from ...llm.attempt import (
     build_attempt_retry_event,
-    compute_retry_delay_ms,
-    is_retryable_model_error,
     run_model_attempt,
 )
 from ...llm.estimate import estimate_input_tokens
@@ -44,6 +42,7 @@ from ..context.request import (
 from ..context.schedule_projection import build_scheduling_delivery_messages
 from ..context.selection import resolve_input_token_calibration_ratio
 from ..context.tool_assembly import assemble_conversation_tools
+from ..model_error_policy import DEFAULT_MODEL_ERROR_POLICY, evaluate_model_error_policy
 from ..tools.arguments import (
     is_oversized_raw_arguments,
     persist_raw_arguments,
@@ -347,7 +346,6 @@ async def execute_sampling_step(
 
     retry_policy = resolve_model_retry(limits)
     max_attempts = int(retry_policy["maxAttempts"])
-    retry_on_mid_stream = bool(retry_policy["retryOnMidStream"])
     max_model_calls = limits.get("maxTurnModelCalls")
 
     req_ref = new_ref()
@@ -650,21 +648,61 @@ async def execute_sampling_step(
                 final_fields=stream_final_fields or None,
                 details=sanitized_details,
             )
+            # Step 1 (STRICT, before policy): preemption & close guard (cancel > interrupt > turnDurationMs > closed)
+            if driver._cancel_event.is_set():
+                return {"action": "return"}
+            if driver._interrupt_event.is_set():
+                return {"action": "continue"}
+            rem_before_policy_s = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
+            if rem_before_policy_s is not None and rem_before_policy_s <= 0:
+                raise ServiceError("turn-duration-exceeded", 408) from None
+            if getattr(host, "_closed", False) or (hasattr(host, "is_closing") and host.is_closing(cid)):
+                return {"action": "return"}
+            live_after_fail = host.get_conversation(cid)
+            if live_after_fail is None or live_after_fail.get("lifecycle") == "closed":
+                return {"action": "return"}
+
+            def _get_remaining_turn_ms() -> float | None:
+                rem_s = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
+                return (rem_s * 1000.0) if rem_s is not None else None
+
+            # Steps 2..4 (strictly OUTSIDE _commit_lock): defaultDecision -> modelErrorPolicy -> hard SDK guards
+            policy_outcome = evaluate_model_error_policy(
+                policy=getattr(host, "model_error_policy", DEFAULT_MODEL_ERROR_POLICY),
+                session_id=host.session_id,
+                conversation_id=cid,
+                turn_id=turn_id,
+                profile_id=profile.id,
+                purpose="turn",
+                request_ref=req_ref,
+                model=model_key,
+                provider_id=eff_provider["id"],
+                protocol=eff_provider.get("type", "chat-completions"),
+                attempt_number=attempt_number,
+                retry_policy=retry_policy,
+                had_delta=had_delta,
+                overflow_compacted=overflow_retried,
+                compaction_configured=isinstance((profile.context or {}).get("compaction"), dict),
+                has_model_call_budget=(
+                    max_model_calls is None or driver.quota_tracker.model_calls < max_model_calls
+                ),
+                get_remaining_turn_ms=_get_remaining_turn_ms,
+                error=exc,
+            )
+
             if driver._cancel_event.is_set():
                 return {"action": "return"}
             if driver._interrupt_event.is_set():
                 return {"action": "continue"}
 
-            # Single BlockingCompact recovery attempt on upstream context-overflow (never double-charges maxTurnSteps).
-            if (
-                exc.code == "context-overflow"
-                and not overflow_retried
-                and isinstance((profile.context or {}).get("compaction"), dict)
-                and (max_model_calls is None or driver.quota_tracker.model_calls < max_model_calls)
-            ):
-                rem_ov = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
-                if rem_ov is not None and rem_ov <= 0:
-                    raise ServiceError("turn-duration-exceeded", 408) from None
+            if policy_outcome.action == "policy_error":
+                assert policy_outcome.policy_error is not None
+                raise policy_outcome.policy_error from None
+
+            if policy_outcome.action == "timeout":
+                raise ServiceError("turn-duration-exceeded", 408) from None
+
+            if policy_outcome.action == "compact_and_retry":
                 overflow_retried = True
                 driver.phase = "BlockingCompact"
                 compacted_view: dict[str, Any] | None = None
@@ -694,26 +732,11 @@ async def execute_sampling_step(
                         frozen_announced_pool = clone(cur_assembled["announced_tool_pool"])
                         driver.phase = "Sampling"
                         continue
+                await fail_turn_fn(turn_id, request_id, exc.code, str(exc), sanitized_details)
+                return {"action": "return"}
 
-            can_retry = (
-                is_retryable_model_error(exc)
-                and attempt_number < max_attempts
-                and ((not had_delta) or retry_on_mid_stream)
-                and not driver._cancel_event.is_set()
-                and not driver._interrupt_event.is_set()
-                and (max_model_calls is None or driver.quota_tracker.model_calls < max_model_calls)
-            )
-            if can_retry:
-                delay_ms = compute_retry_delay_ms(retry_policy, attempt_number, exc.retry_after_ms)
-                rem_s = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
-                if rem_s is not None:
-                    rem_ms = rem_s * 1000.0
-                    if rem_ms <= 0:
-                        raise ServiceError("turn-duration-exceeded", 408) from None
-                    if rem_ms <= delay_ms:
-                        await fail_turn_fn(turn_id, request_id, exc.code, str(exc), sanitized_details)
-                        return {"action": "return"}
-
+            if policy_outcome.action == "retry":
+                delay_ms = int(policy_outcome.delay_ms or 0)
                 if not getattr(host, "_closed", False):
                     host.emit_watch(
                         build_attempt_retry_event(

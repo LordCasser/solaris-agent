@@ -304,6 +304,7 @@ export function wireOpenaiResponsesInput(
     name: tool.name,
     description: tool.description,
     parameters: tool.parameters,
+    strict: false,
   }));
 
   return {
@@ -585,11 +586,11 @@ export class ResponsesStreamDecoder implements StreamDecoder {
       }
       const extracted = (respObj !== undefined ? extractErrorObject(respObj, false) : undefined)
         ?? extractErrorObject(raw, false);
-      throw new DecoderResponseFailedError(extracted);
+      throw new DecoderResponseFailedError(extracted, raw);
     }
 
     const errFrame = detectStreamErrorFrame(raw, eventType === 'error');
-    if (errFrame !== undefined) throw new DecoderStreamError(errFrame);
+    if (errFrame !== undefined) throw new DecoderStreamError(errFrame, raw);
 
     if (eventType === 'response.output_item.added') {
       const item = raw.item;
@@ -893,7 +894,7 @@ export class ResponsesStreamDecoder implements StreamDecoder {
           : 'completed';
       if (status === 'failed') {
         const extracted = extractErrorObject(respObj, false) ?? extractErrorObject(raw, false);
-        throw new DecoderResponseFailedError(extracted);
+        throw new DecoderResponseFailedError(extracted, raw);
       }
 
       // Fallback extraction from `response.output` when items were not already streamed.

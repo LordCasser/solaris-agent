@@ -12,6 +12,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
 	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
 	"github.com/LordCasser/solaris-agent/go/internal/storage"
 	"github.com/LordCasser/solaris-agent/go/internal/surface"
@@ -111,6 +112,7 @@ type SessionState struct {
 	Journal           *storage.Journal
 	Surface           *surface.HostSurfaceSnapshot
 	BindingFallback   surface.BindingFallbackPolicy
+	ModelErrorPolicy  errorpolicy.ModelErrorPolicy
 	Protocol          wire.Protocol
 	ResolveCredential func(ctx context.Context, ref string) (string, error)
 	ResolveSpawn      definitions.ResolveSpawnFn
@@ -457,6 +459,7 @@ type SessionCoreConfig struct {
 	Journal               *storage.Journal
 	Surface               *surface.HostSurfaceSnapshot
 	BindingFallback       surface.BindingFallbackPolicy
+	ModelErrorPolicy      errorpolicy.ModelErrorPolicy
 	Protocol              wire.Protocol
 	ResolveCredential     func(ctx context.Context, ref string) (string, error)
 	ResolveSpawn          definitions.ResolveSpawnFn
@@ -502,6 +505,11 @@ func NewSessionCore(cfg SessionCoreConfig) (*SessionCore, error) {
 		}
 	}
 
+	errPolicy, err := errorpolicy.ValidateModelErrorPolicy(&cfg.ModelErrorPolicy)
+	if err != nil {
+		return nil, err
+	}
+
 	inFlight := cfg.InFlightTools
 	if inFlight == nil {
 		inFlight = surface.NewInFlightToolTracker()
@@ -531,6 +539,7 @@ func NewSessionCore(cfg SessionCoreConfig) (*SessionCore, error) {
 		Journal:                       cfg.Journal,
 		Surface:                       cfg.Surface,
 		BindingFallback:               policy,
+		ModelErrorPolicy:              errPolicy,
 		Protocol:                      cfg.Protocol,
 		ResolveCredential:             cfg.ResolveCredential,
 		ResolveSpawn:                  cfg.ResolveSpawn,

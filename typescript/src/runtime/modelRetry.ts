@@ -22,7 +22,7 @@ export type AttemptRetryWatchEvent = {
   readonly nextAttempt: number;
   readonly maxAttempts: number;
   readonly delayMs: number;
-  readonly code: RetryableModelCode;
+  readonly code: string;
   readonly hadDelta: boolean;
   readonly details?: Record<string, unknown>;
 };
@@ -119,7 +119,7 @@ export function buildAttemptRetryEvent(params: {
   readonly failedAttempt: number;
   readonly maxAttempts: number;
   readonly delayMs: number;
-  readonly code: RetryableModelCode;
+  readonly code: string;
   readonly hadDelta: boolean;
   readonly rawDetails?: unknown;
 }): AttemptRetryWatchEvent {

@@ -16,8 +16,26 @@ use std::fmt;
 
 use serde_json::Value;
 
+/// Bounded, zero-barrier snapshot of an upstream wire or transport error (Layer 0 / Layer 2).
+///
+/// Attached orthogonally to [`Error::raw`] on built-in wire error paths while keeping
+/// [`Error::details`] and persisted `public_diagnostics` strictly unchanged. Never written
+/// to the durable JSONL journal; delivered in-memory to [`crate::ModelErrorPolicy`] callbacks
+/// and direct callers inspecting [`Error`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpstreamRawError {
+    pub http_status: Option<u16>,
+    pub content_type: Option<String>,
+    pub retry_after: Option<String>,
+    pub request_id: Option<String>,
+    pub body: Option<String>,
+    pub truncated: bool,
+    pub json: Option<Value>,
+    pub cause: Option<String>,
+}
+
 /// 稳定错误:code 是可观察合同,status 只是 HTTP 中性提示,details 携带定位字段。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Error {
     pub code: String,
     pub status: u16,
@@ -25,6 +43,36 @@ pub struct Error {
     pub retry_after_ms: u64,
     pub details: Option<Value>,
     pub is_model_error: bool,
+    /// Orthogonal bounded raw upstream wire/transport error snapshot (in-memory only).
+    pub raw: Option<UpstreamRawError>,
+}
+
+struct RawDebugSummary<'a>(&'a UpstreamRawError);
+
+impl fmt::Debug for RawDebugSummary<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamRawError")
+            .field("http_status", &self.0.http_status)
+            .field("truncated", &self.0.truncated)
+            .field("body_len", &self.0.body.as_ref().map(String::len))
+            .field("has_json", &self.0.json.is_some())
+            .field("has_cause", &self.0.cause.is_some())
+            .finish()
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Error")
+            .field("code", &self.code)
+            .field("status", &self.status)
+            .field("retryable", &self.retryable)
+            .field("retry_after_ms", &self.retry_after_ms)
+            .field("details", &self.details)
+            .field("is_model_error", &self.is_model_error)
+            .field("raw", &self.raw.as_ref().map(RawDebugSummary))
+            .finish()
+    }
 }
 
 impl Error {
@@ -36,6 +84,7 @@ impl Error {
             retry_after_ms: 0,
             details: None,
             is_model_error: false,
+            raw: None,
         }
     }
 
@@ -49,6 +98,7 @@ impl Error {
             retry_after_ms: 0,
             details: None,
             is_model_error: true,
+            raw: None,
         }
     }
 
@@ -61,6 +111,12 @@ impl Error {
     /// 附上模型协议解析出的有界退避提示毫秒数（`<= 300_000 ms`）。
     pub fn with_retry_after_ms(mut self, retry_after_ms: u64) -> Self {
         self.retry_after_ms = retry_after_ms;
+        self
+    }
+
+    /// 附上正交有界的上游原始错误快照（仅驻留内存，不写入持久化日志）。
+    pub fn with_raw(mut self, raw: UpstreamRawError) -> Self {
+        self.raw = Some(raw);
         self
     }
 }

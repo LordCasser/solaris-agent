@@ -19,6 +19,11 @@ from ..records.conversation import (
     check_session_schema_version,
 )
 from ..runtime.context.selection import UNSET_BINDING_FIELD
+from ..runtime.model_error_policy import (
+    DEFAULT_MODEL_ERROR_POLICY,
+    ModelErrorPolicy,
+    normalize_model_error_policy,
+)
 from ..runtime.tools.mcp_tool import McpToolSource, convert_face
 from ..session.inspector import SessionInspector
 from ..session.session import Session
@@ -119,6 +124,7 @@ class AgentServer:
         resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
         skill_loader: SkillLoader | None = None,
         binding_fallback: BindingFallbackPolicy = DEFAULT_BINDING_FALLBACK,
+        model_error_policy: ModelErrorPolicy = DEFAULT_MODEL_ERROR_POLICY,
         watch: WatchServerOptions | None = None,
     ) -> None:
         self.data_dir = data_dir
@@ -130,6 +136,7 @@ class AgentServer:
         self._surface = surface
         self._skill_loader = skill_loader
         self._binding_fallback: BindingFallbackPolicy = binding_fallback
+        self._model_error_policy: ModelErrorPolicy = model_error_policy
 
         # Fine-grained async lifecycle coordination (replaces coarse _update_lock across disk I/O)
         self._state_cond = asyncio.Condition()
@@ -188,6 +195,10 @@ class AgentServer:
     @property
     def binding_fallback(self) -> BindingFallbackPolicy:
         return self._binding_fallback
+
+    @property
+    def model_error_policy(self) -> ModelErrorPolicy:
+        return self._model_error_policy
 
     def model_defaults(self) -> dict[str, Any]:
         """Zero-side-effect, per-generation cached O(1), zero-secret live snapshot of default models & catalog capabilities."""
@@ -376,6 +387,7 @@ class AgentServer:
             artifacts_dir=paths.artifacts_dir,
             on_close=self._on_session_close,
             binding_fallback=self._binding_fallback,
+            model_error_policy=self._model_error_policy,
             watch_options=self.watch,
             cold_open=cold_open,
         )
@@ -686,6 +698,7 @@ def create_agent_server(
     on_interaction: Callable[[dict[str, Any]], Any] | None = None,
     resolve_spawn: Callable[[dict[str, Any]], Any] | None = None,
     binding_fallback: Any = _UNSET,
+    model_error_policy: Any = _UNSET,
     watch: WatchServerOptions | dict[str, Any] | None = None,
     **_removed_or_unknown: Any,
 ) -> AgentServer:
@@ -694,6 +707,10 @@ def create_agent_server(
         if binding_fallback is not _UNSET:
             raise ServiceError("invalid-server-config", 400, {"field": "bindingFallback"})
         binding_fallback = _removed_or_unknown.pop("bindingFallback")
+    if "modelErrorPolicy" in _removed_or_unknown:
+        if model_error_policy is not _UNSET:
+            raise ServiceError("invalid-server-config", 400, {"field": "modelErrorPolicy"})
+        model_error_policy = _removed_or_unknown.pop("modelErrorPolicy")
     if _removed_or_unknown:
         if "resolve_spawn_metadata" in _removed_or_unknown or "resolveSpawnMetadata" in _removed_or_unknown:
             raise ServiceError(
@@ -708,6 +725,11 @@ def create_agent_server(
         DEFAULT_BINDING_FALLBACK
         if binding_fallback is _UNSET
         else normalize_binding_fallback(binding_fallback)
+    )
+    eff_model_error_policy: ModelErrorPolicy = (
+        DEFAULT_MODEL_ERROR_POLICY
+        if model_error_policy is _UNSET
+        else normalize_model_error_policy(model_error_policy)
     )
     resolved_watch = resolve_watch_server_options(watch)
 
@@ -813,6 +835,7 @@ def create_agent_server(
             resolve_spawn=resolve_spawn,
             skill_loader=skill_loader,
             binding_fallback=eff_binding_fallback,
+            model_error_policy=eff_model_error_policy,
             watch=resolved_watch,
         )
         if skill_loader is not None:

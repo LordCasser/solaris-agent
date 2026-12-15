@@ -19,7 +19,7 @@ import type { AttemptRecord } from '../src/llm/attempt.js';
 import type { FrozenRequest } from '../src/runtime/context/request.js';
 import type { Provider } from '../src/definitions/provider.js';
 import { ModelError } from '../src/errors/modelError.js';
-import { chatCompletions } from '../src/llm/protocol.js';
+import { chatCompletions, nonSseError } from '../src/llm/protocol.js';
 import type { ModelEvent, ModelRequest } from '../src/llm/types.js';
 
 /** The frame a gateway sent after spending the whole budget on reasoning. */
@@ -295,4 +295,138 @@ test('an error frame fails the whole frame and keeps earlier usage', async t => 
   const keys = Object.keys(record);
   assert.ok(!keys.includes('text'), keys.join(','));
   assert.ok(!keys.includes('blocks'), keys.join(','));
+});
+
+test('v1.4.0 Layer 1a: provider_protocol_error in SSE structured fields classifies as retryable transport (sse-error-token)', async t => {
+  const cases: readonly (readonly [Record<string, unknown>, { readonly type?: string; readonly code?: string }])[] = [
+    [
+      { error: { type: 'provider_protocol_error', message: 'Provider returned an invalid or incomplete event stream.' } },
+      { type: 'provider_protocol_error' },
+    ],
+    [
+      { error: { error_type: 'provider_protocol_error', message: 'Incomplete event stream' } },
+      { type: 'provider_protocol_error' },
+    ],
+    [
+      { error: { code: 'provider_protocol_error', message: 'Stream protocol reset' } },
+      { code: 'provider_protocol_error' },
+    ],
+    [
+      { type: 'error', code: 'provider_protocol_error', message: 'Flat envelope code' },
+      { type: 'provider_protocol_error' },
+    ],
+    [
+      { type: 'error', error_type: 'provider_protocol_error', message: 'Flat envelope error_type' },
+      { type: 'provider_protocol_error' },
+    ],
+  ];
+  for (const [frame, expectedUpstream] of cases) {
+    const error = await frameFailure(t, frame);
+    assert.equal(error.code, 'transport', JSON.stringify(frame));
+    assert.equal(error.retryable, true, JSON.stringify(frame));
+    assert.equal(error.details?.transport?.source, 'sse-error-token', JSON.stringify(frame));
+    assert.equal(typeof error.details?.transport?.elapsedMs, 'number', JSON.stringify(frame));
+    assert.ok((error.details?.transport?.bytes ?? 0) > 0, JSON.stringify(frame));
+    assert.equal(error.details?.transport?.status, undefined, JSON.stringify(frame));
+    assert.equal(error.details?.upstream?.type, expectedUpstream.type, JSON.stringify(frame));
+    assert.equal(error.details?.upstream?.code, expectedUpstream.code, JSON.stringify(frame));
+    assert.equal(error.raw?.httpStatus, 200, JSON.stringify(frame));
+    assert.equal(error.raw?.truncated, false, JSON.stringify(frame));
+    assert.deepEqual(error.raw?.json, frame, JSON.stringify(frame));
+  }
+});
+
+test('v1.4.0 Layer 1a: exclusions and priority conflicts never misclassify as provider_protocol_error', async t => {
+  // 1. Prose-only mention in `message` or `detail` stays `model-error`
+  for (const frame of [
+    { error: { type: 'weird_error', message: 'provider_protocol_error in prose' } },
+    { error: { detail: 'provider_protocol_error happened upstream' } },
+    { type: 'error', message: 'provider_protocol_error' },
+  ]) {
+    const err = await frameFailure(t, frame);
+    assert.equal(err.code, 'model-error', JSON.stringify(frame));
+    assert.equal(err.retryable, false, JSON.stringify(frame));
+  }
+
+  // 2. Explicit `api_error` takes precedence over `code: 'provider_protocol_error'`
+  const apiConflict = await frameFailure(t, {
+    error: { type: 'api_error', code: 'provider_protocol_error', message: 'explicit api_error' },
+  });
+  assert.equal(apiConflict.code, 'model-error');
+  assert.equal(apiConflict.retryable, false);
+
+  // 3. Embedded status `401` takes precedence over `type: 'provider_protocol_error'`
+  for (const codeVal of [401, '401'] as const) {
+    const authConflict = await frameFailure(t, {
+      error: { type: 'provider_protocol_error', code: codeVal, message: 'unauthorized' },
+    });
+    assert.equal(authConflict.code, 'model-auth', String(codeVal));
+    assert.equal(authConflict.retryable, false, String(codeVal));
+    assert.equal(authConflict.details?.status, 401, String(codeVal));
+  }
+
+  // 4. Malformed SSE JSON stays `invalid-stream` (`malformed-json`) and preserves raw frame body
+  const malformedErr = (await exchange(await serve(t, 'data: <html>502</html>\n\n'))).error;
+  assert.equal(malformedErr.code, 'invalid-stream');
+  assert.equal(malformedErr.retryable, false);
+  assert.deepEqual(malformedErr.details, { reason: 'malformed-json' });
+  assert.equal(malformedErr.raw?.httpStatus, 200);
+  assert.equal(malformedErr.raw?.contentType, 'text/event-stream');
+  assert.equal(malformedErr.raw?.body, '<html>502</html>');
+  assert.equal(malformedErr.raw?.truncated, false);
+  assert.equal(malformedErr.raw?.json, undefined);
+
+  // 5. Non-object SSE JSON frame stays `invalid-stream` (`non-object-frame`) with raw `json`
+  const nonObjErr = (await exchange(await serve(t, 'data: [1,2,3]\n\n'))).error;
+  assert.equal(nonObjErr.code, 'invalid-stream');
+  assert.deepEqual(nonObjErr.details, { reason: 'non-object-frame' });
+  assert.equal(nonObjErr.raw?.httpStatus, 200);
+  assert.equal(nonObjErr.raw?.body, '[1,2,3]');
+  assert.deepEqual(nonObjErr.raw?.json, [1, 2, 3]);
+
+  // 6. Missing terminal event EOF stays `incomplete-stream`
+  const eofBody = sse({ choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] });
+  const eofErr = (await exchange(await serve(t, eofBody))).error;
+  assert.equal(eofErr.code, 'incomplete-stream');
+  assert.equal(eofErr.retryable, true);
+  assert.equal(eofErr.raw?.httpStatus, 200);
+
+  // 7. HTTP 200 non-SSE JSON returning `provider_protocol_error` stays `invalid-request` (NOT `transport`)
+  const nonSsePayload = JSON.stringify({ error: { type: 'provider_protocol_error', message: 'non-sse' } });
+  const nonSseErr = nonSseError(200, Buffer.from(nonSsePayload, 'utf8'), false, Date.now(), nonSsePayload.length);
+  assert.equal(nonSseErr.code, 'invalid-request');
+  assert.equal(nonSseErr.retryable, false);
+  assert.equal(nonSseErr.raw?.httpStatus, 200);
+  assert.equal(nonSseErr.raw?.body, nonSsePayload);
+  assert.deepEqual(nonSseErr.raw?.json, { error: { type: 'provider_protocol_error', message: 'non-sse' } });
+});
+
+test('v1.4.0 Layer 1b: ModelError.raw preserves vendor metadata & bare string error frames without altering details', async t => {
+  const openRouterFrame = {
+    error: {
+      type: 'gateway_reset',
+      code: 502,
+      message: 'upstream reset',
+      metadata: { provider_name: 'Bedrock', raw: 'socket hang up' },
+    },
+  };
+  const errMeta = await frameFailure(t, openRouterFrame);
+  assert.equal(errMeta.code, 'transport');
+  assert.equal(errMeta.details?.transport?.source, 'sse-embedded-status');
+  assert.equal(errMeta.details?.transport?.status, 502);
+  assert.deepEqual(errMeta.details?.upstream, { type: 'gateway_reset', message: 'upstream reset' });
+  assert.equal(errMeta.raw?.httpStatus, 200);
+  assert.equal(errMeta.raw?.contentType, 'text/event-stream');
+  assert.equal(errMeta.raw?.truncated, false);
+  assert.deepEqual(errMeta.raw?.json, openRouterFrame);
+
+  // Bare string error keeps `details === undefined` while preserving full `raw`
+  const bareFrame = { error: 'bare upstream string error' };
+  const errBare = await frameFailure(t, bareFrame);
+  assert.equal(errBare.code, 'model-error');
+  assert.equal(errBare.retryable, false);
+  assert.equal(errBare.details, undefined);
+  assert.equal(errBare.raw?.httpStatus, 200);
+  assert.equal(errBare.raw?.body, JSON.stringify(bareFrame));
+  assert.deepEqual(errBare.raw?.json, bareFrame);
 });

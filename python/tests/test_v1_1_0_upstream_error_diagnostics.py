@@ -31,6 +31,7 @@ import solaris_agent
 from solaris_agent import (
     DefaultProtocol,
     ModelError,
+    UpstreamRawError,
     __version__,
     create_agent_server,
     define_profile,
@@ -145,17 +146,17 @@ def _chat_sse_reply(text: str) -> bytes:
 
 
 def test_v1_1_0_version_constants_and_truncate_utf8_bytes() -> None:
-    assert __version__ == "1.3.0"
-    assert solaris_agent.__version__ == "1.3.0"
+    assert __version__ == "1.4.0"
+    assert solaris_agent.__version__ == "1.4.0"
     assert MAX_UPSTREAM_MESSAGE_BYTES == 4096
     assert "invalid_request" in _GENERIC_OVERFLOW_ERROR_TYPES
 
     py_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((py_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.3.0"
+    assert pyproject["project"]["version"] == "1.4.0"
     assert pyproject["project"]["dependencies"] == []
     uv_lock = (py_root / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "1.3.0"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "1.4.0"' in uv_lock
 
     # Trimming and empty/invalid bounds
     assert truncate_utf8_bytes("", 4096) is None
@@ -586,9 +587,10 @@ def test_v1_1_0_wire_non_2xx_2xx_non_sse_and_sse_error_paths(proto_type: str) ->
             assert e5.details["transport"]["status"] == 502
             assert e5.details["upstream"] == {"type": "bad_gateway", "message": "upstream overloaded"}
 
-            # 6) HTTP 407 fast-return (zero body read, zero details)
+            # 6) HTTP 407 fast-return (zero body read, zero details, raw only carries http_status=407)
             e6 = await _call()
             assert e6.code == "invalid-request" and e6.retryable is False and e6.details is None
+            assert e6.raw == UpstreamRawError(http_status=407)
             assert body_407_read_attempted is False
 
             # 7) Plain-text HTTP 502 -> upstream.message
@@ -597,11 +599,16 @@ def test_v1_1_0_wire_non_2xx_2xx_non_sse_and_sse_error_paths(proto_type: str) ->
             assert e7.details["transport"]["status"] == 502
             assert e7.details["upstream"] == {"message": f"plain gateway error: {mid_msg}"}
 
-            # 8) HTML <!DOCTYPE html> HTTP 502 -> upstream omitted
+            # 8) HTML <!DOCTYPE html> HTTP 502 -> upstream omitted from details, full HTML preserved in raw.body
             e8 = await _call()
             assert e8.code == "transport" and e8.details is not None
             assert e8.details["transport"]["status"] == 502
             assert "upstream" not in e8.details
+            assert e8.raw is not None
+            assert e8.raw.http_status == 502
+            assert e8.raw.content_type == "text/html"
+            assert e8.raw.body is not None and "502 Bad Gateway" in e8.raw.body
+            assert e8.raw.truncated is False and e8.raw.json is None
 
             # 9) HTML <HTML> HTTP 400 -> upstream omitted, only status: 400
             e9 = await _call()
@@ -1055,3 +1062,180 @@ def test_v1_1_0_overflow_parity_and_automatic_blocking_compaction(tmp_path: Path
 
     asyncio.run(run_e2e("invalid_request", "lower"))
     asyncio.run(run_e2e("INVALID_REQUEST", "upper"))
+
+
+# ============================================================================
+# 6. Layer 1a & Layer 1b Wire Assertions (provider_protocol_error & ModelError.raw)
+# ============================================================================
+
+
+def test_v1_4_0_layer1a_sse_provider_protocol_error_unit_and_precedence() -> None:
+    started = time.monotonic()
+
+    # Exact structured matches across type / error_type / string code / flat envelope
+    for err_obj, is_flat, expected_type in (
+        (
+            {
+                "type": "provider_protocol_error",
+                "message": "Provider returned an invalid or incomplete event stream.",
+            },
+            False,
+            "provider_protocol_error",
+        ),
+        ({"error_type": "provider_protocol_error"}, False, "provider_protocol_error"),
+        ({"code": "provider_protocol_error"}, False, None),
+        ({"type": "error", "code": "provider_protocol_error"}, True, "provider_protocol_error"),
+        ({"type": "error", "error_type": "provider_protocol_error"}, True, "provider_protocol_error"),
+    ):
+        err = _stream_error(err_obj, started, 128, is_flat_envelope=is_flat)
+        assert err.code == "transport" and err.retryable is True
+        assert err.details is not None
+        assert err.details["transport"]["source"] == "sse-error-token"
+        assert err.details["transport"]["bytes"] == 128
+        if expected_type is not None:
+            assert err.details["upstream"]["type"] == expected_type
+        else:
+            assert err.details["upstream"]["code"] == "provider_protocol_error"
+
+    # NEVER match from message / detail prose
+    prose_only = _stream_error(
+        {"message": "provider_protocol_error happened", "detail": "provider_protocol_error"},
+        started,
+        64,
+    )
+    assert prose_only.code == "model-error" and prose_only.retryable is False
+
+    # Case-sensitive exact match only
+    upper = _stream_error({"type": "PROVIDER_PROTOCOL_ERROR"}, started, 64)
+    assert upper.code == "model-error" and upper.retryable is False
+
+    # NEVER override explicit TOKEN_CLASSES (including api_error)
+    api_err = _stream_error(
+        {"type": "api_error", "code": "provider_protocol_error", "message": "api fault"},
+        started,
+        64,
+    )
+    assert api_err.code == "model-error" and api_err.retryable is False
+
+    # NEVER override embedded HTTP status (e.g. 401 -> model-auth, 502 -> sse-embedded-status)
+    emb_401 = _stream_error(
+        {"type": "provider_protocol_error", "code": 401, "message": "unauthorized"},
+        started,
+        64,
+    )
+    assert emb_401.code == "model-auth" and emb_401.retryable is False
+    assert emb_401.details is not None and emb_401.details["status"] == 401
+
+    emb_502 = _stream_error({"type": "provider_protocol_error", "code": 502}, started, 64)
+    assert emb_502.code == "transport" and emb_502.details is not None
+    assert emb_502.details["transport"]["source"] == "sse-embedded-status"
+    assert emb_502.details["transport"]["status"] == 502
+
+    # NEVER affect HTTP 200 non-SSE JSON error object
+    non_sse_ppe = _from_error_object(
+        200,
+        {"type": "provider_protocol_error", "message": "not sse"},
+        started,
+        64,
+    )
+    assert non_sse_ppe.code == "invalid-request" and non_sse_ppe.retryable is False
+
+
+@pytest.mark.parametrize("proto_type", ["chat-completions", "openai-responses", "anthropic-messages"])
+def test_v1_4_0_layer1b_wire_raw_passthrough_across_protocols(proto_type: str) -> None:
+    async def run() -> None:
+        responses = [
+            # 1) OpenRouter SSE error frame with nested vendor metadata + x-request-id
+            _http_response(
+                200,
+                "OK",
+                (
+                    "data: "
+                    + json.dumps(
+                        {
+                            "error": {
+                                "type": "gateway_reset",
+                                "code": 502,
+                                "metadata": {"provider_name": "Bedrock", "raw": "upstream reset"},
+                            }
+                        },
+                        separators=(",", ":"),
+                    )
+                    + "\n\n"
+                ).encode("utf-8"),
+                content_type="text/event-stream; charset=utf-8",
+                extra_headers=["X-Request-Id: req-or-123"],
+            ),
+            # 2) HTTP 400 FastAPI detail array + Retry-After on non-429 + openai-request-id
+            _http_response(
+                400,
+                "Bad Request",
+                json.dumps({"detail": [{"loc": ["body"], "msg": "bad field"}]}).encode("utf-8"),
+                extra_headers=["Retry-After: 17", "openai-request-id: oai-456"],
+            ),
+            # 3) SSE malformed JSON frame <html>502</html>
+            _http_response(
+                200,
+                "OK",
+                b"data: <html>502</html>\n\n",
+                content_type="text/event-stream",
+                extra_headers=["cf-ray: ray-789"],
+            ),
+        ]
+        idx = 0
+
+        async def _handler(_head, _body, _r, writer):
+            nonlocal idx
+            writer.write(responses[idx])
+            idx += 1
+            await writer.drain()
+
+        http_srv, base_url = await _start_raw_http_server(_handler)
+        proto = (
+            ChatCompletions()
+            if proto_type == "chat-completions"
+            else OpenAIResponses()
+            if proto_type == "openai-responses"
+            else AnthropicMessages()
+        )
+        try:
+            async def _call() -> ModelError:
+                with pytest.raises(ModelError) as exc:
+                    async with asyncio.timeout(2.0):
+                        async for _ in proto.stream(_make_request(base_url, proto_type)):
+                            pass
+                return exc.value
+
+            e1 = await _call()
+            assert e1.code == "transport"
+            assert e1.raw is not None
+            assert e1.raw.http_status == 200
+            assert e1.raw.request_id == "req-or-123"
+            assert e1.raw.content_type == "text/event-stream; charset=utf-8"
+            assert e1.raw.truncated is False
+            assert e1.raw.json["error"]["metadata"]["provider_name"] == "Bedrock"
+            assert e1.raw.json["error"]["metadata"]["raw"] == "upstream reset"
+
+            e2 = await _call()
+            assert e2.code == "invalid-request"
+            assert e2.details == {"status": 400}
+            assert e2.raw is not None
+            assert e2.raw.http_status == 400
+            assert e2.raw.retry_after == "17"
+            assert e2.raw.request_id == "oai-456"
+            assert e2.raw.json["detail"][0]["msg"] == "bad field"
+
+            e3 = await _call()
+            assert e3.code == "invalid-stream"
+            assert e3.details == {"reason": "malformed-json"}
+            assert e3.raw is not None
+            assert e3.raw.http_status == 200
+            assert e3.raw.request_id == "ray-789"
+            assert e3.raw.body == "<html>502</html>"
+            assert e3.raw.json is None
+        finally:
+            await proto.close()
+            http_srv.close()
+            await http_srv.wait_closed()
+
+    asyncio.run(run())

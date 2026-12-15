@@ -84,9 +84,29 @@ export type ModelErrorDetails = {
   reason?: InvalidStreamReason;
 };
 
+/** Bounded, unredacted raw upstream error snapshot attached orthogonally to `ModelError.raw`.
+ *  Passed directly in memory to `modelErrorPolicy` and direct `ModelError` catchers without
+ *  altering persisted `publicDiagnostics(code, details)`. */
+export type UpstreamRawError = {
+  readonly httpStatus?: number;
+  readonly contentType?: string;
+  readonly retryAfter?: string;
+  readonly requestId?: string;
+  readonly body?: string;
+  readonly truncated?: boolean;
+  readonly json?: unknown;
+  readonly cause?: string;
+};
+
 /** Model protocol failure classification; retry policy belongs to runtime/execution. */
 export class ModelError extends Error {
-  constructor(readonly code: string, readonly retryable = false, readonly retryAfterMs = 0, readonly details?: ModelErrorDetails) {
+  constructor(
+    readonly code: string,
+    readonly retryable = false,
+    readonly retryAfterMs = 0,
+    readonly details?: ModelErrorDetails,
+    readonly raw?: UpstreamRawError,
+  ) {
     super(code);
     this.name = 'ModelError';
   }

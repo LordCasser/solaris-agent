@@ -1896,3 +1896,74 @@ func (s *customBlockingStream) Next(ctx context.Context) (wire.ModelEvent, error
 }
 
 func (s *customBlockingStream) Close() error { return nil }
+
+func TestResponsesEncodeToolsExplicitStrictFalse(t *testing.T) {
+	req := wire.ModelRequest{
+		Model:           "gpt-5",
+		MaxOutputTokens: 1024,
+		Messages:        []map[string]any{{"role": "user", "content": "search alerts"}},
+		Tools: []wire.ModelTool{
+			{
+				Name:        "search_tools",
+				Description: "Search or admit deferred tools",
+				Parameters: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string"},
+						"group": map[string]any{"type": "string"},
+						"limit": map[string]any{"type": "integer"},
+						"names": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					},
+				},
+			},
+			{
+				Name:        "triage_alert",
+				Description: "Triage alert with optional note",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"alert_id": map[string]any{"type": "string"},
+						"note":     map[string]any{"type": "string"},
+					},
+					"required": []string{"alert_id"},
+				},
+			},
+		},
+		ResponseFormat: map[string]any{
+			"type": "json_schema",
+			"json_schema": map[string]any{
+				"name": "triage_result",
+				"schema": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"properties":           map[string]any{"ok": map[string]any{"type": "boolean"}},
+					"required":             []string{"ok"},
+				},
+			},
+		},
+	}
+
+	body, err := responses.BuildWireBody(req)
+	if err != nil {
+		t.Fatalf("BuildWireBody failed: %v", err)
+	}
+	tools, ok := body["tools"].([]map[string]any)
+	if !ok || len(tools) != 2 {
+		t.Fatalf("expected 2 encoded responses tools, got %#v", body["tools"])
+	}
+	for _, tool := range tools {
+		if tool["type"] != "function" {
+			t.Fatalf("expected type=function, got %#v", tool["type"])
+		}
+		strict, hasStrict := tool["strict"].(bool)
+		if !hasStrict || strict {
+			t.Fatalf("tool %v MUST explicitly set strict=false on openai-responses, got %#v", tool["name"], tool["strict"])
+		}
+	}
+	textObj, _ := body["text"].(map[string]any)
+	fmtObj, _ := textObj["format"].(map[string]any)
+	if fmtObj["type"] != "json_schema" || fmtObj["strict"] != true {
+		t.Fatalf("expected text.format json_schema to retain strict=true, got %#v", fmtObj)
+	}
+}

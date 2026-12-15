@@ -18,6 +18,16 @@ import type {
 } from '../observation/views.js';
 import { resolveWatchServerOptions, type WatchServerOptions } from '../observation/watch.js';
 import type { InteractionHook } from '../runtime/interaction.js';
+import {
+  DEFAULT_MODEL_ERROR_POLICY,
+  validateModelErrorPolicy,
+  type DefaultModelErrorDecision,
+  type ModelErrorContext,
+  type ModelErrorDecision,
+  type ModelErrorPolicy,
+  type ModelErrorSnapshot,
+  type ResolveModelErrorPolicy,
+} from '../runtime/modelErrorPolicy.js';
 import { convertFace, type McpToolSource } from '../runtime/tools/mcpTool.js';
 import type {
   InspectorToolFactsOptions,
@@ -108,6 +118,8 @@ import {
 import { openPinnedInspectorAsync, scanClosedSessionSummaryAsync } from './sessionReadOnly.js';
 import { executeSurfaceUpdate, SurfaceReadWriteGate } from './surfaceUpdate.js';
 
+export { DEFAULT_MODEL_ERROR_POLICY };
+
 export type {
   BindingFallbackContext,
   BindingFallbackDecision,
@@ -115,6 +127,7 @@ export type {
   BindingFallbackPolicy,
   BindingFallbackReason,
   CreateSessionOptions,
+  DefaultModelErrorDecision,
   ForkSessionOptions,
   InspectorConversationSummary,
   InspectorSessionView,
@@ -124,9 +137,14 @@ export type {
   ListToolsFilter,
   ModelCapabilitySummary,
   ModelDefaultsSnapshot,
+  ModelErrorContext,
+  ModelErrorDecision,
+  ModelErrorPolicy,
+  ModelErrorSnapshot,
   OpenSessionOptions,
   ProfileModelDefaults,
   ResolveBindingFallback,
+  ResolveModelErrorPolicy,
   ResolveSpawn,
   ServerToolView,
   SessionInspector,
@@ -169,6 +187,7 @@ export type AgentServerOptions = {
   readonly topologyPolicy?: TopologyPolicy;
   readonly defaultProfileId?: string;
   readonly bindingFallback?: BindingFallbackPolicy;
+  readonly modelErrorPolicy?: ModelErrorPolicy;
   readonly watch?: WatchServerOptions;
 };
 
@@ -210,6 +229,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     throw new ServiceError('invalid-server-config', 400, { field: 'resolveSpawn' });
   }
   const bindingFallback = validateBindingFallbackPolicy(options.bindingFallback);
+  const modelErrorPolicy = validateModelErrorPolicy(options.modelErrorPolicy);
   const watchDefaults = resolveWatchServerOptions(options.watch);
   if (options.toolGroups !== undefined && !isJsonObject(options.toolGroups)) {
     throw new ServiceError('invalid-tool', 400, { field: 'toolGroups' });
@@ -403,6 +423,7 @@ export async function createAgentServer(options: AgentServerOptions): Promise<Ag
     storage,
     sessionsRoot,
     bindingFallback,
+    modelErrorPolicy,
     watchDefaults,
     serverToken,
     retirementTracker,

@@ -479,6 +479,21 @@ async fn discovery_scopes_before_ranking_and_commits_only_explicit_selections() 
             for id in ["mixed", "invalid"] {
                 assert_eq!(results[id]["error"]["code"], "invalid-arguments");
             }
+            assert_eq!(
+                results["mixed"]["error"]["details"],
+                json!({
+                    "field": "names",
+                    "reason": "mutually-exclusive",
+                    "unexpectedKeys": ["query"]
+                })
+            );
+            assert_eq!(
+                results["invalid"]["error"]["details"],
+                json!({
+                    "field": "names",
+                    "name": "mcp__disabled__open"
+                })
+            );
             assert_eq!(results["skill"]["totalMatched"], 18);
             assert_eq!(results["skill"]["matches"][0]["id"], "notes");
             return Ok(tool_reply(vec![

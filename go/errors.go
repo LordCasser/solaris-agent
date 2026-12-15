@@ -13,12 +13,19 @@ type ServiceError = internalerrors.ServiceError
 // ModelError represents a classified model wire/protocol failure.
 type ModelError = internalerrors.ModelError
 
-// Diagnostic and retry-after upper bounds enforced by PublicDiagnostics and ModelError.
+// UpstreamRawError captures bounded, unstripped raw upstream error evidence attached
+// orthogonally to ModelError.Raw without altering persisted PublicDiagnostics contracts.
+type UpstreamRawError = internalerrors.UpstreamRawError
+
+// Diagnostic, raw error passthrough, and retry-after upper bounds enforced by PublicDiagnostics and ModelError.
 const (
 	MaxDiagnosticElapsedMS  = internalerrors.MaxDiagnosticElapsedMS
 	MaxDiagnosticBytes      = internalerrors.MaxDiagnosticBytes
 	MaxRetryAfterMS         = internalerrors.MaxRetryAfterMS
 	MaxUpstreamMessageBytes = internalerrors.MaxUpstreamMessageBytes
+	MaxRawErrorBodyBytes    = internalerrors.MaxRawErrorBodyBytes
+	MaxRawErrorHeaderBytes  = internalerrors.MaxRawErrorHeaderBytes
+	MaxRawErrorCauseBytes   = internalerrors.MaxRawErrorCauseBytes
 )
 
 // Frozen model error taxonomies and bounded diagnostic attribution tables.

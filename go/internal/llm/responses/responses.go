@@ -260,6 +260,7 @@ func BuildWireBody(req wire.ModelRequest) (map[string]any, error) {
 				"name":        t.Name,
 				"description": t.Description,
 				"parameters":  t.Parameters,
+				"strict":      false,
 			}
 		}
 		body["tools"] = mapped

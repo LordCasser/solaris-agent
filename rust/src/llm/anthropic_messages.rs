@@ -657,7 +657,7 @@ impl AnthropicStreamDecoder {
 impl SseStreamDecoder for AnthropicStreamDecoder {
     fn push(
         &mut self,
-        event: SseEvent,
+        event: &SseEvent,
         out: &mut Vec<Value>,
     ) -> std::result::Result<(), DecoderError> {
         let trimmed = event.data.trim();
@@ -1401,16 +1401,16 @@ mod tests {
             json!({"type": "message_stop"}),
         ];
         for f in frames {
-            dec.push(SseEvent { event: None, data: f.to_string() }, &mut out)
+            dec.push(&SseEvent { event: None, data: f.to_string() }, &mut out)
                 .unwrap();
         }
         // Post-message_stop ping & [DONE] are skipped cleanly!
         dec.push(
-            SseEvent { event: None, data: json!({"type": "ping"}).to_string() },
+            &SseEvent { event: None, data: json!({"type": "ping"}).to_string() },
             &mut out,
         )
         .unwrap();
-        dec.push(SseEvent { event: None, data: "[DONE]".to_owned() }, &mut out)
+        dec.push(&SseEvent { event: None, data: "[DONE]".to_owned() }, &mut out)
             .unwrap();
         assert!(out.iter().all(|e| e["type"] != "result"));
         dec.finish(&mut out).unwrap();
@@ -1441,7 +1441,7 @@ mod tests {
         for i in 0..70 {
             dec_many
                 .push(
-                    SseEvent {
+                    &SseEvent {
                         event: None,
                         data: json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}}).to_string(),
                     },
@@ -1451,7 +1451,7 @@ mod tests {
         }
         dec_many
             .push(
-                SseEvent {
+                &SseEvent {
                     event: None,
                     data: json!({"type": "content_block_start", "index": 70, "content_block": {"type": "tool_use", "id": "ok_1", "name": "f", "input": {}}}).to_string(),
                 },
@@ -1460,7 +1460,7 @@ mod tests {
             .unwrap();
         dec_many
             .push(
-                SseEvent { event: None, data: json!({"type": "message_stop"}).to_string() },
+                &SseEvent { event: None, data: json!({"type": "message_stop"}).to_string() },
                 &mut out_many,
             )
             .unwrap();
@@ -1472,7 +1472,7 @@ mod tests {
         let mut out_bad = Vec::new();
         let err = dec_bad
             .push(
-                SseEvent {
+                &SseEvent {
                     event: None,
                     data: json!({"type": "content_block_delta", "index": 9, "delta": {"type": "text_delta", "text": "x"}}).to_string(),
                 },
@@ -1495,7 +1495,7 @@ mod tests {
             json!({"type": "message_stop"}),
         ] {
             dec_len
-                .push(SseEvent { event: None, data: f.to_string() }, &mut out_len)
+                .push(&SseEvent { event: None, data: f.to_string() }, &mut out_len)
                 .unwrap();
         }
         dec_len.finish(&mut out_len).unwrap();
@@ -1510,12 +1510,12 @@ mod tests {
             json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "dup", "name": "b", "input": {}}}),
         ] {
             dec_dup
-                .push(SseEvent { event: None, data: f.to_string() }, &mut out_dup)
+                .push(&SseEvent { event: None, data: f.to_string() }, &mut out_dup)
                 .unwrap();
         }
         let err = dec_dup
             .push(
-                SseEvent { event: None, data: json!({"type": "message_stop"}).to_string() },
+                &SseEvent { event: None, data: json!({"type": "message_stop"}).to_string() },
                 &mut out_dup,
             )
             .unwrap_err();
@@ -1550,7 +1550,7 @@ mod tests {
             let mut d = AnthropicStreamDecoder::new(1024 * 1024, false);
             let mut o = Vec::new();
             d.push(
-                SseEvent {
+                &SseEvent {
                     event: None,
                     data: json!({"type": "content_block_start", "index": 0, "content_block": start_block}).to_string(),
                 },
@@ -1559,7 +1559,7 @@ mod tests {
             .unwrap();
             let err = d
                 .push(
-                    SseEvent {
+                    &SseEvent {
                         event: None,
                         data: json!({"type": "content_block_delta", "index": 0, "delta": delta_obj}).to_string(),
                     },

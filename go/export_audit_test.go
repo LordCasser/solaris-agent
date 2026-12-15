@@ -426,6 +426,14 @@ func TestRootPackageConstantsAndFactories(t *testing.T) {
 	if solarisagent.MaxUpstreamMessageBytes != 4096 {
 		t.Fatalf("MaxUpstreamMessageBytes = %d, want 4096", solarisagent.MaxUpstreamMessageBytes)
 	}
+	if solarisagent.MaxRawErrorBodyBytes != 65_536 ||
+		solarisagent.MaxRawErrorHeaderBytes != 256 ||
+		solarisagent.MaxRawErrorCauseBytes != 4096 {
+		t.Fatalf("unexpected raw error bounds: body=%d header=%d cause=%d",
+			solarisagent.MaxRawErrorBodyBytes,
+			solarisagent.MaxRawErrorHeaderBytes,
+			solarisagent.MaxRawErrorCauseBytes)
+	}
 	if len(solarisagent.ReasoningEfforts) != 7 {
 		t.Fatalf("ReasoningEfforts len = %d, want 7", len(solarisagent.ReasoningEfforts))
 	}
@@ -493,6 +501,41 @@ func TestRootPackageConstantsAndFactories(t *testing.T) {
 	var _ solarisagent.Protocol = dp
 	if dp.ProxyConfig().Mode != solarisagent.ProxyNone {
 		t.Fatalf("NewDefaultProtocol proxy mode = %q, want %q", dp.ProxyConfig().Mode, solarisagent.ProxyNone)
+	}
+
+	// Verify UpstreamRawError and ModelErrorPolicy public aliases, constants, and constructors.
+	rawSt := 502
+	meWithRaw := solarisagent.NewModelError("transport", true, "bad gateway", nil).WithRaw(&solarisagent.UpstreamRawError{
+		HTTPStatus:  &rawSt,
+		ContentType: "text/html",
+		Body:        "<html>502</html>",
+	})
+	if meWithRaw.Raw == nil || meWithRaw.Raw.HTTPStatus == nil || *meWithRaw.Raw.HTTPStatus != 502 {
+		t.Fatalf("ModelError.WithRaw failed: %+v", meWithRaw.Raw)
+	}
+	if defPol := solarisagent.DefaultModelErrorPolicy(); defPol.Mode != solarisagent.ModelErrorPolicyModeDefault || !defPol.IsDefault() {
+		t.Fatalf("DefaultModelErrorPolicy = %+v", defPol)
+	}
+	if custPol := solarisagent.CustomModelErrorPolicy(func(solarisagent.ModelErrorContext) (solarisagent.ModelErrorDecision, error) {
+		return solarisagent.DefaultErrorDecision(), nil
+	}); custPol.Mode != solarisagent.ModelErrorPolicyModeCustom || custPol.IsDefault() {
+		t.Fatalf("CustomModelErrorPolicy = %+v", custPol)
+	}
+	if solarisagent.DefaultErrorDecision().Action != solarisagent.ModelErrorActionDefault ||
+		solarisagent.RetryErrorDecision().Action != solarisagent.ModelErrorActionRetry ||
+		solarisagent.CompactAndRetryErrorDecision().Action != solarisagent.ModelErrorActionCompactAndRetry ||
+		solarisagent.FailErrorDecision().Action != solarisagent.ModelErrorActionFail {
+		t.Fatal("unexpected ModelErrorDecision constructor actions")
+	}
+	if solarisagent.ModelErrorPurposeTurn != "turn" ||
+		solarisagent.ModelErrorPurposeSideband != "sideband" ||
+		solarisagent.ModelErrorPurposeProbe != "probe" ||
+		solarisagent.ModelErrorPurposeCompaction != "compaction" ||
+		solarisagent.ModelErrorPurposeRecall != "recall" ||
+		solarisagent.ModelProtocolChatCompletions != "chat-completions" ||
+		solarisagent.ModelProtocolOpenAIResponses != "openai-responses" ||
+		solarisagent.ModelProtocolAnthropicMessages != "anthropic-messages" {
+		t.Fatal("unexpected ModelErrorPurpose or ModelProtocol constant values")
 	}
 
 	// Verify UseClock restore hook.

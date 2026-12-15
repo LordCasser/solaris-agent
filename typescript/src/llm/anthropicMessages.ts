@@ -536,7 +536,7 @@ export class AnthropicStreamDecoder implements StreamDecoder {
     if (this.stopped) throw invalidStreamError('unexpected-post-terminal-output');
 
     const errFrame = detectStreamErrorFrame(raw, eventType === 'error');
-    if (errFrame !== undefined) throw new DecoderStreamError(errFrame);
+    if (errFrame !== undefined) throw new DecoderStreamError(errFrame, raw);
 
     if (eventType === 'message_start') {
       if (raw.message === undefined || raw.message === null) return;

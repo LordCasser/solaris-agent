@@ -72,22 +72,40 @@ fn receipt(tools: &[&ToolDefinition], total: usize, admitted: &[&str]) -> Value 
 }
 
 pub(crate) fn search_tools(pool: &[ToolDefinition], args: &Value) -> Result<Value> {
-    let invalid = || Error::new("invalid-arguments", 400);
-    let obj = args.as_object().ok_or_else(invalid)?;
+    let invalid_field = |field: &str| {
+        Error::new("invalid-arguments", 400).with_details(json!({ "field": field }))
+    };
+    let obj = args.as_object().ok_or_else(|| invalid_field("query"))?;
     if let Some(names) = obj.get("names") {
-        let names = names.as_array().ok_or_else(invalid)?;
-        if obj.len() != 1 || !(1..=20).contains(&names.len()) {
-            return Err(invalid());
+        let mut unexpected: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "names")
+            .collect();
+        if !unexpected.is_empty() {
+            unexpected.sort_unstable();
+            return Err(Error::new("invalid-arguments", 400).with_details(json!({
+                "field": "names",
+                "reason": "mutually-exclusive",
+                "unexpectedKeys": unexpected,
+            })));
+        }
+        let names = names.as_array().ok_or_else(|| invalid_field("names"))?;
+        if !(1..=20).contains(&names.len()) {
+            return Err(invalid_field("names"));
         }
         let mut selected = Vec::new();
         let mut admitted = Vec::new();
         for value in names {
-            let name = value.as_str().ok_or_else(invalid)?;
+            let name = value
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| invalid_field("names"))?;
             if !admitted.contains(&name) {
-                let tool = pool
-                    .iter()
-                    .find(|tool| tool.name == name)
-                    .ok_or_else(invalid)?;
+                let tool = pool.iter().find(|tool| tool.name == name).ok_or_else(|| {
+                    Error::new("invalid-arguments", 400)
+                        .with_details(json!({ "field": "names", "name": name }))
+                })?;
                 selected.push(tool);
                 admitted.push(name);
             }
@@ -95,23 +113,29 @@ pub(crate) fn search_tools(pool: &[ToolDefinition], args: &Value) -> Result<Valu
         return Ok(receipt(&selected, selected.len(), &admitted));
     }
 
-    if obj
+    let mut unexpected: Vec<&str> = obj
         .keys()
-        .any(|k| !matches!(k.as_str(), "query" | "group" | "limit"))
-    {
-        return Err(invalid());
+        .map(String::as_str)
+        .filter(|k| !matches!(*k, "query" | "group" | "limit"))
+        .collect();
+    if !unexpected.is_empty() {
+        unexpected.sort_unstable();
+        return Err(Error::new("invalid-arguments", 400).with_details(json!({
+            "reason": "unexpected-keys",
+            "unexpectedKeys": unexpected,
+        })));
     }
     let query = args["query"]
         .as_str()
         .map(str::trim)
         .filter(|q| !q.is_empty())
-        .ok_or_else(invalid)?;
+        .ok_or_else(|| invalid_field("query"))?;
     let group = obj
         .get("group")
         .map(|v| {
             v.as_str()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(invalid)
+                .ok_or_else(|| invalid_field("group"))
         })
         .transpose()?;
     let limit = match obj.get("limit") {
@@ -119,7 +143,7 @@ pub(crate) fn search_tools(pool: &[ToolDefinition], args: &Value) -> Result<Valu
         Some(n) => n
             .as_u64()
             .filter(|n| (1..=20).contains(n))
-            .ok_or_else(invalid)? as usize,
+            .ok_or_else(|| invalid_field("limit"))? as usize,
     };
     let candidates = pool
         .iter()
@@ -212,5 +236,29 @@ mod tests {
                 "invalid-arguments"
             );
         }
+        let mixed_err =
+            search_tools(&pool, &json!({"names":["a_file"],"query":"x","limit":1})).unwrap_err();
+        assert_eq!(mixed_err.code, "invalid-arguments");
+        assert_eq!(
+            mixed_err.details,
+            Some(json!({
+                "field": "names",
+                "reason": "mutually-exclusive",
+                "unexpectedKeys": ["limit", "query"],
+            }))
+        );
+        let extra_err = search_tools(&pool, &json!({"query":"*","extra":true})).unwrap_err();
+        assert_eq!(
+            extra_err.details,
+            Some(json!({
+                "reason": "unexpected-keys",
+                "unexpectedKeys": ["extra"],
+            }))
+        );
+        let missing_err = search_tools(&pool, &json!({"names":["a_file","missing"]})).unwrap_err();
+        assert_eq!(
+            missing_err.details,
+            Some(json!({ "field": "names", "name": "missing" }))
+        );
     }
 }

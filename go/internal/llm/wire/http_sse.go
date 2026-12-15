@@ -266,7 +266,9 @@ func OpenSSEResponse(
 		if timer.TimedOut() || stderrors.Is(context.Cause(reqCtx), errInternalIdleTimeout) {
 			return nil, StreamIdleTimeoutError(req.StreamIdleTimeoutMS, started)
 		}
-		return nil, AttachTransportError("send-exception", started, nil, nil)
+		return nil, AttachTransportError("send-exception", started, nil, nil).WithRaw(&errors.UpstreamRawError{
+			Cause: scrubAndBoundCause(doErr),
+		})
 	}
 
 	status := resp.StatusCode
@@ -275,9 +277,11 @@ func OpenSSEResponse(
 		defer resp.Body.Close()
 		defer cancelReq(nil)
 
-		// Direct HTTP forward proxy 407 fast-return: non-retryable `invalid-request`, zero details.
+		// Direct HTTP forward proxy 407 fast-return: non-retryable `invalid-request`, zero body read, zero details.
 		if status == 407 {
-			return nil, errors.NewModel("invalid-request", false, "", nil)
+			return nil, errors.NewModel("invalid-request", false, "", nil).WithRaw(&errors.UpstreamRawError{
+				HTTPStatus: intPtr(407),
+			})
 		}
 		var retryAfterMS *uint64
 		if status == 429 || status == 503 || status == 529 {
@@ -346,6 +350,7 @@ func OpenSSEResponse(
 			}
 			failure.Details = errors.PublicDiagnostics("invalid-request", details)
 		}
+		failure.WithRaw(buildHTTPRawError(status, resp.Header, bodyBuf, len(bodyBuf) > NonOKErrorBodyLimit, readErr))
 		return nil, failure
 	}
 
@@ -369,10 +374,18 @@ func OpenSSEResponse(
 				return nil, StreamIdleTimeoutError(req.StreamIdleTimeoutMS, started)
 			}
 			n := uint64(len(sample))
-			return nil, AttachTransportError("stream-read-exception", started, &n, nil)
+			return nil, AttachTransportError("stream-read-exception", started, &n, nil).WithRaw(&errors.UpstreamRawError{
+				HTTPStatus:  intPtr(status),
+				ContentType: extractContentType(resp.Header),
+				RetryAfter:  extractRetryAfter(resp.Header),
+				RequestID:   extractRequestID(resp.Header),
+				Cause:       scrubAndBoundCause(readErr),
+			})
 		}
 		truncated := len(sample) > NonSSELimit
-		return nil, ClassifyNonSSEError(status, sample, truncated, started, uint64(len(sample)))
+		failure := ClassifyNonSSEError(status, sample, truncated, started, uint64(len(sample)))
+		enrichNonSSERawError(failure, resp.Header)
+		return nil, failure
 	}
 
 	timer.Stop()
@@ -561,7 +574,16 @@ func (s *sseModelStream) Next(ctx context.Context) (ModelEvent, error) {
 				termErr = StreamIdleTimeoutError(s.idleTimeoutMS, s.started)
 			} else {
 				tb := s.parser.TotalBytes()
-				termErr = AttachTransportError("stream-read-exception", s.started, &tb, nil)
+				var header http.Header
+				if s.resp != nil {
+					header = s.resp.Header
+				}
+				termErr = AttachTransportError("stream-read-exception", s.started, &tb, nil).WithRaw(&errors.UpstreamRawError{
+					HTTPStatus:  intPtr(sseHTTPStatus(s.resp)),
+					ContentType: extractContentType(header),
+					RequestID:   extractRequestID(header),
+					Cause:       scrubAndBoundCause(readErr),
+				})
 			}
 			s.pendingErr = termErr
 			_ = s.Close()
@@ -577,7 +599,9 @@ func (s *sseModelStream) feedChunk(chunk []byte) error {
 	}
 	for _, sseEv := range sseEvents {
 		if derr := s.decoder.Push(sseEv, &s.queue); derr != nil {
-			return translateDecoderError(derr, s.started, s.parser.TotalBytes())
+			translated := translateDecoderError(derr, s.started, s.parser.TotalBytes())
+			enrichSSEModelError(translated, s.resp, sseEv.Data, true, derr.Raw)
+			return translated
 		}
 	}
 	return nil
@@ -590,28 +614,44 @@ func (s *sseModelStream) finishStream() error {
 	}
 	if fin.TruncatedTail {
 		tb := s.parser.TotalBytes()
-		return IncompleteStreamError(s.started, &tb)
+		inc := IncompleteStreamError(s.started, &tb)
+		enrichSSEModelError(inc, s.resp, "", false, nil)
+		return inc
 	}
 	if fin.TrailingEvent != nil {
 		if derr := s.decoder.Push(*fin.TrailingEvent, &s.queue); derr != nil {
-			return translateDecoderError(derr, s.started, s.parser.TotalBytes())
+			translated := translateDecoderError(derr, s.started, s.parser.TotalBytes())
+			enrichSSEModelError(translated, s.resp, fin.TrailingEvent.Data, true, derr.Raw)
+			return translated
 		}
 	}
 	if derr := s.decoder.Finish(&s.queue); derr != nil {
-		return translateDecoderError(derr, s.started, s.parser.TotalBytes())
+		translated := translateDecoderError(derr, s.started, s.parser.TotalBytes())
+		enrichSSEModelError(translated, s.resp, "", false, derr.Raw)
+		return translated
 	}
 	return nil
 }
 
 func (s *sseModelStream) translateSSEError(err error) error {
+	var header http.Header
+	if s.resp != nil {
+		header = s.resp.Header
+	}
+	raw := &errors.UpstreamRawError{
+		HTTPStatus:  intPtr(sseHTTPStatus(s.resp)),
+		ContentType: extractContentType(header),
+		RequestID:   extractRequestID(header),
+		Cause:       scrubAndBoundCause(err),
+	}
 	switch {
 	case stderrors.Is(err, ErrSSEInvalidUTF8):
 		tb := s.parser.TotalBytes()
-		return AttachTransportError("stream-read-exception", s.started, &tb, nil)
+		return AttachTransportError("stream-read-exception", s.started, &tb, nil).WithRaw(raw)
 	case stderrors.Is(err, ErrSSEStreamTooLarge), stderrors.Is(err, ErrSSEFrameTooLarge):
-		return errors.NewModel("model-stream-too-large", false, "", nil)
+		return errors.NewModel("model-stream-too-large", false, "", nil).WithRaw(raw)
 	default:
 		tb := s.parser.TotalBytes()
-		return AttachTransportError("stream-read-exception", s.started, &tb, nil)
+		return AttachTransportError("stream-read-exception", s.started, &tb, nil).WithRaw(raw)
 	}
 }

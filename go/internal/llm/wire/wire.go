@@ -288,15 +288,32 @@ func UniqueWireModel(provider map[string]any, wireModel string) (map[string]any,
 // ParseJSONObjectFrame parses an SSE event data payload strictly as a finite RFC 8259 JSON object.
 func ParseJSONObjectFrame(data string) (map[string]any, error) {
 	if !utf8.ValidString(data) {
-		return nil, errors.InvalidStreamError("malformed-json")
+		body, trunc := boundRawBodyString(data, errors.MaxRawErrorBodyBytes)
+		return nil, errors.InvalidStreamError("malformed-json").WithRaw(&errors.UpstreamRawError{
+			Body:      body,
+			Truncated: trunc,
+		})
 	}
 	parsed, err := util.DecodeStrictJSON([]byte(data))
 	if err != nil || !hasOnlyFiniteJSONNumbers(parsed) {
-		return nil, errors.InvalidStreamError("malformed-json")
+		body, trunc := boundRawBodyString(data, errors.MaxRawErrorBodyBytes)
+		return nil, errors.InvalidStreamError("malformed-json").WithRaw(&errors.UpstreamRawError{
+			Body:      body,
+			Truncated: trunc,
+		})
 	}
 	obj, ok := parsed.(map[string]any)
 	if !ok || obj == nil {
-		return nil, errors.InvalidStreamError("non-object-frame")
+		body, trunc := boundRawBodyString(data, errors.MaxRawErrorBodyBytes)
+		var rawJSON any
+		if !trunc {
+			rawJSON = parsed
+		}
+		return nil, errors.InvalidStreamError("non-object-frame").WithRaw(&errors.UpstreamRawError{
+			Body:      body,
+			Truncated: trunc,
+			JSON:      rawJSON,
+		})
 	}
 	return obj, nil
 }
@@ -639,6 +656,22 @@ func classifyNonSSEErrorObject(status int, errObj map[string]any, isFlatEnvelope
 	return modelErrorWithDetails(failure.Code, failure.Retryable, nil, upstream)
 }
 
+func hasExactStructuredToken(errObj map[string]any, isFlatEnvelope bool, target string) bool {
+	if errObj == nil {
+		return false
+	}
+	typeCandidate := projection.StringField(errObj, "type")
+	if isFlatEnvelope && typeCandidate == "error" {
+		typeCandidate = ""
+	}
+	candidates := [3]string{
+		projection.StringField(errObj, "code"),
+		projection.StringField(errObj, "error_type"),
+		typeCandidate,
+	}
+	return slices.Contains(candidates[:], target)
+}
+
 func classifyStreamErrorObject(errObj map[string]any, isFlatEnvelope bool, started time.Time, countedBytes uint64) *errors.ModelError {
 	upstream := extractUpstream(errObj, isFlatEnvelope)
 	code, retryable, exactOK := lookupTokenClass(errObj, isFlatEnvelope)
@@ -659,6 +692,9 @@ func classifyStreamErrorObject(errObj map[string]any, isFlatEnvelope bool, start
 			}
 			return modelErrorWithDetails(failure.Code, failure.Retryable, &embedded, upstream)
 		}
+		if hasExactStructuredToken(errObj, isFlatEnvelope, "provider_protocol_error") {
+			return attachTransportError("sse-error-token", started, &countedBytes, nil, upstream)
+		}
 		code = "model-error"
 		retryable = false
 	}
@@ -667,16 +703,32 @@ func classifyStreamErrorObject(errObj map[string]any, isFlatEnvelope bool, start
 
 // ClassifySSEErrorFrame classifies a full SSE JSON error frame using unified envelope extraction.
 func ClassifySSEErrorFrame(raw map[string]any, started time.Time, countedBytes uint64) *errors.ModelError {
+	var failure *errors.ModelError
 	if errObj, isFlat, ok := ExtractErrorObject(raw, false); ok {
-		return classifyStreamErrorObject(errObj, isFlat, started, countedBytes)
+		failure = classifyStreamErrorObject(errObj, isFlat, started, countedBytes)
+	} else if raw != nil {
+		if v, exists := raw["error"]; exists && truthyJSON(v) {
+			failure = errors.NewModel("model-error", false, "", nil)
+		} else {
+			failure = classifyStreamErrorObject(raw, true, started, countedBytes)
+		}
+	} else {
+		failure = errors.NewModel("model-error", false, "", nil)
 	}
 	if raw != nil {
-		if v, exists := raw["error"]; exists && truthyJSON(v) {
-			return errors.NewModel("model-error", false, "", nil)
+		if encoded, err := util.MarshalNoEscape(raw); err == nil {
+			if len(encoded) <= errors.MaxRawErrorBodyBytes {
+				failure.WithRaw(&errors.UpstreamRawError{JSON: raw})
+			} else {
+				body, trunc := boundRawBodyBytes(encoded, errors.MaxRawErrorBodyBytes, false)
+				failure.WithRaw(&errors.UpstreamRawError{
+					Body:      body,
+					Truncated: trunc,
+				})
+			}
 		}
-		return classifyStreamErrorObject(raw, true, started, countedBytes)
 	}
-	return errors.NewModel("model-error", false, "", nil)
+	return failure
 }
 
 func boundedText(sample []byte, limit int, truncated bool) (string, bool) {
@@ -733,12 +785,23 @@ func ClassifyNonSSEError(status int, sample []byte, truncated bool, started time
 			parsed = obj
 		}
 	}
+	var failure *errors.ModelError
 	if parsed != nil {
 		if errObj, isFlat, ok := ExtractErrorObject(parsed, false); ok {
-			return classifyNonSSEErrorObject(status, errObj, isFlat, started, countedBytes)
+			failure = classifyNonSSEErrorObject(status, errObj, isFlat, started, countedBytes)
 		}
 	}
-	return invalidStreamSeen(status, parsed)
+	if failure == nil {
+		failure = invalidStreamSeen(status, parsed)
+	}
+	rawBody, isTrunc := boundRawBodyBytes(sample, errors.MaxRawErrorBodyBytes, truncated)
+	failure.WithRaw(&errors.UpstreamRawError{
+		HTTPStatus: intPtr(status),
+		Body:       rawBody,
+		Truncated:  isTrunc,
+		JSON:       decodeRawJSON(rawBody, isTrunc),
+	})
+	return failure
 }
 
 func hasASCIIFoldPrefix(s, lowerPrefix string) bool {

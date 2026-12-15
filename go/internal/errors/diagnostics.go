@@ -20,6 +20,12 @@ const (
 	MaxRetryAfterMS uint64 = 300_000
 	// MaxUpstreamMessageBytes caps trimmed upstream error messages in bounded diagnostics (4 KiB).
 	MaxUpstreamMessageBytes = 4096
+	// MaxRawErrorBodyBytes caps raw upstream error response or SSE frame body bytes on UpstreamRawError (64 KiB).
+	MaxRawErrorBodyBytes = 65_536
+	// MaxRawErrorHeaderBytes caps bounded upstream response header values on UpstreamRawError (256 B).
+	MaxRawErrorHeaderBytes = 256
+	// MaxRawErrorCauseBytes caps underlying transport/stream error cause text on UpstreamRawError (4 KiB).
+	MaxRawErrorCauseBytes = 4096
 
 	maxSafeDiagnosticInt uint64 = 9_007_199_254_740_991 // 2^53 - 1
 )

@@ -103,6 +103,10 @@ import {
   type InteractionChannel,
   type InteractionHook,
 } from '../runtime/interaction.js';
+import {
+  DEFAULT_MODEL_ERROR_POLICY,
+  type ModelErrorPolicy,
+} from '../runtime/modelErrorPolicy.js';
 import { BackgroundTasks } from '../runtime/scheduler/background.js';
 import {
   runConversationProbe,
@@ -284,6 +288,7 @@ export type SessionRuntimeDeps = {
   readonly journal: Journal;
   readonly getSurface: () => HostSurfaceSnapshot;
   readonly bindingFallback?: BindingFallbackPolicy;
+  readonly modelErrorPolicy?: ModelErrorPolicy;
   readonly serverToken: object;
   readonly retirementTracker: ToolRetirementTracker;
   readonly protocol: ProviderProtocol;
@@ -1493,6 +1498,10 @@ export class Session {
     return this.deps.bindingFallback ?? DEFAULT_BINDING_FALLBACK;
   }
 
+  private modelErrorPolicy(): ModelErrorPolicy {
+    return this.deps.modelErrorPolicy ?? DEFAULT_MODEL_ERROR_POLICY;
+  }
+
   private timelineContext(): SessionTimelineContext {
     return {
       sessionId: this.sessionId,
@@ -1620,6 +1629,7 @@ export class Session {
       firstCommitSeq: id => this.journal.firstCommitSeq(id),
       getSurface: () => this.deps.getSurface(),
       bindingFallback: this.bindingFallbackPolicy(),
+      modelErrorPolicy: this.modelErrorPolicy(),
       getOverrides: () => this.currentOverridesPair(),
       isCompatible: () => this.implementationStatus()?.compatible ?? true,
       acquireToolLease: def => this.deps.retirementTracker.acquire(def),
@@ -1887,6 +1897,7 @@ export class Session {
       {
         sessionId: this.sessionId,
         bindingFallback: this.bindingFallbackPolicy(),
+        modelErrorPolicy: this.modelErrorPolicy(),
         protocol: this.deps.protocol,
         sessionSignal: this.sessionAbort.signal,
         artifactsDir: this.artifactsDir,
@@ -1895,6 +1906,7 @@ export class Session {
         drivers: this.drivers,
         inFlightSidebands: this.inFlightSidebands,
         isClosing: cid => this.isClosing(cid),
+        isSessionClosed: () => this.closed,
         getSurface: () => this.deps.getSurface(),
         resolveCredential: ref => this.deps.resolveCredential(ref),
         ensureDriver: cid => this.ensureDriver(cid),

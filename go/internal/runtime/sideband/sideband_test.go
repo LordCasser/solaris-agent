@@ -21,6 +21,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/errors"
 	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
 	"github.com/LordCasser/solaris-agent/go/internal/storage"
@@ -166,18 +167,19 @@ func makeProvider(id string, models ...map[string]any) map[string]any {
 }
 
 type harnessOpts struct {
-	models        []map[string]any
-	profileOpts   *definitions.ProfileOptions
-	tools         []*definitions.ToolDefinition
-	policy        surface.BindingFallbackPolicy
-	protocol      wire.Protocol
-	resolveCred   func(ctx context.Context, ref string) (string, error)
-	convLifecycle records.ConversationLifecycle
-	convModel     string
-	convEffort    *string
-	convToolPool  map[string]any
-	convStaged    []any
-	seedMessages  []map[string]any
+	models           []map[string]any
+	profileOpts      *definitions.ProfileOptions
+	tools            []*definitions.ToolDefinition
+	policy           surface.BindingFallbackPolicy
+	modelErrorPolicy errorpolicy.ModelErrorPolicy
+	protocol         wire.Protocol
+	resolveCred      func(ctx context.Context, ref string) (string, error)
+	convLifecycle    records.ConversationLifecycle
+	convModel        string
+	convEffort       *string
+	convToolPool     map[string]any
+	convStaged       []any
+	seedMessages     []map[string]any
 }
 
 func buildTestHarness(t *testing.T, opts harnessOpts) (*host.SessionCore, *recordingWatchSink, *scriptedProtocol) {
@@ -277,6 +279,7 @@ func buildTestHarness(t *testing.T, opts harnessOpts) (*host.SessionCore, *recor
 		Journal:           j,
 		Surface:           snap,
 		BindingFallback:   policy,
+		ModelErrorPolicy:  opts.modelErrorPolicy,
 		Protocol:          wireProto,
 		ResolveCredential: resolveCred,
 		WatchSink:         sink,
@@ -2792,6 +2795,223 @@ func TestB_P1_31_SidebandUnlockedImageHydration(t *testing.T) {
 			return nil
 		}); err != nil {
 			t.Fatalf("inspect after hydration failure: %v", err)
+		}
+	})
+}
+
+func TestV140_P1_4_ConversationCloseGuardSkipsModelErrorPolicy(t *testing.T) {
+	retryProfile := func() *definitions.ProfileOptions {
+		return &definitions.ProfileOptions{
+			ID:           "default",
+			Instructions: "You are a helpful assistant.",
+			Models: definitions.ProfileModelsOptions{
+				Default: "p/m1",
+				Allowed: []string{"p/m1"},
+			},
+			Limits: definitions.ProfileLimits{
+				ModelRetry: &definitions.ModelRetryOptions{
+					MaxAttempts:    u32ptr(3),
+					InitialDelayMS: u64ptr(5),
+					MaxDelayMS:     u64ptr(20),
+				},
+			},
+		}
+	}
+
+	t.Run("MidSidebandCloseBarrierSkipsPolicy", func(t *testing.T) {
+		var (
+			core           *host.SessionCore
+			releaseBarrier func()
+			policyCalls    atomic.Int32
+			streamCalls    atomic.Int32
+		)
+		defer func() {
+			if releaseBarrier != nil {
+				releaseBarrier()
+			}
+		}()
+
+		proto := &scriptedProtocol{
+			handler: func(_ context.Context, _ int, _ wire.ModelRequest) (wire.ModelStream, error) {
+				streamCalls.Add(1)
+				// Initially-open conversation starts closing mid-sideband BEFORE model error returns!
+				releaseBarrier = core.EnterCloseBarrier([]string{"main"})
+				return nil, errors.NewModel("transport", true, "mid-close flap", nil)
+			},
+		}
+		pol := errorpolicy.CustomModelErrorPolicy(func(errorpolicy.ModelErrorContext) (errorpolicy.ModelErrorDecision, error) {
+			policyCalls.Add(1)
+			return errorpolicy.RetryErrorDecision().WithDelayMS(1), nil
+		})
+
+		core, _, _ = buildTestHarness(t, harnessOpts{
+			profileOpts:      retryProfile(),
+			modelErrorPolicy: pol,
+			protocol:         proto,
+		})
+
+		_, err := RunSideband(t.Context(), core, SidebandOptions{
+			ConversationID: "main",
+			Prompt:         "open-then-closing sideband",
+		})
+		if !errors.IsCode(err, "transport") {
+			t.Fatalf("expected original transport error, got %v", err)
+		}
+		if policyCalls.Load() != 0 {
+			t.Fatalf("ModelErrorPolicy MUST NOT be invoked when initially-open conversation enters close barrier mid-sideband (got %d calls)", policyCalls.Load())
+		}
+		if streamCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 model attempt (no retry after close barrier), got %d", streamCalls.Load())
+		}
+		if err := core.WithState(t.Context(), func(st *host.SessionState) error {
+			for k := range st.Journal.WorkingSet() {
+				if strings.HasPrefix(k, records.SidebandPrefix) {
+					t.Fatalf("expected zero running sideband residue, found %q", k)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("inspect state: %v", err)
+		}
+	})
+
+	t.Run("MidProbeCloseBarrierSkipsPolicy", func(t *testing.T) {
+		var (
+			core           *host.SessionCore
+			releaseBarrier func()
+			policyCalls    atomic.Int32
+			streamCalls    atomic.Int32
+		)
+		defer func() {
+			if releaseBarrier != nil {
+				releaseBarrier()
+			}
+		}()
+
+		proto := &scriptedProtocol{
+			handler: func(_ context.Context, _ int, _ wire.ModelRequest) (wire.ModelStream, error) {
+				streamCalls.Add(1)
+				// Initially-open conversation enters close barrier mid-probe!
+				releaseBarrier = core.EnterCloseBarrier([]string{"main"})
+				return nil, errors.NewModel("transport", true, "mid-probe-close flap", nil)
+			},
+		}
+		pol := errorpolicy.CustomModelErrorPolicy(func(errorpolicy.ModelErrorContext) (errorpolicy.ModelErrorDecision, error) {
+			policyCalls.Add(1)
+			return errorpolicy.RetryErrorDecision().WithDelayMS(1), nil
+		})
+
+		core, _, _ = buildTestHarness(t, harnessOpts{
+			profileOpts:      retryProfile(),
+			modelErrorPolicy: pol,
+			protocol:         proto,
+		})
+
+		_, err := RunProbe(t.Context(), core, "main", ProbeOptions{
+			Prompt: "open-then-closing probe",
+		})
+		if !errors.IsCode(err, "transport") {
+			t.Fatalf("expected original transport error, got %v", err)
+		}
+		if policyCalls.Load() != 0 {
+			t.Fatalf("ModelErrorPolicy MUST NOT be invoked when initially-open conversation enters close barrier mid-probe (got %d calls)", policyCalls.Load())
+		}
+		if streamCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 model attempt, got %d", streamCalls.Load())
+		}
+	})
+
+	t.Run("MidSidebandPermanentCloseSkipsPolicy", func(t *testing.T) {
+		var (
+			core        *host.SessionCore
+			policyCalls atomic.Int32
+			streamCalls atomic.Int32
+		)
+		proto := &scriptedProtocol{
+			handler: func(ctx context.Context, _ int, _ wire.ModelRequest) (wire.ModelStream, error) {
+				streamCalls.Add(1)
+				// Permanently transition conversation:main lifecycle to "closed" mid-attempt!
+				if err := core.WithState(ctx, func(st *host.SessionState) error {
+					conv := util.DeepCloneJSON(st.GetConversation("main")).(map[string]any)
+					conv["lifecycle"] = string(records.LifecycleClosed)
+					_, cErr := core.CommitAccountingChangesLocked(st, []storage.Change{
+						{ID: records.ConversationKey("main"), Value: conv},
+					})
+					return cErr
+				}); err != nil {
+					t.Errorf("close conversation mid-attempt: %v", err)
+				}
+				return nil, errors.NewModel("rate-limit", true, "429 during close", nil)
+			},
+		}
+		pol := errorpolicy.CustomModelErrorPolicy(func(errorpolicy.ModelErrorContext) (errorpolicy.ModelErrorDecision, error) {
+			policyCalls.Add(1)
+			return errorpolicy.RetryErrorDecision().WithDelayMS(1), nil
+		})
+
+		core, _, _ = buildTestHarness(t, harnessOpts{
+			profileOpts:      retryProfile(),
+			modelErrorPolicy: pol,
+			protocol:         proto,
+		})
+
+		_, err := RunSideband(t.Context(), core, SidebandOptions{
+			ConversationID: "main",
+			Prompt:         "open-then-closed sideband",
+		})
+		if !errors.IsCode(err, "rate-limit") {
+			t.Fatalf("expected original rate-limit error, got %v", err)
+		}
+		if policyCalls.Load() != 0 {
+			t.Fatalf("ModelErrorPolicy MUST NOT be invoked when initially-open conversation closed mid-sideband (got %d calls)", policyCalls.Load())
+		}
+		if streamCalls.Load() != 1 {
+			t.Fatalf("expected exactly 1 model attempt, got %d", streamCalls.Load())
+		}
+	})
+
+	t.Run("AlreadyClosedConversationProbeStillInvokesPolicyAndRetries", func(t *testing.T) {
+		var (
+			policyCalls atomic.Int32
+			streamCalls atomic.Int32
+			sawProtocol errorpolicy.ModelProtocol
+		)
+		proto := &scriptedProtocol{
+			handler: func(_ context.Context, callIdx int, _ wire.ModelRequest) (wire.ModelStream, error) {
+				streamCalls.Add(1)
+				if callIdx == 0 {
+					return nil, errors.NewModel("transport", true, "transient on closed probe", nil)
+				}
+				return simpleDoneStream("probe-on-closed-recovered", 10, 5), nil
+			},
+		}
+		pol := errorpolicy.CustomModelErrorPolicy(func(mctx errorpolicy.ModelErrorContext) (errorpolicy.ModelErrorDecision, error) {
+			policyCalls.Add(1)
+			sawProtocol = mctx.Protocol
+			return errorpolicy.RetryErrorDecision().WithDelayMS(1), nil
+		})
+
+		core, _, _ := buildTestHarness(t, harnessOpts{
+			profileOpts:      retryProfile(),
+			modelErrorPolicy: pol,
+			protocol:         proto,
+			convLifecycle:    records.LifecycleClosed,
+		})
+
+		res, err := RunProbe(t.Context(), core, "main", ProbeOptions{
+			Prompt: "probe already-closed conversation",
+		})
+		if err != nil {
+			t.Fatalf("expected read-only probe on already-closed conversation to recover via policy, got %v", err)
+		}
+		if res.Output.Text != "probe-on-closed-recovered" {
+			t.Fatalf("unexpected probe output: %q", res.Output.Text)
+		}
+		if policyCalls.Load() != 1 || streamCalls.Load() != 2 {
+			t.Fatalf("expected policyCalls=1 streamCalls=2 for already-closed probe, got policy=%d stream=%d", policyCalls.Load(), streamCalls.Load())
+		}
+		if sawProtocol != errorpolicy.ModelProtocolChatCompletions {
+			t.Fatalf("expected protocol=%q, got %q", errorpolicy.ModelProtocolChatCompletions, sawProtocol)
 		}
 	})
 }

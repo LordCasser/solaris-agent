@@ -22,6 +22,7 @@ import {
 import { checkedTimeline, pointReady, visible } from '../records/timeline.js';
 import { resolveInitialBinding } from '../runtime/context/selection.js';
 import type { InteractionHook } from '../runtime/interaction.js';
+import type { ModelErrorPolicy } from '../runtime/modelErrorPolicy.js';
 import type { TopologyPolicy } from '../session/registry.js';
 import {
   getSessionJournalForInternal,
@@ -118,6 +119,7 @@ export type SessionLifecycleContext = {
   readonly storage: ResolvedStorageOptions;
   readonly sessionsRoot: string;
   readonly bindingFallback: BindingFallbackPolicy;
+  readonly modelErrorPolicy: ModelErrorPolicy;
   readonly watchDefaults: ResolvedWatchServerOptions;
   readonly serverToken: object;
   readonly retirementTracker: ToolRetirementTracker;
@@ -424,6 +426,7 @@ async function attachOpenedSessionAsync(
       journal,
       getSurface: () => ctx.getCurrentSurface(),
       bindingFallback: ctx.bindingFallback,
+      modelErrorPolicy: ctx.modelErrorPolicy,
       serverToken: ctx.serverToken,
       retirementTracker: ctx.retirementTracker,
       protocol: ctx.protocol ?? defaultProtocol,
@@ -585,6 +588,7 @@ export async function createSessionLifecycle(
           journal,
           getSurface: () => ctx.getCurrentSurface(),
           bindingFallback: ctx.bindingFallback,
+          modelErrorPolicy: ctx.modelErrorPolicy,
           serverToken: ctx.serverToken,
           retirementTracker: ctx.retirementTracker,
           protocol: ctx.protocol ?? defaultProtocol,

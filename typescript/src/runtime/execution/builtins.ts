@@ -64,9 +64,11 @@ import {
   parseAskUserArguments,
 } from '../interaction.js';
 import {
+  DEFAULT_MODEL_ERROR_POLICY,
+  evaluateModelErrorPolicy,
+} from '../modelErrorPolicy.js';
+import {
   buildAttemptRetryEvent,
-  computeRetryDelayMs,
-  isRetryableModelError,
   sleepRetryBackoff,
 } from '../modelRetry.js';
 import { runBackgroundWait } from '../scheduler/backgroundControl.js';
@@ -76,7 +78,8 @@ import type { ScheduledCall } from '../scheduler/turnScheduler.js';
 import { canReadConversationTaskBoard, parseTaskBoardArguments } from '../taskboard.js';
 import { referencePrepared } from '../tools/arguments.js';
 import { CONTINUATION_REF, readArtifactPage } from '../tools/evidence.js';
-import { collaborationErrorReceiptAndRecord, errorContent } from '../tools/projection.js';
+import { publicDiagnostics } from '../../llm/transportDiagnostics.js';
+import { collaborationErrorReceiptAndRecord, boundedErrorReceiptAndRecord, errorContent } from '../tools/projection.js';
 import { callChange } from '../tools/records.js';
 import { evaluateTurnOutput } from '../tools/submitTurnOutput.js';
 import {
@@ -655,13 +658,19 @@ export function admitSystemBuiltin(
           dispatchStarted: true,
         });
       } catch (err) {
-        const code = err instanceof ServiceError ? err.code : 'tool-error';
+        const code = err instanceof ServiceError || err instanceof ModelError ? err.code : 'tool-error';
         const msg = err instanceof Error ? err.message : `${entry.name} failed`;
+        const details = err instanceof ServiceError
+          ? err.details
+          : err instanceof ModelError
+            ? publicDiagnostics(err.code, err.details)
+            : undefined;
+        const bounded = boundedErrorReceiptAndRecord(code, msg, details);
         await commitCallTerminal(entry, {
           status: 'failed',
-          content: errorContent(code, msg),
+          content: bounded.content,
           isError: true,
-          error: { code, message: msg },
+          error: bounded.error,
           prepared: rawParsed,
           dispatchStarted: true,
         });
@@ -986,31 +995,67 @@ export async function executeBuiltinTool(
                 break;
               }
             }
-            if (isRetryableModelError(err) && attemptNumber < retryPolicy.maxAttempts && !signal.aborted) {
-              const delayMs = computeRetryDelayMs(retryPolicy, attemptNumber, err.retryAfterMs);
-              ctx.host.onAttemptRetry?.(
-                buildAttemptRetryEvent({
-                  commitSeq: failedCommitSeq,
-                  conversationId: cid,
-                  // `turnId` MUST be omitted for `purpose === 'recall'` even though `synthReq.owner.turnId` is set.
-                  requestRef: reqRef,
-                  purpose: 'recall',
-                  model: binding.model,
-                  failedAttempt: attemptNumber,
-                  maxAttempts: retryPolicy.maxAttempts,
-                  delayMs,
-                  code: err.code,
-                  hadDelta: false,
-                  rawDetails: err.details,
-                }),
-              );
-              const sleepOutcome = await sleepRetryBackoff(delayMs, [signal]);
-              if (sleepOutcome === 'aborted' || signal.aborted) {
-                synthesisStatus = 'unavailable';
-                break;
+            const liveConvBeforePolicy = ctx.host.getConversation(cid);
+            if (
+              err instanceof ModelError
+              && !signal.aborted
+              && !ctx.host.isClosing(cid)
+              && liveConvBeforePolicy !== undefined
+              && liveConvBeforePolicy.lifecycle !== 'closed'
+            ) {
+              // Evaluate `modelErrorPolicy` strictly OUTSIDE `commitMutex` (invalid policy degrades to `'unavailable'`).
+              const policyOutcome = evaluateModelErrorPolicy({
+                policy: ctx.host.modelErrorPolicy ?? DEFAULT_MODEL_ERROR_POLICY,
+                sessionId: ctx.host.sessionId,
+                conversationId: cid,
+                // `turnId` MUST be omitted for `purpose === 'recall'` even though `synthReq.owner.turnId` is set.
+                profileId: conv.profileKey,
+                purpose: 'recall',
+                requestRef: reqRef,
+                model: binding.model,
+                providerId: binding.provider.id,
+                protocol: binding.provider.type ?? 'chat-completions',
+                attemptNumber,
+                retryPolicy,
+                hadDelta: false,
+                overflowCompacted: false,
+                compactionConfigured: false,
+                hasModelCallBudget: true,
+                error: err,
+              });
+              const liveConvAfterPolicy = ctx.host.getConversation(cid);
+              if (
+                policyOutcome.action === 'retry'
+                && !signal.aborted
+                && !ctx.host.isClosing(cid)
+                && liveConvAfterPolicy !== undefined
+                && liveConvAfterPolicy.lifecycle !== 'closed'
+              ) {
+                const delayMs = policyOutcome.delayMs;
+                ctx.host.onAttemptRetry?.(
+                  buildAttemptRetryEvent({
+                    commitSeq: failedCommitSeq,
+                    conversationId: cid,
+                    // `turnId` MUST be omitted for `purpose === 'recall'` even though `synthReq.owner.turnId` is set.
+                    requestRef: reqRef,
+                    purpose: 'recall',
+                    model: binding.model,
+                    failedAttempt: attemptNumber,
+                    maxAttempts: retryPolicy.maxAttempts,
+                    delayMs,
+                    code: err.code,
+                    hadDelta: false,
+                    rawDetails: err.details,
+                  }),
+                );
+                const sleepOutcome = await sleepRetryBackoff(delayMs, [signal]);
+                if (sleepOutcome === 'aborted' || signal.aborted) {
+                  synthesisStatus = 'unavailable';
+                  break;
+                }
+                attemptNumber += 1;
+                continue;
               }
-              attemptNumber += 1;
-              continue;
             }
             synthesisStatus = 'unavailable';
             break;

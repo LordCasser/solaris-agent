@@ -5,6 +5,7 @@ import {
   ModelError,
   type ModelErrorDetails,
   type UpstreamDiagnostic,
+  type UpstreamRawError,
 } from '../errors/modelError.js';
 import { ServiceError } from '../errors/serviceError.js';
 import { isJsonObject, parseStrictFiniteJson } from '../util/json.js';
@@ -12,11 +13,16 @@ import { postSseRequest } from './httpTransport.js';
 import type { NormalizedProxyConfig } from './proxy.js';
 import { FRAME_LIMIT, SseError, SseParser, type SseEvent } from './sse.js';
 import {
+  formatRawCause,
+  MAX_RAW_BODY_BYTES,
+  MAX_RAW_HEADER_BYTES,
   MAX_UPSTREAM_MESSAGE_BYTES,
   incompleteStreamDetails,
   invalidStreamError,
   parseRetryAfterMs,
   transportError,
+  truncateRawUtf8Bytes,
+  truncateUtf8Bytes,
   truncateUtf8BytesWithFlag,
 } from './transportDiagnostics.js';
 import type { ModelEvent, ModelPayload } from './types.js';
@@ -108,8 +114,24 @@ export function mergeToolIdentity(existing: string, incoming: string | null | un
 /** Parse one SSE `data` payload as a strict finite RFC 8259 JSON object. */
 export function parseJsonObjectFrame(data: string): Record<string, unknown> {
   const parsed = parseStrictFiniteJson(data);
-  if (!parsed.ok) throw invalidStreamError('malformed-json');
-  if (!isRecord(parsed.value)) throw invalidStreamError('non-object-frame');
+  if (!parsed.ok) {
+    const bounded = truncateRawUtf8Bytes(data, MAX_RAW_BODY_BYTES);
+    const raw: UpstreamRawError | undefined = bounded === undefined
+      ? undefined
+      : { body: bounded.text, truncated: bounded.truncated };
+    throw invalidStreamError('malformed-json', raw);
+  }
+  if (!isRecord(parsed.value)) {
+    const bounded = truncateRawUtf8Bytes(data, MAX_RAW_BODY_BYTES);
+    const raw: UpstreamRawError | undefined = bounded === undefined
+      ? undefined
+      : {
+          body: bounded.text,
+          truncated: bounded.truncated,
+          ...(!bounded.truncated ? { json: parsed.value } : {}),
+        };
+    throw invalidStreamError('non-object-frame', raw);
+  }
   return parsed.value;
 }
 
@@ -478,21 +500,22 @@ export function httpResponseError(
   started: number,
   rawRetryAfter: string | null,
   upstream?: UpstreamDiagnostic,
+  raw?: UpstreamRawError,
 ): ModelError {
-  if (status === 407) return new ModelError('invalid-request', false, 0);
+  if (status === 407) return new ModelError('invalid-request', false, 0, undefined, raw ?? { httpStatus: 407 });
   if (isContextOverflowCode(code)) {
     const details: ModelErrorDetails = {
       ...(status === 400 || status === 413 ? { status } : {}),
       ...(upstream === undefined ? {} : { upstream }),
     };
-    return new ModelError('context-overflow', false, 0, Object.keys(details).length > 0 ? details : undefined);
+    return new ModelError('context-overflow', false, 0, Object.keys(details).length > 0 ? details : undefined, raw);
   }
   if (status === 401 || status === 403) {
     const details: ModelErrorDetails = {
       status,
       ...(upstream === undefined ? {} : { upstream }),
     };
-    return new ModelError('model-auth', false, 0, details);
+    return new ModelError('model-auth', false, 0, details, raw);
   }
   if (status === 429) {
     const retryAfterMs = parseRetryAfterMs(rawRetryAfter);
@@ -501,22 +524,22 @@ export function httpResponseError(
       ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
       ...(upstream === undefined ? {} : { upstream }),
     };
-    return new ModelError('rate-limit', true, retryAfterMs ?? 0, details);
+    return new ModelError('rate-limit', true, retryAfterMs ?? 0, details, raw);
   }
   if (status >= 500) {
     const retryAfterMs = status === 503 || status === 529 ? parseRetryAfterMs(rawRetryAfter) : undefined;
-    return transportError('http-response-5xx', started, { status, upstream }, retryAfterMs ?? 0);
+    return transportError('http-response-5xx', started, { status, upstream }, retryAfterMs ?? 0, raw);
   }
   const details: ModelErrorDetails = {
     ...(status >= 400 && status <= 499 ? { status } : {}),
     ...(upstream === undefined ? {} : { upstream }),
   };
-  return new ModelError('invalid-request', false, 0, Object.keys(details).length > 0 ? details : undefined);
+  return new ModelError('invalid-request', false, 0, Object.keys(details).length > 0 ? details : undefined, raw);
 }
 
 /** Build a retryable `incomplete-stream` `ModelError` with bounded `{ elapsedMs, bytes? }`. */
-export function incompleteStreamError(started: number, bytes?: number): ModelError {
-  return new ModelError('incomplete-stream', true, 0, incompleteStreamDetails(started, bytes));
+export function incompleteStreamError(started: number, bytes?: number, raw?: UpstreamRawError): ModelError {
+  return new ModelError('incomplete-stream', true, 0, incompleteStreamDetails(started, bytes), raw);
 }
 
 function fromErrorObject(
@@ -525,39 +548,48 @@ function fromErrorObject(
   isFlatEnvelope: boolean,
   started: number,
   bytes: number,
+  raw?: UpstreamRawError,
 ): ModelError {
   const upstream = extractUpstream(error, isFlatEnvelope);
   const upstreamDetails = upstream !== undefined ? { upstream } : undefined;
   const placed = tokenClass(error, isFlatEnvelope);
   if (placed && placed.code !== 'model-error') {
     if (placed.code === 'transport') {
-      return transportError('non-sse-error-token', started, { bytes, upstream });
+      return transportError('non-sse-error-token', started, { bytes, upstream }, 0, raw);
     }
-    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails);
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails, raw);
   }
   if (!placed) {
     const embedded = embeddedStatus(error);
     if (embedded !== undefined) {
       const failure = responseError(embedded, undefined);
       if (failure.code === 'transport') {
-        return transportError('non-sse-embedded-status', started, { bytes, status: embedded, upstream });
+        return transportError('non-sse-embedded-status', started, { bytes, status: embedded, upstream }, 0, raw);
       }
       return new ModelError(
         failure.code,
         failure.retryable,
         0,
         { status: embedded, ...(upstream === undefined ? {} : { upstream }) },
+        raw,
       );
     }
   }
   if (isContextOverflowMessage(error, isFlatEnvelope)) {
-    return new ModelError('context-overflow', false, 0, upstreamDetails);
+    return new ModelError('context-overflow', false, 0, upstreamDetails, raw);
   }
   if (placed) {
-    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails);
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails, raw);
   }
   const fallback = responseError(status, undefined);
-  return new ModelError(fallback.code, fallback.retryable, 0, upstreamDetails);
+  return new ModelError(fallback.code, fallback.retryable, 0, upstreamDetails, raw);
+}
+
+function isProviderProtocolErrorToken(error: Record<string, unknown>, isFlatEnvelope: boolean): boolean {
+  const typeCandidate = isFlatEnvelope && error.type === 'error' ? undefined : error.type;
+  return error.code === 'provider_protocol_error'
+    || error.error_type === 'provider_protocol_error'
+    || typeCandidate === 'provider_protocol_error';
 }
 
 /** Classify one stream error object (or bare non-object truthy `error` value). */
@@ -566,39 +598,44 @@ export function streamError(
   started: number,
   bytes: number,
   isFlatEnvelope = false,
+  raw?: UpstreamRawError,
 ): ModelError {
-  if (!isRecord(value)) return new ModelError('model-error', false, 0);
+  if (!isRecord(value)) return new ModelError('model-error', false, 0, undefined, raw);
   const upstream = extractUpstream(value, isFlatEnvelope);
   const upstreamDetails = upstream !== undefined ? { upstream } : undefined;
   const placed = tokenClass(value, isFlatEnvelope);
   if (placed && placed.code !== 'model-error') {
     if (placed.code === 'transport') {
-      return transportError('sse-error-token', started, { bytes, upstream });
+      return transportError('sse-error-token', started, { bytes, upstream }, 0, raw);
     }
-    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails);
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails, raw);
   }
   if (!placed) {
     const embedded = embeddedStatus(value);
     if (embedded !== undefined) {
       const failure = responseError(embedded, undefined);
       if (failure.code === 'transport') {
-        return transportError('sse-embedded-status', started, { bytes, status: embedded, upstream });
+        return transportError('sse-embedded-status', started, { bytes, status: embedded, upstream }, 0, raw);
       }
       return new ModelError(
         failure.code,
         failure.retryable,
         0,
         { status: embedded, ...(upstream === undefined ? {} : { upstream }) },
+        raw,
       );
     }
   }
   if (isContextOverflowMessage(value, isFlatEnvelope)) {
-    return new ModelError('context-overflow', false, 0, upstreamDetails);
+    return new ModelError('context-overflow', false, 0, upstreamDetails, raw);
   }
   if (placed) {
-    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails);
+    return new ModelError(placed.code, placed.retryable, 0, upstreamDetails, raw);
   }
-  return new ModelError('model-error', false, 0, upstreamDetails);
+  if (isProviderProtocolErrorToken(value, isFlatEnvelope)) {
+    return transportError('sse-error-token', started, { bytes, upstream }, 0, raw);
+  }
+  return new ModelError('model-error', false, 0, upstreamDetails, raw);
 }
 
 function boundedText(sample: Buffer, truncated: boolean): string | undefined {
@@ -659,6 +696,80 @@ function nonSseDiagnosticCode(parsed: Record<string, unknown> | undefined): stri
   return undefined;
 }
 
+const RAW_REQUEST_ID_HEADERS = [
+  'x-request-id',
+  'request-id',
+  'openai-request-id',
+  'anthropic-request-id',
+  'cf-ray',
+] as const;
+
+type RawResponseHeaders = {
+  readonly contentType?: string;
+  readonly retryAfter?: string;
+  readonly requestId?: string;
+};
+
+function extractRawResponseHeaders(response: Response, includeRetryAfter: boolean): RawResponseHeaders {
+  const rawCt = response.headers.get('content-type');
+  const contentType = rawCt !== null ? truncateUtf8Bytes(rawCt, MAX_RAW_HEADER_BYTES) : undefined;
+  const rawRa = includeRetryAfter ? response.headers.get('retry-after') : null;
+  const retryAfter = rawRa !== null ? truncateUtf8Bytes(rawRa, MAX_RAW_HEADER_BYTES) : undefined;
+  let requestId: string | undefined;
+  for (const name of RAW_REQUEST_ID_HEADERS) {
+    const value = response.headers.get(name);
+    if (value !== null) {
+      const bounded = truncateUtf8Bytes(value, MAX_RAW_HEADER_BYTES);
+      if (bounded !== undefined) {
+        requestId = bounded;
+        break;
+      }
+    }
+  }
+  return {
+    ...(contentType === undefined ? {} : { contentType }),
+    ...(retryAfter === undefined ? {} : { retryAfter }),
+    ...(requestId === undefined ? {} : { requestId }),
+  };
+}
+
+function buildSseFrameRaw(
+  httpStatus: number,
+  headers: RawResponseHeaders,
+  sseData: string | undefined,
+  preParsedJson?: unknown,
+): UpstreamRawError {
+  let body: string | undefined;
+  let truncated = false;
+  let hasJson = false;
+  let jsonVal: unknown;
+  if (sseData !== undefined && sseData.length > 0) {
+    const bounded = truncateRawUtf8Bytes(sseData, MAX_RAW_BODY_BYTES);
+    if (bounded !== undefined) {
+      body = bounded.text;
+      truncated = bounded.truncated;
+      if (!bounded.truncated) {
+        if (preParsedJson !== undefined) {
+          hasJson = true;
+          jsonVal = preParsedJson;
+        } else {
+          const parsed = parseStrictFiniteJson(sseData);
+          if (parsed.ok) {
+            hasJson = true;
+            jsonVal = parsed.value;
+          }
+        }
+      }
+    }
+  }
+  return {
+    httpStatus,
+    ...headers,
+    ...(body === undefined ? {} : { body, truncated }),
+    ...(hasJson ? { json: jsonVal } : {}),
+  };
+}
+
 /** Classify a 2xx body that is not `text/event-stream` from its bounded error envelope (strict byte-0 `{`,
  *  64 KiB cap, no flat fallback, no non-streaming JSON fallback). */
 export function nonSseError(
@@ -667,17 +778,36 @@ export function nonSseError(
   truncated: boolean,
   started: number,
   bytes: number,
+  headers?: RawResponseHeaders,
 ): ModelError {
   const parsed = firstJsonObject(boundedText(sample, truncated));
+  const decodedRaw = sample.length > 0 ? decodeValidUtf8Prefix(sample) : { text: '', complete: true };
+  let hasRawJson = false;
+  let rawJson: unknown;
+  if (!truncated && decodedRaw.complete && decodedRaw.text.length > 0) {
+    const candidate = decodedRaw.text.charCodeAt(0) === 0xfeff ? decodedRaw.text.slice(1) : decodedRaw.text;
+    try {
+      rawJson = JSON.parse(candidate);
+      hasRawJson = true;
+    } catch {
+      hasRawJson = false;
+    }
+  }
+  const raw: UpstreamRawError = {
+    httpStatus: status,
+    ...(headers ?? {}),
+    ...(decodedRaw.text.length > 0 ? { body: decodedRaw.text, truncated } : {}),
+    ...(hasRawJson ? { json: rawJson } : {}),
+  };
   const extracted = extractErrorObject(parsed, false);
   if (extracted !== undefined) {
-    return fromErrorObject(status, extracted.obj, extracted.isFlatEnvelope, started, bytes);
+    return fromErrorObject(status, extracted.obj, extracted.isFlatEnvelope, started, bytes, raw);
   }
   const diagCode = nonSseDiagnosticCode(parsed);
   const details: ModelErrorDetails | undefined = status >= 200 && status <= 299
     ? { status, ...(diagCode === undefined ? {} : { code: diagCode }) }
     : undefined;
-  return new ModelError('invalid-stream', false, 0, details);
+  return new ModelError('invalid-stream', false, 0, details, raw);
 }
 
 /** Read at most `NON_SSE_LIMIT` (64 KiB) of a 2xx non-SSE body, checking one extra byte for truncation. */
@@ -773,26 +903,34 @@ export async function openSseResponse(
       headers: [...options.headers],
       body: options.body,
     }, options.proxyConfig);
-  } catch {
+  } catch (err) {
     options.signal.throwIfAborted();
-    throw transportError('send-exception', started);
+    const cause = formatRawCause(err);
+    throw transportError('send-exception', started, undefined, 0, cause === undefined ? undefined : { cause });
   }
 
   if (!response.ok) {
     if (response.status === 407) {
       await response.body?.cancel().catch(() => undefined);
-      throw httpResponseError(407, undefined, started, null);
+      throw httpResponseError(407, undefined, started, null, undefined, { httpStatus: 407 });
     }
+    const rawHeaders = extractRawResponseHeaders(response, true);
     const rawRetryAfter = response.status === 429 || response.status === 503 || response.status === 529
       ? response.headers.get('retry-after')
       : null;
     let code: string | undefined;
     let upstream: UpstreamDiagnostic | undefined;
+    let rawBody: string | undefined;
+    let rawTruncated = false;
+    let rawJsonParsed = false;
+    let rawJsonVal: unknown;
     try {
       const sampled = await readBoundedNonOkBody(response, NON_OK_ERROR_BODY_LIMIT);
       if (sampled !== undefined) {
         const decoded = decodeValidUtf8Prefix(sampled.sample);
         if (decoded.text.length > 0) {
+          rawBody = decoded.text;
+          rawTruncated = sampled.truncated;
           let parsed: unknown;
           let parsedOk = false;
           if (!sampled.truncated && decoded.complete) {
@@ -804,6 +942,8 @@ export async function openSseResponse(
             }
           }
           if (parsedOk) {
+            rawJsonParsed = true;
+            rawJsonVal = parsed;
             const extracted = extractErrorObject(parsed, true);
             if (extracted !== undefined) {
               code = extractNonOkErrorCode(extracted.obj, extracted.isFlatEnvelope, response.status);
@@ -827,22 +967,36 @@ export async function openSseResponse(
         }
       }
     } catch { /* HTTP status determines safe error classification. */ }
-    throw httpResponseError(response.status, code, started, rawRetryAfter, upstream);
+    const raw: UpstreamRawError = {
+      httpStatus: response.status,
+      ...rawHeaders,
+      ...(rawBody === undefined ? {} : { body: rawBody, truncated: rawTruncated }),
+      ...(rawJsonParsed ? { json: rawJsonVal } : {}),
+    };
+    throw httpResponseError(response.status, code, started, rawRetryAfter, upstream, raw);
   }
 
   if (!eventStreamType(response.headers.get('content-type'))) {
+    const nonSseHeaders = extractRawResponseHeaders(response, true);
     let bodySample: { sample: Buffer; truncated: boolean; bytes: number };
     try {
       bodySample = await boundedBody(response);
-    } catch {
+    } catch (err) {
       options.signal.throwIfAborted();
-      throw transportError('stream-read-exception', started);
+      const cause = formatRawCause(err);
+      const raw: UpstreamRawError = {
+        httpStatus: response.status,
+        ...nonSseHeaders,
+        ...(cause === undefined ? {} : { cause }),
+      };
+      throw transportError('stream-read-exception', started, undefined, 0, raw);
     }
-    throw nonSseError(response.status, bodySample.sample, bodySample.truncated, started, bodySample.bytes);
+    throw nonSseError(response.status, bodySample.sample, bodySample.truncated, started, bodySample.bytes, nonSseHeaders);
   }
 
   if (!response.body) {
-    throw invalidStreamError('missing-response-body');
+    const headers = extractRawResponseHeaders(response, false);
+    throw invalidStreamError('missing-response-body', { httpStatus: response.status, ...headers });
   }
 
   try {
@@ -866,7 +1020,7 @@ export class DecoderIncompleteStreamError extends Error {
 
 /** Pure decoder error carrying an in-stream error envelope (translated with `{ started, bytes }` by `runSseStream`). */
 export class DecoderStreamError extends Error {
-  constructor(readonly error: ExtractedErrorObject | 'bare') {
+  constructor(readonly error: ExtractedErrorObject | 'bare', readonly rawFrame?: unknown) {
     super('stream-error');
     this.name = 'DecoderStreamError';
   }
@@ -874,7 +1028,7 @@ export class DecoderStreamError extends Error {
 
 /** Pure decoder error for OpenAI Responses `response.failed` / `status: 'failed'` (falls back to `response_failed`). */
 export class DecoderResponseFailedError extends Error {
-  constructor(readonly error?: ExtractedErrorObject) {
+  constructor(readonly error?: ExtractedErrorObject, readonly rawFrame?: unknown) {
     super('response-failed');
     this.name = 'DecoderResponseFailedError';
   }
@@ -887,25 +1041,46 @@ export interface StreamDecoder {
   finish(): Extract<ModelEvent, { type: 'result' }>;
 }
 
-function translateSseError(err: SseError, started: number, bytes: number): ModelError {
+function translateSseError(
+  err: SseError,
+  started: number,
+  bytes: number,
+  httpStatus: number,
+  headers: RawResponseHeaders,
+): ModelError {
   if (err.kind === 'invalid-utf8') {
-    return transportError('stream-read-exception', started, { bytes });
+    const cause = formatRawCause(err);
+    return transportError('stream-read-exception', started, { bytes }, 0, {
+      httpStatus,
+      ...headers,
+      ...(cause === undefined ? {} : { cause }),
+    });
   }
-  return new ModelError('model-stream-too-large', false, 0);
+  return new ModelError('model-stream-too-large', false, 0, undefined, { httpStatus, ...headers });
 }
 
-function translateDecoderStreamError(err: DecoderStreamError, started: number, bytes: number): ModelError {
+function translateDecoderStreamError(
+  err: DecoderStreamError,
+  started: number,
+  bytes: number,
+  raw: UpstreamRawError,
+): ModelError {
   if (err.error === 'bare') {
-    return new ModelError('model-error', false, 0);
+    return new ModelError('model-error', false, 0, undefined, raw);
   }
-  return streamError(err.error.obj, started, bytes, err.error.isFlatEnvelope);
+  return streamError(err.error.obj, started, bytes, err.error.isFlatEnvelope, raw);
 }
 
-function translateDecoderResponseFailedError(err: DecoderResponseFailedError, started: number, bytes: number): ModelError {
+function translateDecoderResponseFailedError(
+  err: DecoderResponseFailedError,
+  started: number,
+  bytes: number,
+  raw: UpstreamRawError,
+): ModelError {
   if (err.error !== undefined) {
-    return streamError(err.error.obj, started, bytes, err.error.isFlatEnvelope);
+    return streamError(err.error.obj, started, bytes, err.error.isFlatEnvelope, raw);
   }
-  return new ModelError('model-error', false, 0, { upstream: { type: 'response_failed' } });
+  return new ModelError('model-error', false, 0, { upstream: { type: 'response_failed' } }, raw);
 }
 
 /** Drive a confirmed SSE HTTP `Response` through bounded `STREAM_CHUNK` sub-chunks into `SseParser`
@@ -920,6 +1095,9 @@ export async function* runSseStream(
 ): AsyncGenerator<ModelEvent> {
   const reader = response.body!.getReader();
   const parser = new SseParser(streamLimit, FRAME_LIMIT);
+  const sseHttpStatus = response.status;
+  const sseHeaders = extractRawResponseHeaders(response, false);
+  let currentSseData: string | undefined;
 
   try {
     while (true) {
@@ -934,10 +1112,13 @@ export async function* runSseStream(
         try {
           sseEvents = parser.push(subChunk);
         } catch (err) {
-          if (err instanceof SseError) throw translateSseError(err, started, parser.bytes);
+          if (err instanceof SseError) {
+            throw translateSseError(err, started, parser.bytes, sseHttpStatus, sseHeaders);
+          }
           throw err;
         }
         for (const sse of sseEvents) {
+          currentSseData = sse.data;
           for (const event of decoder.push(sse)) {
             yield event;
           }
@@ -949,32 +1130,58 @@ export async function* runSseStream(
     try {
       finished = parser.finish();
     } catch (err) {
-      if (err instanceof SseError) throw translateSseError(err, started, parser.bytes);
+      if (err instanceof SseError) {
+        throw translateSseError(err, started, parser.bytes, sseHttpStatus, sseHeaders);
+      }
       throw err;
     }
 
     if (finished.truncatedTail) {
-      throw incompleteStreamError(started, parser.bytes);
+      throw incompleteStreamError(started, parser.bytes, { httpStatus: sseHttpStatus, ...sseHeaders });
     }
     if (finished.trailingEvent !== undefined) {
+      currentSseData = finished.trailingEvent.data;
       for (const event of decoder.push(finished.trailingEvent)) {
         yield event;
       }
     }
+    currentSseData = undefined;
     yield decoder.finish();
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof DecoderIncompleteStreamError) {
-      throw incompleteStreamError(started, parser.bytes);
+      throw incompleteStreamError(started, parser.bytes, { httpStatus: sseHttpStatus, ...sseHeaders });
     }
     if (error instanceof DecoderStreamError) {
-      throw translateDecoderStreamError(error, started, parser.bytes);
+      const raw = buildSseFrameRaw(sseHttpStatus, sseHeaders, currentSseData, error.rawFrame);
+      throw translateDecoderStreamError(error, started, parser.bytes, raw);
     }
     if (error instanceof DecoderResponseFailedError) {
-      throw translateDecoderResponseFailedError(error, started, parser.bytes);
+      const raw = buildSseFrameRaw(sseHttpStatus, sseHeaders, currentSseData, error.rawFrame);
+      throw translateDecoderResponseFailedError(error, started, parser.bytes, raw);
     }
-    if (error instanceof ModelError) throw error;
-    throw transportError('stream-read-exception', started, { bytes: parser.bytes });
+    if (error instanceof ModelError) {
+      if (error.raw !== undefined) {
+        if (error.raw.httpStatus === undefined) {
+          throw new ModelError(
+            error.code,
+            error.retryable,
+            error.retryAfterMs,
+            error.details,
+            { httpStatus: sseHttpStatus, ...sseHeaders, ...error.raw },
+          );
+        }
+        throw error;
+      }
+      const raw = buildSseFrameRaw(sseHttpStatus, sseHeaders, currentSseData);
+      throw new ModelError(error.code, error.retryable, error.retryAfterMs, error.details, raw);
+    }
+    const cause = formatRawCause(error);
+    throw transportError('stream-read-exception', started, { bytes: parser.bytes }, 0, {
+      httpStatus: sseHttpStatus,
+      ...sseHeaders,
+      ...(cause === undefined ? {} : { cause }),
+    });
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();

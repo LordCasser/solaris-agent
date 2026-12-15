@@ -794,3 +794,558 @@ func TestNon2xxErrorBody64KiBCapAndJSONTruncationGuard(t *testing.T) {
 		t.Fatalf("genuine plain-text overflow failed: code=%q details=%#v", me.Code, me.Details)
 	}
 }
+
+func TestV1_4_0_Layer1a_SSEProviderProtocolErrorClassification(t *testing.T) {
+	now := time.Now()
+
+	// 1. All 4 structured SSE forms match exact "provider_protocol_error" -> retryable transport (sse-error-token).
+	matchCases := []struct {
+		name     string
+		frame    map[string]any
+		wantType string
+		wantCode string
+	}{
+		{
+			name:     "nested_type",
+			frame:    map[string]any{"error": map[string]any{"type": "provider_protocol_error", "message": "Provider returned an invalid or incomplete event stream."}},
+			wantType: "provider_protocol_error",
+		},
+		{
+			name:     "nested_error_type",
+			frame:    map[string]any{"error": map[string]any{"error_type": "provider_protocol_error", "message": "stream reset"}},
+			wantType: "provider_protocol_error",
+		},
+		{
+			name:     "nested_string_code",
+			frame:    map[string]any{"error": map[string]any{"code": "provider_protocol_error", "message": "protocol error"}},
+			wantCode: "provider_protocol_error",
+		},
+		{
+			name:     "flat_envelope_skips_shell_type_error",
+			frame:    map[string]any{"type": "error", "code": "provider_protocol_error", "message": "flat reset"},
+			wantType: "provider_protocol_error",
+		},
+	}
+
+	for _, tc := range matchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			me := ClassifySSEErrorFrame(tc.frame, now, 256)
+			if me.Code != "transport" || !me.Retryable {
+				t.Fatalf("got code=%q retryable=%v, want transport/true", me.Code, me.Retryable)
+			}
+			tr, _ := me.Details["transport"].(map[string]any)
+			if tr["source"] != "sse-error-token" || tr["bytes"] != uint64(256) {
+				t.Fatalf("unexpected transport details: %#v", me.Details)
+			}
+			up, _ := me.Details["upstream"].(map[string]any)
+			if tc.wantType != "" && up["type"] != tc.wantType {
+				t.Fatalf("upstream.type = %v, want %q (details=%#v)", up["type"], tc.wantType, me.Details)
+			}
+			if tc.wantCode != "" && up["code"] != tc.wantCode {
+				t.Fatalf("upstream.code = %v, want %q (details=%#v)", up["code"], tc.wantCode, me.Details)
+			}
+		})
+	}
+
+	// 2. Exclusions & precedence guards.
+	t.Run("ProseOnlyDoesNotMatch", func(t *testing.T) {
+		me := ClassifySSEErrorFrame(map[string]any{
+			"error": map[string]any{
+				"type":    "unknown_gateway_err",
+				"message": "upstream reported provider_protocol_error during stream",
+				"detail":  "provider_protocol_error",
+			},
+		}, now, 64)
+		if me.Code != "model-error" || me.Retryable {
+			t.Fatalf("prose mention must stay model-error, got code=%q retryable=%v", me.Code, me.Retryable)
+		}
+	})
+
+	t.Run("ExplicitApiErrorTakesPrecedence", func(t *testing.T) {
+		me := ClassifySSEErrorFrame(map[string]any{
+			"error": map[string]any{
+				"type": "api_error",
+				"code": "provider_protocol_error",
+			},
+		}, now, 64)
+		if me.Code != "model-error" || me.Retryable {
+			t.Fatalf("explicit api_error must take precedence, got code=%q retryable=%v", me.Code, me.Retryable)
+		}
+	})
+
+	t.Run("EmbeddedStatus401TakesPrecedence", func(t *testing.T) {
+		me := ClassifySSEErrorFrame(map[string]any{
+			"error": map[string]any{
+				"type": "provider_protocol_error",
+				"code": 401,
+			},
+		}, now, 64)
+		if me.Code != "model-auth" || me.Retryable || me.Details["status"] != uint64(401) {
+			t.Fatalf("embedded 401 must take precedence, got code=%q retryable=%v details=%#v", me.Code, me.Retryable, me.Details)
+		}
+	})
+
+	t.Run("NonSSEHTTP200Unchanged", func(t *testing.T) {
+		raw := []byte(`{"error":{"type":"provider_protocol_error","message":"non-sse"}}`)
+		me := ClassifyNonSSEError(200, raw, false, now, uint64(len(raw)))
+		if me.Code != "invalid-request" || me.Retryable {
+			t.Fatalf("HTTP 200 non-SSE must stay invalid-request, got code=%q retryable=%v", me.Code, me.Retryable)
+		}
+	})
+
+	t.Run("MalformedSSEJSONStaysInvalidStream", func(t *testing.T) {
+		_, err := ParseJSONObjectFrame(`{"error":{"type":"provider_protocol_error"`)
+		me, ok := errors.AsModelError(err)
+		if !ok || me.Code != "invalid-stream" || me.Details["reason"] != "malformed-json" {
+			t.Fatalf("malformed SSE JSON must stay invalid-stream/malformed-json, got %+v", err)
+		}
+	})
+}
+
+func TestV1_4_0_Layer1b_UpstreamRawErrorPassthrough(t *testing.T) {
+	t.Run("HTTPNon2xx_FastAPI_HTML502_RetryAfter_RequestIDPriority_Truncation_And407", func(t *testing.T) {
+		over70K := strings.Repeat("a", 70_000)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/fastapi/chat/completions":
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Retry-After", "45")
+				w.Header().Set("OpenAI-Request-Id", "openai-req-2")
+				w.Header().Set("X-Request-Id", "x-req-1")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"detail":[{"loc":["body","messages"],"msg":"bad field"}]}`)
+			case "/html502/chat/completions":
+				w.Header().Set("Content-Type", "text/html")
+				w.Header().Set("Cf-Ray", "cf-ray-999")
+				w.Header().Set("Retry-After", "12")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>")
+			case "/trunc400/chat/completions":
+				w.Header().Set("Content-Type", "text/plain")
+				w.Header().Set("Anthropic-Request-Id", "anth-req-4")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, over70K)
+			case "/nonsse200/chat/completions":
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Request-Id", "req-id-2")
+				w.Header().Set("Retry-After", "5")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"error":{"type":"custom_gw","metadata":{"provider_name":"Bedrock"}}}`)
+			}
+		}))
+		defer srv.Close()
+
+		call := func(path string) *errors.ModelError {
+			t.Helper()
+			_, err := OpenSSEResponse(t.Context(), srv.Client(), ModelRequest{
+				Provider: map[string]any{
+					"id":      "p",
+					"type":    "chat-completions",
+					"baseUrl": srv.URL + path,
+					"auth":    map[string]any{"scheme": "bearer"},
+				},
+				Credential: "tok",
+			}, "chat/completions", nil, map[string]any{"model": "m"})
+			me, ok := errors.AsModelError(err)
+			if !ok {
+				t.Fatalf("%s: expected *ModelError, got %T (%v)", path, err, err)
+			}
+			return me
+		}
+
+		// FastAPI 400: Raw keeps detail array, x-request-id priority, Retry-After on non-429.
+		me := call("/fastapi")
+		if me.Code != "invalid-request" || me.Raw == nil || me.Raw.HTTPStatus == nil || *me.Raw.HTTPStatus != 400 {
+			t.Fatalf("unexpected fastapi raw: %+v", me.Raw)
+		}
+		if me.Raw.RequestID != "x-req-1" || me.Raw.RetryAfter != "45" || !strings.HasPrefix(me.Raw.ContentType, "application/json") || me.Raw.Truncated {
+			t.Fatalf("unexpected fastapi raw headers/trunc: %+v", me.Raw)
+		}
+		fastJSON, _ := me.Raw.JSON.(map[string]any)
+		detailArr, _ := fastJSON["detail"].([]any)
+		if len(detailArr) != 1 || detailArr[0].(map[string]any)["msg"] != "bad field" {
+			t.Fatalf("expected unstripped FastAPI detail array in Raw.JSON, got %#v", me.Raw.JSON)
+		}
+
+		// HTML 502: Details has no upstream, Raw keeps full HTML body + cf-ray + Retry-After.
+		me = call("/html502")
+		if me.Code != "transport" || me.Details["upstream"] != nil || me.Raw == nil {
+			t.Fatalf("unexpected html502: details=%#v raw=%+v", me.Details, me.Raw)
+		}
+		if *me.Raw.HTTPStatus != 502 || me.Raw.RequestID != "cf-ray-999" || me.Raw.RetryAfter != "12" ||
+			me.Raw.Body != "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>" || me.Raw.JSON != nil {
+			t.Fatalf("unexpected html502 raw: %+v", me.Raw)
+		}
+
+		// > 64 KiB body sets Truncated=true, len(Body) <= 64 KiB, JSON=nil.
+		me = call("/trunc400")
+		if me.Raw == nil || !me.Raw.Truncated || len(me.Raw.Body) != errors.MaxRawErrorBodyBytes || me.Raw.JSON != nil || me.Raw.RequestID != "anth-req-4" {
+			t.Fatalf("unexpected truncated raw: trunc=%v len=%d reqId=%q json=%v", me.Raw.Truncated, len(me.Raw.Body), me.Raw.RequestID, me.Raw.JSON)
+		}
+
+		// 2xx non-SSE keeps HTTPStatus=200, ContentType, RetryAfter, RequestID, Body, full JSON.
+		me = call("/nonsse200")
+		if me.Raw == nil || *me.Raw.HTTPStatus != 200 || me.Raw.RequestID != "req-id-2" || me.Raw.RetryAfter != "5" || me.Raw.Truncated {
+			t.Fatalf("unexpected non-sse raw: %+v", me.Raw)
+		}
+		nonSSEMeta := me.Raw.JSON.(map[string]any)["error"].(map[string]any)["metadata"].(map[string]any)["provider_name"]
+		if nonSSEMeta != "Bedrock" {
+			t.Fatalf("expected non-sse metadata.provider_name=Bedrock, got %v", nonSSEMeta)
+		}
+
+		// HTTP 407: zero body read, Details == nil, Raw has ONLY HTTPStatus == 407.
+		bodySpy := &countingReadCloser{data: []byte(`{"error":"secret-proxy-body"}`)}
+		client407 := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusProxyAuthRequired,
+					Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Request-Id": []string{"should-not-capture"}},
+					Body:       bodySpy,
+				}, nil
+			}),
+		}
+		_, err407 := OpenSSEResponse(t.Context(), client407, ModelRequest{
+			Provider:   map[string]any{"id": "p", "type": "chat-completions", "baseUrl": "http://127.0.0.1:1", "auth": map[string]any{"scheme": "bearer"}},
+			Credential: "tok",
+		}, "chat/completions", nil, map[string]any{"model": "m"})
+		me407, ok := errors.AsModelError(err407)
+		if !ok || me407.Details != nil || bodySpy.reads.Load() != 0 || me407.Raw == nil ||
+			me407.Raw.HTTPStatus == nil || *me407.Raw.HTTPStatus != 407 ||
+			me407.Raw.Body != "" || me407.Raw.ContentType != "" || me407.Raw.RequestID != "" || me407.Raw.JSON != nil {
+			t.Fatalf("HTTP 407 raw invariant violated: details=%#v raw=%+v reads=%d", me407.Details, me407.Raw, bodySpy.reads.Load())
+		}
+	})
+
+	t.Run("SSEErrorFrame_MalformedFrame_AndStreamReadCause", func(t *testing.T) {
+		// OpenRouter-style SSE error frame via RunSSEStream preserves HTTPStatus=200, x-request-id, Body, full JSON.
+		rawFrame := `{"error":{"type":"gateway_reset","code":502,"metadata":{"provider_name":"Bedrock","raw":"upstream reset"}}}`
+		ssePayload := "data: " + rawFrame + "\n\n"
+		reqCtx, cancelReq := context.WithCancelCause(t.Context())
+		defer cancelReq(nil)
+
+		var openRouterDec SSEStreamDecoder = funcSSEDecoder{
+			pushFn: func(ev SSEEvent, _ *[]ModelEvent) *DecoderError {
+				obj, err := ParseJSONObjectFrame(ev.Data)
+				if err != nil {
+					return NewDecoderInvalid(err)
+				}
+				if DetectSSEErrorFrame(obj) {
+					return NewDecoderStreamError(obj)
+				}
+				return nil
+			},
+		}
+		stream := RunSSEStream(&OpenedSSEResponse{
+			Response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type": []string{"text/event-stream; charset=utf-8"},
+					"X-Request-Id": []string{"req-xyz"},
+				},
+				Body: io.NopCloser(strings.NewReader(ssePayload)),
+			},
+			ReqCtx:    reqCtx,
+			CancelReq: cancelReq,
+			Started:   time.Now(),
+		}, 64*1024, 5_000, openRouterDec)
+		defer stream.Close()
+
+		_, err := stream.Next(t.Context())
+		me, ok := errors.AsModelError(err)
+		if !ok || me.Code != "transport" || me.Raw == nil || me.Raw.HTTPStatus == nil || *me.Raw.HTTPStatus != 200 {
+			t.Fatalf("unexpected OpenRouter SSE error: %+v raw=%+v", me, me.Raw)
+		}
+		if me.Raw.RequestID != "req-xyz" || me.Raw.Body != rawFrame || me.Raw.Truncated {
+			t.Fatalf("unexpected OpenRouter SSE raw fields: %+v", me.Raw)
+		}
+		meta := me.Raw.JSON.(map[string]any)["error"].(map[string]any)["metadata"].(map[string]any)
+		if meta["provider_name"] != "Bedrock" || meta["raw"] != "upstream reset" {
+			t.Fatalf("expected OpenRouter metadata in Raw.JSON, got %#v", meta)
+		}
+
+		// Malformed SSE frame `data: <html>502</html>` preserves Body + HTTPStatus=200 + RequestID.
+		reqCtx2, cancelReq2 := context.WithCancelCause(t.Context())
+		defer cancelReq2(nil)
+		stream2 := RunSSEStream(&OpenedSSEResponse{
+			Response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type": []string{"text/event-stream"},
+					"X-Request-Id": []string{"req-html-sse"},
+				},
+				Body: io.NopCloser(strings.NewReader("data: <html>502</html>\n\n")),
+			},
+			ReqCtx:    reqCtx2,
+			CancelReq: cancelReq2,
+			Started:   time.Now(),
+		}, 64*1024, 5_000, openRouterDec)
+		defer stream2.Close()
+
+		_, err2 := stream2.Next(t.Context())
+		me2, ok := errors.AsModelError(err2)
+		if !ok || me2.Code != "invalid-stream" || me2.Details["reason"] != "malformed-json" || me2.Raw == nil {
+			t.Fatalf("unexpected malformed SSE error: %+v", err2)
+		}
+		if *me2.Raw.HTTPStatus != 200 || me2.Raw.RequestID != "req-html-sse" || me2.Raw.Body != "<html>502</html>" || me2.Raw.JSON != nil {
+			t.Fatalf("unexpected malformed SSE raw: %+v", me2.Raw)
+		}
+
+		// stream-read-exception scrubs proxy userinfo credentials in Raw.Cause and preserves HTTP headers.
+		reqCtx3, cancelReq3 := context.WithCancelCause(t.Context())
+		defer cancelReq3(nil)
+		stream3 := RunSSEStream(&OpenedSSEResponse{
+			Response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Content-Type": []string{"text/event-stream"},
+					"X-Request-Id": []string{"req-read-err"},
+				},
+				Body: &funcReadCloser{readFn: func(_ []byte) (int, error) {
+					return 0, stderrors.New("read tcp via http://alice:supersecret@proxy.internal:8080: connection reset")
+				}},
+			},
+			ReqCtx:    reqCtx3,
+			CancelReq: cancelReq3,
+			Started:   time.Now(),
+		}, 64*1024, 5_000, openRouterDec)
+		defer stream3.Close()
+
+		_, err3 := stream3.Next(t.Context())
+		me3, ok := errors.AsModelError(err3)
+		if !ok || me3.Code != "transport" || me3.Raw == nil || *me3.Raw.HTTPStatus != 200 || me3.Raw.RequestID != "req-read-err" {
+			t.Fatalf("unexpected stream-read-exception: %+v raw=%+v", me3, me3.Raw)
+		}
+		if strings.Contains(me3.Raw.Cause, "alice") || strings.Contains(me3.Raw.Cause, "supersecret") ||
+			!strings.Contains(me3.Raw.Cause, "http://***@proxy.internal:8080") {
+			t.Fatalf("proxy credentials not properly scrubbed in stream-read Cause: %q", me3.Raw.Cause)
+		}
+	})
+
+	t.Run("SendExceptionScrubsProxyCredentialsInCause", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, stderrors.New(`proxyconnect tcp: dial tcp http://bob:top-secret-pw@127.0.0.1:9999: connect: connection refused`)
+			}),
+		}
+		_, err := OpenSSEResponse(t.Context(), client, ModelRequest{
+			Provider:   map[string]any{"id": "p", "type": "chat-completions", "baseUrl": "https://api.example.com/v1", "auth": map[string]any{"scheme": "bearer"}},
+			Credential: "tok",
+		}, "chat/completions", nil, map[string]any{"model": "m"})
+		me, ok := errors.AsModelError(err)
+		if !ok || me.Code != "transport" || me.Raw == nil {
+			t.Fatalf("expected transport ModelError with Raw, got %+v", err)
+		}
+		if strings.Contains(me.Raw.Cause, "bob") || strings.Contains(me.Raw.Cause, "top-secret-pw") ||
+			!strings.Contains(me.Raw.Cause, "http://***@127.0.0.1:9999") {
+			t.Fatalf("send-exception Raw.Cause failed scrubbing: %q", me.Raw.Cause)
+		}
+	})
+
+	t.Run("ScrubCauseCredentialsLinearAuthorityScanner", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "UnencodedAtInPassword",
+				in:   "dial tcp https://user:p@ss@word@proxy.example.com:3128/path: connection refused",
+				want: "dial tcp https://***@proxy.example.com:3128/path: connection refused",
+			},
+			{
+				name: "PathlessURLCommaAdjacentToProxyURL",
+				in:   "target=https://api.openai.com,proxy=http://alice:s3cr3t@proxy:8080/v1",
+				want: "target=https://api.openai.com,proxy=http://***@proxy:8080/v1",
+			},
+			{
+				name: "PathlessURLNextSchemeBoundary",
+				in:   "target=https://api.openai.com&proxy=http://alice:s3cr3t@proxy:8080/v1",
+				want: "target=https://api.openai.com&proxy=http://***@proxy:8080/v1",
+			},
+			{
+				name: "IPv6WithUnencodedAtInPassword",
+				in:   "proxyconnect http://user:p@ss@[::1]:8080/v1 failed",
+				want: "proxyconnect http://***@[::1]:8080/v1 failed",
+			},
+			{
+				name: "IPv6WithoutUserinfoUntouched",
+				in:   "proxyconnect http://[::1]:8080/v1 failed",
+				want: "proxyconnect http://[::1]:8080/v1 failed",
+			},
+			{
+				name: "PercentEncodedAtInPassword",
+				in:   "proxy http://user:p%40ss@proxy.example.com:8080/v1 timeout",
+				want: "proxy http://***@proxy.example.com:8080/v1 timeout",
+			},
+			{
+				name: "AtInQueryUntouched",
+				in:   "GET https://api.example.com?user=a@b.com failed",
+				want: "GET https://api.example.com?user=a@b.com failed",
+			},
+			{
+				name: "AtInFragmentUntouched",
+				in:   "GET https://api.example.com#user=a@b.com failed",
+				want: "GET https://api.example.com#user=a@b.com failed",
+			},
+			{
+				name: "QuotedSemicolonParenAngleAndUnicodeSpaceDelimiters",
+				in:   `a="https://api.openai.com";b='http://u:p@w@proxy:3128';c=<https://ok.test> (http://x:y@127.0.0.1:8080)` + "\u3000" + `https://k:v@p2:9000`,
+				want: `a="https://api.openai.com";b='http://***@proxy:3128';c=<https://ok.test> (http://***@127.0.0.1:8080)` + "\u3000" + `https://***@p2:9000`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := scrubCauseCredentials(tc.in)
+				if got != tc.want {
+					t.Fatalf("scrubCauseCredentials(%q) = %q, want %q", tc.in, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("OversizedSSEFramesNeverRetainRawJSON", func(t *testing.T) {
+		var dec SSEStreamDecoder = funcSSEDecoder{
+			pushFn: func(ev SSEEvent, _ *[]ModelEvent) *DecoderError {
+				obj, err := ParseJSONObjectFrame(ev.Data)
+				if err != nil {
+					return NewDecoderInvalid(err)
+				}
+				if DetectSSEErrorFrame(obj) {
+					return NewDecoderStreamError(obj)
+				}
+				return nil
+			},
+		}
+
+		// 1. 70 KiB valid JSON SSE error frame -> Truncated=true, len(Body) <= 65536, JSON=nil.
+		hugeErrorFrame := `{"error":{"type":"gateway_reset","code":502,"detail":"` + strings.Repeat("x", 70_000) + `"}}`
+		reqCtx1, cancel1 := context.WithCancelCause(t.Context())
+		defer cancel1(nil)
+		s1 := RunSSEStream(&OpenedSSEResponse{
+			Response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "X-Request-Id": []string{"req-huge-err"}},
+				Body:       io.NopCloser(strings.NewReader("data: " + hugeErrorFrame + "\n\n")),
+			},
+			ReqCtx:    reqCtx1,
+			CancelReq: cancel1,
+			Started:   time.Now(),
+		}, 1024*1024, 5_000, dec)
+		defer s1.Close()
+
+		_, err1 := s1.Next(t.Context())
+		me1, ok := errors.AsModelError(err1)
+		if !ok || me1.Code != "transport" || me1.Raw == nil {
+			t.Fatalf("expected transport ModelError with Raw for 70 KiB SSE error frame, got %+v", err1)
+		}
+		if !me1.Raw.Truncated || len(me1.Raw.Body) > errors.MaxRawErrorBodyBytes || len(me1.Raw.Body) == 0 || me1.Raw.JSON != nil {
+			t.Fatalf("70 KiB SSE error frame raw invariant violated: trunc=%v len=%d jsonNil=%v", me1.Raw.Truncated, len(me1.Raw.Body), me1.Raw.JSON == nil)
+		}
+
+		// 2. Compact JSON <= 64 KiB padded with whitespace to > 64 KiB -> enrichSSEModelError MUST clear pre-set Raw.JSON!
+		paddedErrorFrame := `{"error":{"type":"gateway_reset","code":502,"msg":"ok"}}` + strings.Repeat(" ", 70_000)
+		reqCtxPad, cancelPad := context.WithCancelCause(t.Context())
+		defer cancelPad(nil)
+		sPad := RunSSEStream(&OpenedSSEResponse{
+			Response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: " + paddedErrorFrame + "\n\n")),
+			},
+			ReqCtx:    reqCtxPad,
+			CancelReq: cancelPad,
+			Started:   time.Now(),
+		}, 1024*1024, 5_000, dec)
+		defer sPad.Close()
+
+		_, errPad := sPad.Next(t.Context())
+		mePad, ok := errors.AsModelError(errPad)
+		if !ok || mePad.Raw == nil || !mePad.Raw.Truncated || len(mePad.Raw.Body) > errors.MaxRawErrorBodyBytes || mePad.Raw.JSON != nil {
+			t.Fatalf("whitespace-padded 70 KiB SSE frame must clear pre-set Raw.JSON: raw=%+v", mePad.Raw)
+		}
+
+		// 3. 70 KiB JSON array SSE frame (non-object-frame) via ParseJSONObjectFrame AND RunSSEStream -> Truncated=true, len(Body) <= 65536, JSON=nil.
+		hugeArrayFrame := `["` + strings.Repeat("a", 70_000) + `"]`
+		_, parseErr := ParseJSONObjectFrame(hugeArrayFrame)
+		meArrDirect, ok := errors.AsModelError(parseErr)
+		if !ok || meArrDirect.Code != "invalid-stream" || meArrDirect.Details["reason"] != "non-object-frame" || meArrDirect.Raw == nil {
+			t.Fatalf("expected non-object-frame ModelError, got %+v", parseErr)
+		}
+		if !meArrDirect.Raw.Truncated || len(meArrDirect.Raw.Body) > errors.MaxRawErrorBodyBytes || meArrDirect.Raw.JSON != nil {
+			t.Fatalf("ParseJSONObjectFrame 70 KiB array raw invariant violated: trunc=%v len=%d jsonNil=%v", meArrDirect.Raw.Truncated, len(meArrDirect.Raw.Body), meArrDirect.Raw.JSON == nil)
+		}
+
+		reqCtx2, cancel2 := context.WithCancelCause(t.Context())
+		defer cancel2(nil)
+		s2 := RunSSEStream(&OpenedSSEResponse{
+			Response: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}, "X-Request-Id": []string{"req-huge-arr"}},
+				Body:       io.NopCloser(strings.NewReader("data: " + hugeArrayFrame + "\n\n")),
+			},
+			ReqCtx:    reqCtx2,
+			CancelReq: cancel2,
+			Started:   time.Now(),
+		}, 1024*1024, 5_000, dec)
+		defer s2.Close()
+
+		_, err2 := s2.Next(t.Context())
+		me2, ok := errors.AsModelError(err2)
+		if !ok || me2.Code != "invalid-stream" || me2.Details["reason"] != "non-object-frame" || me2.Raw == nil {
+			t.Fatalf("expected non-object-frame via RunSSEStream, got %+v", err2)
+		}
+		if !me2.Raw.Truncated || len(me2.Raw.Body) > errors.MaxRawErrorBodyBytes || me2.Raw.JSON != nil {
+			t.Fatalf("70 KiB JSON array SSE frame raw invariant violated: trunc=%v len=%d jsonNil=%v", me2.Raw.Truncated, len(me2.Raw.Body), me2.Raw.JSON == nil)
+		}
+	})
+
+	t.Run("NonSSE2xxStreamReadExceptionPreservesRetryAfterAndScrubsCause", func(t *testing.T) {
+		var readOnce atomic.Bool
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header: http.Header{
+						"Content-Type": []string{"application/json"},
+						"Retry-After":  []string{"17"},
+						"X-Request-Id": []string{"req-nonsse-read"},
+					},
+					Body: &funcReadCloser{readFn: func(p []byte) (int, error) {
+						if !readOnce.Swap(true) {
+							return copy(p, `{"partial":`), nil
+						}
+						return 0, stderrors.New("read tcp via https://user:p@ss@proxy.example.com:3128: connection reset")
+					}},
+				}, nil
+			}),
+		}
+		_, err := OpenSSEResponse(t.Context(), client, ModelRequest{
+			Provider:   map[string]any{"id": "p", "type": "chat-completions", "baseUrl": "https://api.example.com/v1", "auth": map[string]any{"scheme": "bearer"}},
+			Credential: "tok",
+		}, "chat/completions", nil, map[string]any{"model": "m"})
+		me, ok := errors.AsModelError(err)
+		if !ok || me.Code != "transport" || me.Raw == nil {
+			t.Fatalf("expected transport ModelError with Raw, got %+v", err)
+		}
+		tr, _ := me.Details["transport"].(map[string]any)
+		if tr["source"] != "stream-read-exception" {
+			t.Fatalf("expected stream-read-exception, got details=%#v", me.Details)
+		}
+		if me.Raw.HTTPStatus == nil || *me.Raw.HTTPStatus != 200 ||
+			me.Raw.ContentType != "application/json" ||
+			me.Raw.RetryAfter != "17" ||
+			me.Raw.RequestID != "req-nonsse-read" {
+			t.Fatalf("2xx non-SSE stream-read-exception raw headers mismatch: %+v", me.Raw)
+		}
+		if strings.Contains(me.Raw.Cause, "p@ss") || !strings.Contains(me.Raw.Cause, "https://***@proxy.example.com:3128") {
+			t.Fatalf("2xx non-SSE stream-read-exception Cause not scrubbed: %q", me.Raw.Cause)
+		}
+	})
+}
+
+type funcSSEDecoder struct {
+	pushFn func(SSEEvent, *[]ModelEvent) *DecoderError
+}
+
+func (f funcSSEDecoder) Push(ev SSEEvent, out *[]ModelEvent) *DecoderError { return f.pushFn(ev, out) }
+func (f funcSSEDecoder) Finish(_ *[]ModelEvent) *DecoderError              { return nil }

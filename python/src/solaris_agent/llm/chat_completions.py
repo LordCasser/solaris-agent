@@ -47,6 +47,7 @@ from .wire import (
     _stream_error,
     _stream_limits,
     _unique_wire_entry,
+    extract_sse_response_meta,
     has_sse_error_frame,
     merge_tool_identity,
     open_sse_response,
@@ -804,11 +805,15 @@ class ChatCompletions:
             def _track_bytes(n: int) -> None:
                 stream_bytes_box[0] = n
 
+            raw_status, raw_ct, raw_req_id = extract_sse_response_meta(response)
             async for event in run_sse_stream(
                 response.content.iter_chunked(STREAM_CHUNK),
                 decoder,
                 stream_limit=stream_limit,
                 started=started,
                 on_bytes=_track_bytes,
+                http_status=raw_status,
+                content_type=raw_ct,
+                request_id=raw_req_id,
             ):
                 yield event

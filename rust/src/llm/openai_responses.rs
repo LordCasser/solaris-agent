@@ -312,6 +312,7 @@ pub(crate) fn wire_body(payload: &Value, active_model_key: Option<&str>) -> Valu
                     "name": t.get("name"),
                     "description": t.get("description"),
                     "parameters": t.get("parameters"),
+                    "strict": false,
                 })
             })
             .collect();
@@ -772,7 +773,7 @@ impl ResponsesStreamDecoder {
 impl SseStreamDecoder for ResponsesStreamDecoder {
     fn push(
         &mut self,
-        event: SseEvent,
+        event: &SseEvent,
         out: &mut Vec<Value>,
     ) -> std::result::Result<(), DecoderError> {
         let trimmed = event.data.trim();
@@ -1987,11 +1988,11 @@ mod tests {
             json!({"type": "response.completed", "response": {"status": "completed", "usage": {"input_tokens": 10, "output_tokens": 5, "input_tokens_details": {"cache_creation_tokens": 3}}}}),
         ];
         for f in frames {
-            dec.push(SseEvent { event: None, data: f.to_string() }, &mut out)
+            dec.push(&SseEvent { event: None, data: f.to_string() }, &mut out)
                 .unwrap();
         }
         // Post-completed `[DONE]` is allowed & skipped!
-        dec.push(SseEvent { event: None, data: "[DONE]".to_owned() }, &mut out)
+        dec.push(&SseEvent { event: None, data: "[DONE]".to_owned() }, &mut out)
             .unwrap();
         // No premature `result` emitted before EOF finish()!
         assert!(out.iter().all(|e| e["type"] != "result"));
@@ -2024,7 +2025,7 @@ mod tests {
         let mut dec2 = ResponsesStreamDecoder::new(1024 * 1024, false);
         let mut out2 = Vec::new();
         dec2.push(
-            SseEvent {
+            &SseEvent {
                 event: None,
                 data: json!({"type": "response.completed", "response": {"status": "completed"}}).to_string(),
             },
@@ -2033,7 +2034,7 @@ mod tests {
         .unwrap();
         let err = dec2
             .push(
-                SseEvent {
+                &SseEvent {
                     event: None,
                     data: json!({"type": "response.completed", "response": {"status": "completed"}}).to_string(),
                 },
@@ -2053,7 +2054,7 @@ mod tests {
         let mut out3 = Vec::new();
         let err = dec3
             .push(
-                SseEvent {
+                &SseEvent {
                     event: None,
                     data: json!({"type": "response.completed", "response": {"status": "failed", "usage": {"input_tokens": 7}}}).to_string(),
                 },
@@ -2074,7 +2075,7 @@ mod tests {
         let mut dec4 = ResponsesStreamDecoder::new(1024 * 1024, false);
         let mut out4 = Vec::new();
         dec4.push(
-            SseEvent {
+            &SseEvent {
                 event: None,
                 data: json!({"type": "response.incomplete", "response": {"status": "incomplete"}}).to_string(),
             },
@@ -2101,7 +2102,7 @@ mod tests {
                 ]
             }}),
         ] {
-            dec.push(SseEvent { event: None, data: f.to_string() }, &mut out).unwrap();
+            dec.push(&SseEvent { event: None, data: f.to_string() }, &mut out).unwrap();
         }
         dec.finish(&mut out).unwrap();
         assert_eq!(out.last().unwrap()["text"], "Alpha Beta");
@@ -2119,7 +2120,7 @@ mod tests {
                 "output": [{"type": "message", "content": [{"type": "output_text", "text": "One Two"}]}]
             }}),
         ] {
-            dec_u.push(SseEvent { event: None, data: f.to_string() }, &mut out_u).unwrap();
+            dec_u.push(&SseEvent { event: None, data: f.to_string() }, &mut out_u).unwrap();
         }
         dec_u.finish(&mut out_u).unwrap();
         assert_eq!(out_u.last().unwrap()["text"], "One Two");
@@ -2140,7 +2141,7 @@ mod tests {
                 ]
             }}),
         ] {
-            dec_sp.push(SseEvent { event: None, data: f.to_string() }, &mut out_sp).unwrap();
+            dec_sp.push(&SseEvent { event: None, data: f.to_string() }, &mut out_sp).unwrap();
         }
         dec_sp.finish(&mut out_sp).unwrap();
         assert_eq!(out_sp.last().unwrap()["text"], "M1 M2");
@@ -2179,7 +2180,7 @@ mod tests {
             let mut o = Vec::new();
             let mut last_res = Ok(());
             for f in case {
-                last_res = d.push(SseEvent { event: None, data: f.to_string() }, &mut o);
+                last_res = d.push(&SseEvent { event: None, data: f.to_string() }, &mut o);
                 if last_res.is_err() {
                     break;
                 }
@@ -2208,7 +2209,7 @@ mod tests {
             json!({"type": "response.reasoning_summary_text.done", "output_index": 0, "summary_index": 1, "text": "Part 1"}),
             json!({"type": "response.completed", "response": {"status": "completed"}}),
         ] {
-            dec_sum.push(SseEvent { event: None, data: f.to_string() }, &mut out_sum).unwrap();
+            dec_sum.push(&SseEvent { event: None, data: f.to_string() }, &mut out_sum).unwrap();
         }
         dec_sum.finish(&mut out_sum).unwrap();
         let deltas: String = out_sum
@@ -2229,14 +2230,14 @@ mod tests {
             let mut d = ResponsesStreamDecoder::new(1024 * 1024, false);
             let mut o = Vec::new();
             d.push(
-                SseEvent {
+                &SseEvent {
                     event: None,
                     data: json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "function_call", "id": "fc_orig", "call_id": "c1", "name": "f"}}).to_string(),
                 },
                 &mut o,
             )
             .unwrap();
-            match d.push(SseEvent { event: None, data: bad_ev.to_string() }, &mut o).unwrap_err() {
+            match d.push(&SseEvent { event: None, data: bad_ev.to_string() }, &mut o).unwrap_err() {
                 DecoderError::Invalid(e) => {
                     assert_eq!(
                         e.details,
@@ -2253,7 +2254,7 @@ mod tests {
         ] {
             let mut d = ResponsesStreamDecoder::new(1024 * 1024, false);
             let mut o = Vec::new();
-            match d.push(SseEvent { event: None, data: bad_type_ev.to_string() }, &mut o).unwrap_err() {
+            match d.push(&SseEvent { event: None, data: bad_type_ev.to_string() }, &mut o).unwrap_err() {
                 DecoderError::Invalid(e) => {
                     assert_eq!(
                         e.details,
@@ -2271,7 +2272,7 @@ mod tests {
         let mut out_f = Vec::new();
         let err = dec_f
             .push(
-                SseEvent {
+                &SseEvent {
                     event: None,
                     data: json!({
                         "type": "response.failed",
@@ -2354,5 +2355,61 @@ mod tests {
         let wire = body["input"].to_string();
         assert!(!wire.contains("enc_orphan_summary"));
         assert!(!wire.contains("enc_orphan_content"));
+    }
+
+    #[test]
+    fn function_tools_explicitly_set_strict_false_while_json_schema_format_keeps_strict_true() {
+        let payload = json!({
+            "model": "gpt-5",
+            "maxOutputTokens": 1024,
+            "messages": [{"role": "user", "content": "search alerts"}],
+            "tools": [
+                {
+                    "name": "search_tools",
+                    "description": "Search or admit deferred tools",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "query": {"type": "string"},
+                            "group": {"type": "string"},
+                            "limit": {"type": "integer"},
+                            "names": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
+                {
+                    "name": "triage_alert",
+                    "description": "Triage alert with optional note",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "alert_id": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["alert_id"],
+                    },
+                },
+            ],
+            "responseFormat": {
+                "type": "json_schema",
+                "name": "triage_result",
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {"ok": {"type": "boolean"}},
+                    "required": ["ok"],
+                },
+            },
+        });
+        let body = wire_body(&payload, Some("oai/gpt-5"));
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        for tool in tools {
+            assert_eq!(tool["type"], "function");
+            assert_eq!(tool["strict"], json!(false));
+        }
+        assert_eq!(body["text"]["format"]["type"], "json_schema");
+        assert_eq!(body["text"]["format"]["strict"], json!(true));
     }
 }

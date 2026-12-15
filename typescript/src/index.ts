@@ -1,7 +1,7 @@
 /** Public package entrypoint for `solaris-agent` (unified multi-conversation TypeScript SDK). */
 
 // Server & Session lifecycle
-export { createAgentServer } from './server/agentServer.js';
+export { createAgentServer, DEFAULT_MODEL_ERROR_POLICY } from './server/agentServer.js';
 export type {
   AgentServer,
   AgentServerOptions,
@@ -11,6 +11,7 @@ export type {
   BindingFallbackPolicy,
   BindingFallbackReason,
   CreateSessionOptions,
+  DefaultModelErrorDecision,
   ForkSessionOptions,
   InspectorConversationSummary,
   InspectorSessionView,
@@ -20,9 +21,14 @@ export type {
   ListToolsFilter,
   ModelCapabilitySummary,
   ModelDefaultsSnapshot,
+  ModelErrorContext,
+  ModelErrorDecision,
+  ModelErrorPolicy,
+  ModelErrorSnapshot,
   OpenSessionOptions,
   ProfileModelDefaults,
   ResolveBindingFallback,
+  ResolveModelErrorPolicy,
   ServerToolView,
   SessionSummary,
   SessionSummaryStatus,
@@ -246,6 +252,7 @@ export type {
   TransportDiagnostic,
   TransportSource,
   UpstreamDiagnostic,
+  UpstreamRawError,
 } from './errors/modelError.js';
 
 // Protocol & LLM types

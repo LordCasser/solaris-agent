@@ -1,13 +1,47 @@
-"""JSON deep-copy, strict finite RFC 8259 parsing, and serialized UTF-8 byte-budget helpers."""
+"""JSON deep-copy, strict finite RFC 8259 parsing, read-only freezing, and UTF-8 byte-budget helpers."""
 
+from collections.abc import Mapping
 import json
 import math
+from types import MappingProxyType
 from typing import Any
 
 
 def clone(value: Any) -> Any:
     """Return an independent copy of a JSON-compatible value."""
     return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+
+
+def freeze_readonly_value(value: Any, _seen: set[int] | None = None) -> Any:
+    """Recursively wrap mappings in ``MappingProxyType`` and sequences in ``tuple`` for read-only isolation."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return value
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
+        return None
+    if isinstance(value, Mapping):
+        _seen.add(obj_id)
+        try:
+            return MappingProxyType({k: freeze_readonly_value(v, _seen) for k, v in value.items()})
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(value, (list, tuple)):
+        _seen.add(obj_id)
+        try:
+            return tuple(freeze_readonly_value(item, _seen) for item in value)
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(value, (set, frozenset)):
+        _seen.add(obj_id)
+        try:
+            return frozenset(freeze_readonly_value(item, _seen) for item in value)
+        except TypeError:
+            return tuple(freeze_readonly_value(item, _seen) for item in value)
+        finally:
+            _seen.discard(obj_id)
+    return value
 
 
 def sanitize_utf8(s: str) -> str:

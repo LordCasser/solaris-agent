@@ -106,6 +106,22 @@ test('discovery and invalid selection leave schemas hidden, while exact and orde
   for (const id of ['unknown', 'mixed', 'out-of-range', 'field']) {
     assert.equal(receipt(discovered, id).error.code, 'invalid-arguments');
   }
+  assert.deepEqual(receipt(discovered, 'mixed').error.details, {
+    field: 'names',
+    reason: 'mutually-exclusive',
+    unexpectedKeys: ['query'],
+  });
+  assert.deepEqual(receipt(discovered, 'field').error.details, {
+    reason: 'unexpected-keys',
+    unexpectedKeys: ['unexpected'],
+  });
+  assert.deepEqual(receipt(discovered, 'unknown').error.details, {
+    field: 'names',
+    name: 'missing',
+  });
+  assert.deepEqual(receipt(discovered, 'out-of-range').error.details, {
+    field: 'limit',
+  });
   assert.equal(receipt(discovered, 'guess').error.code, 'unknown-tool');
   assert.deepEqual(discovered.payload.tools?.map(tool => tool.name), ['search_tools', 'read_artifact']);
   assert.deepEqual(receipt(scoped, 'exact').admitted, [zeta]);

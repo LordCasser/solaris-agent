@@ -10,19 +10,20 @@ use std::time::Instant;
 use async_stream::try_stream;
 use reqwest::{
     Url,
-    header::{ACCEPT, CONTENT_TYPE, RETRY_AFTER},
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, RETRY_AFTER},
 };
 use serde_json::{Map, Value, json};
 
 use super::proxy::{TransportClient, resolve_env_proxy_for_url};
 use super::sse::{FRAME_LIMIT, SseError, SseEvent, SseParser};
 use super::transport_diagnostics::{
-    TransportExtra, bound_upstream_message, clamp_bytes, clamp_elapsed_ms,
-    emit_transport_diagnostic, invalid_stream_error, parse_retry_after_ms,
+    MAX_RAW_BODY_BYTES, TransportExtra, bound_raw_header_value, bound_upstream_message,
+    clamp_bytes, clamp_elapsed_ms, emit_transport_diagnostic, format_error_cause,
+    invalid_stream_error, parse_retry_after_ms, truncate_utf8_bytes,
 };
 use super::usage::safe_non_negative_int;
 use crate::{
-    errors::{Error, Result},
+    errors::{Error, Result, UpstreamRawError},
     llm::ModelStream,
 };
 
@@ -40,7 +41,83 @@ pub(crate) const STREAM_CHUNK: usize = 8192;
 pub(crate) const MAX_TOOL_CALLS: usize = 64;
 
 /// 2xx non-SSE diagnostic cap (64 KiB; 1 extra byte is read solely to detect truncation).
-pub(crate) const NON_SSE_LIMIT: usize = 64 * 1024;
+pub(crate) const NON_SSE_LIMIT: usize = MAX_RAW_BODY_BYTES;
+
+/// Precedence order for upstream request tracing headers attached to [`UpstreamRawError::request_id`].
+const REQUEST_ID_HEADERS: [&str; 5] = [
+    "x-request-id",
+    "request-id",
+    "openai-request-id",
+    "anthropic-request-id",
+    "cf-ray",
+];
+
+fn extract_header_value(headers: &HeaderMap, name: HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .and_then(bound_raw_header_value)
+}
+
+fn extract_request_id(headers: &HeaderMap) -> Option<String> {
+    for &name in &REQUEST_ID_HEADERS {
+        if let Some(val) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(bound_raw_header_value)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn extract_raw_body_from_bytes(buf: &[u8], already_truncated: bool) -> (Option<String>, bool) {
+    let truncated = already_truncated || buf.len() > MAX_RAW_BODY_BYTES;
+    let sample = &buf[..buf.len().min(MAX_RAW_BODY_BYTES)];
+    if sample.is_empty() {
+        return (None, truncated);
+    }
+    let body = match std::str::from_utf8(sample) {
+        Ok(text) => text.to_owned(),
+        Err(err)
+            if truncated
+                && err.error_len().is_none()
+                && err.valid_up_to() + 3 >= sample.len() =>
+        {
+            std::str::from_utf8(&sample[..err.valid_up_to()])
+                .unwrap_or("")
+                .to_owned()
+        }
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(sample);
+            truncate_utf8_bytes(&lossy, MAX_RAW_BODY_BYTES).to_owned()
+        }
+    };
+    if body.is_empty() {
+        (None, truncated)
+    } else {
+        (Some(body), truncated)
+    }
+}
+
+fn extract_raw_body_from_str(text: &str) -> (Option<String>, bool) {
+    if text.is_empty() {
+        return (None, false);
+    }
+    let truncated = text.len() > MAX_RAW_BODY_BYTES;
+    let bounded = truncate_utf8_bytes(text, MAX_RAW_BODY_BYTES);
+    if bounded.is_empty() {
+        (None, truncated)
+    } else {
+        (Some(bounded.to_owned()), truncated)
+    }
+}
+
+fn parse_full_json_bytes(buf: &[u8]) -> Option<Value> {
+    let stripped = buf.strip_prefix(b"\xef\xbb\xbf").unwrap_or(buf);
+    serde_json::from_slice::<Value>(stripped).ok()
+}
 
 const CONTEXT_OVERFLOW_CODES: [&str; 3] = [
     "context_length_exceeded",
@@ -341,11 +418,31 @@ pub(crate) fn add_semantic(total: u64, value: &str, limit: u64) -> Result<u64> {
 
 /// Parse an SSE event's `data` payload strictly as a finite RFC 8259 JSON object.
 pub(crate) fn parse_json_object_frame(data: &str) -> Result<Map<String, Value>> {
-    let parsed: Value =
-        serde_json::from_str(data).map_err(|_| invalid_stream_error("malformed-json"))?;
-    match parsed {
-        Value::Object(map) => Ok(map),
-        _ => Err(invalid_stream_error("non-object-frame")),
+    match serde_json::from_str::<Value>(data) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(other) => {
+            let (body, truncated) = extract_raw_body_from_str(data);
+            Err(
+                invalid_stream_error("non-object-frame").with_raw(UpstreamRawError {
+                    http_status: Some(200),
+                    body,
+                    truncated,
+                    json: if truncated { None } else { Some(other) },
+                    ..Default::default()
+                }),
+            )
+        }
+        Err(_) => {
+            let (body, truncated) = extract_raw_body_from_str(data);
+            Err(
+                invalid_stream_error("malformed-json").with_raw(UpstreamRawError {
+                    http_status: Some(200),
+                    body,
+                    truncated,
+                    ..Default::default()
+                }),
+            )
+        }
     }
 }
 
@@ -704,8 +801,31 @@ fn classify_stream_error_object(
         }
         return with_status_and_upstream(failure, embedded, upstream);
     }
-    let (code, retryable) = exact.unwrap_or(("model-error", false));
-    with_optional_upstream(model_error(code, retryable), upstream)
+    if let Some((code, retryable)) = exact {
+        return with_optional_upstream(model_error(code, retryable), upstream);
+    }
+    // Layer 1a (`model-catalog@1.2.0`): strictly right before the unknown `model-error` fallback
+    // (AFTER `token_class` including explicit `api_error`, AFTER overflow, AFTER `embeddedStatus`),
+    // match exact structured `provider_protocol_error` in `[code, error_type, type_candidate]`.
+    let candidates = [
+        error.get("code").and_then(Value::as_str),
+        error.get("error_type").and_then(Value::as_str),
+        error
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|t| !(is_flat_envelope && *t == "error")),
+    ];
+    if candidates
+        .into_iter()
+        .flatten()
+        .any(|value| value == "provider_protocol_error")
+    {
+        return with_optional_upstream(
+            transport_error("sse-error-token", started, Some(bytes), None),
+            upstream,
+        );
+    }
+    with_optional_upstream(model_error("model-error", false), upstream)
 }
 
 /// Classify an already-extracted inner error value (object or non-object) from an SSE error frame.
@@ -719,21 +839,29 @@ pub(crate) fn stream_error(value: &Value, started: Instant, bytes: u64) -> Error
 
 /// Classify a full SSE JSON error frame using unified envelope extraction.
 pub(crate) fn classify_sse_error_frame(raw: &Value, started: Instant, bytes: u64) -> Error {
-    if let Some(extracted) = extract_error_object(raw, false) {
-        return classify_stream_error_object(
+    let err = if let Some(extracted) = extract_error_object(raw, false) {
+        classify_stream_error_object(
             extracted.obj,
             extracted.is_flat_envelope,
             started,
             bytes,
-        );
-    }
-    if raw.get("error").is_some_and(truthy) {
-        return model_error("model-error", false);
-    }
-    if let Some(obj) = raw.as_object() {
-        return classify_stream_error_object(obj, true, started, bytes);
-    }
-    model_error("model-error", false)
+        )
+    } else if raw.get("error").is_some_and(truthy) {
+        model_error("model-error", false)
+    } else if let Some(obj) = raw.as_object() {
+        classify_stream_error_object(obj, true, started, bytes)
+    } else {
+        model_error("model-error", false)
+    };
+    let serialized = raw.to_string();
+    let (body, truncated) = extract_raw_body_from_str(&serialized);
+    err.with_raw(UpstreamRawError {
+        http_status: Some(200),
+        body,
+        truncated,
+        json: if truncated { None } else { Some(raw.clone()) },
+        ..Default::default()
+    })
 }
 
 fn short_token(value: Option<&Value>) -> Option<&str> {
@@ -786,18 +914,32 @@ pub(crate) fn non_sse_error(
     bytes: u64,
 ) -> Error {
     let parsed = bounded_text(sample, truncated).and_then(first_json_object);
-    if let Some(ref value) = parsed
+    let err = if let Some(ref value) = parsed
         && let Some(extracted) = extract_error_object(value, false)
     {
-        return classify_non_sse_error_object(
+        classify_non_sse_error_object(
             status,
             extracted.obj,
             extracted.is_flat_envelope,
             started,
             bytes,
-        );
-    }
-    invalid_stream_seen(status, parsed.as_ref())
+        )
+    } else {
+        invalid_stream_seen(status, parsed.as_ref())
+    };
+    let (body, is_truncated) = extract_raw_body_from_bytes(sample, truncated);
+    let json_val = if !is_truncated {
+        parse_full_json_bytes(sample)
+    } else {
+        None
+    };
+    err.with_raw(UpstreamRawError {
+        http_status: Some(status),
+        body,
+        truncated: is_truncated,
+        json: json_val,
+        ..Default::default()
+    })
 }
 
 // ==================== HTTP SSE Transport Opener ====================
@@ -972,12 +1114,19 @@ pub(crate) async fn open_sse_response(
     // In `ProxyConfig::Env` mode, pre-validate any selected env proxy BEFORE sending so malformed
     // or unsupported-scheme (e.g. `socks5://`) values fail closed with `transport`/`send-exception`.
     if transport.is_env_mode() {
-        resolve_env_proxy_for_url(&url)
-            .map_err(|_| transport_error("send-exception", started, None, None))?;
+        resolve_env_proxy_for_url(&url).map_err(|_| {
+            transport_error("send-exception", started, None, None).with_raw(UpstreamRawError {
+                cause: Some("invalid environment proxy configuration".to_owned()),
+                ..Default::default()
+            })
+        })?;
     }
-    let client = transport
-        .client()
-        .map_err(|_| transport_error("send-exception", started, None, None))?;
+    let client = transport.client().map_err(|_| {
+        transport_error("send-exception", started, None, None).with_raw(UpstreamRawError {
+            cause: Some("failed to initialize HTTP transport client".to_owned()),
+            ..Default::default()
+        })
+    })?;
     let mut builder = client
         .post(url)
         .header(CONTENT_TYPE, "application/json")
@@ -1016,15 +1165,21 @@ pub(crate) async fn open_sse_response(
             .unwrap_or("x-api-key");
         builder.header(name, secret)
     };
-    let response = builder
-        .send()
-        .await
-        .map_err(|_| transport_error("send-exception", started, None, None))?;
+    let response = builder.send().await.map_err(|err| {
+        transport_error("send-exception", started, None, None).with_raw(UpstreamRawError {
+            cause: Some(format_error_cause(&err)),
+            ..Default::default()
+        })
+    })?;
     let status = response.status().as_u16();
     if !response.status().is_success() {
-        // Direct HTTP forward proxy 407 fast-return: non-retryable `invalid-request`, zero details.
+        // Direct HTTP forward proxy 407 fast-return: non-retryable `invalid-request`, zero details,
+        // zero body read, and `raw` carrying ONLY `http_status: Some(407)`.
         if status == 407 {
-            return Err(model_error("invalid-request", false));
+            return Err(model_error("invalid-request", false).with_raw(UpstreamRawError {
+                http_status: Some(407),
+                ..Default::default()
+            }));
         }
         // Parse Retry-After BEFORE consuming response body (real HTTP 429 / 503 / 529).
         let retry_after_ms = if matches!(status, 429 | 503 | 529) {
@@ -1041,6 +1196,9 @@ pub(crate) async fn open_sse_response(
             .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+        let raw_content_type = extract_header_value(response.headers(), CONTENT_TYPE);
+        let raw_retry_after = extract_header_value(response.headers(), RETRY_AFTER);
+        let raw_request_id = extract_request_id(response.headers());
         let mut error_body = response.bytes_stream();
         let mut body_buf = Vec::new();
         while body_buf.len() <= NON_SSE_LIMIT {
@@ -1078,6 +1236,22 @@ pub(crate) async fn open_sse_response(
         } else {
             failure = with_status_and_upstream(failure, status, body_info.upstream);
         }
+        let (raw_body, raw_truncated) = extract_raw_body_from_bytes(&body_buf, false);
+        let raw_json = if !raw_truncated {
+            parse_full_json_bytes(&body_buf)
+        } else {
+            None
+        };
+        failure = failure.with_raw(UpstreamRawError {
+            http_status: Some(status),
+            content_type: raw_content_type,
+            retry_after: raw_retry_after,
+            request_id: raw_request_id,
+            body: raw_body,
+            truncated: raw_truncated,
+            json: raw_json,
+            cause: None,
+        });
         return Err(failure);
     }
     if !response
@@ -1086,6 +1260,9 @@ pub(crate) async fn open_sse_response(
         .and_then(|v| v.to_str().ok())
         .is_some_and(is_sse_content_type)
     {
+        let raw_content_type = extract_header_value(response.headers(), CONTENT_TYPE);
+        let raw_retry_after = extract_header_value(response.headers(), RETRY_AFTER);
+        let raw_request_id = extract_request_id(response.headers());
         let mut body_stream = response.bytes_stream();
         let mut sample = Vec::with_capacity(NON_SSE_LIMIT + 1);
         while sample.len() <= NON_SSE_LIMIT {
@@ -1094,26 +1271,40 @@ pub(crate) async fn open_sse_response(
             };
             let chunk = match chunk {
                 Ok(c) => c,
-                Err(_) => {
+                Err(err) => {
                     return Err(transport_error(
                         "stream-read-exception",
                         started,
                         Some(sample.len() as u64),
                         None,
-                    ));
+                    )
+                    .with_raw(UpstreamRawError {
+                        http_status: Some(status),
+                        content_type: raw_content_type,
+                        retry_after: raw_retry_after,
+                        request_id: raw_request_id,
+                        cause: Some(format_error_cause(&err)),
+                        ..Default::default()
+                    }));
                 }
             };
             let room = NON_SSE_LIMIT + 1 - sample.len();
             sample.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
         let truncated = sample.len() > NON_SSE_LIMIT;
-        return Err(non_sse_error(
+        let mut failure = non_sse_error(
             status,
             &sample,
             truncated,
             started,
             sample.len() as u64,
-        ));
+        );
+        if let Some(ref mut raw) = failure.raw {
+            raw.content_type = raw_content_type;
+            raw.retry_after = raw_retry_after;
+            raw.request_id = raw_request_id;
+        }
+        return Err(failure);
     }
     Ok((response, started))
 }
@@ -1141,18 +1332,107 @@ impl From<Error> for DecoderError {
 pub(crate) trait SseStreamDecoder: Send + 'static {
     fn push(
         &mut self,
-        event: SseEvent,
+        event: &SseEvent,
         out: &mut Vec<Value>,
     ) -> std::result::Result<(), DecoderError>;
 
     fn finish(&mut self, out: &mut Vec<Value>) -> std::result::Result<(), DecoderError>;
 }
 
-fn translate_decoder_error(err: DecoderError, started: Instant, total_bytes: u64) -> Error {
+#[derive(Clone, Debug)]
+struct SseResponseMeta {
+    http_status: u16,
+    content_type: Option<String>,
+    request_id: Option<String>,
+}
+
+impl SseResponseMeta {
+    fn from_response(response: &reqwest::Response) -> Self {
+        Self {
+            http_status: response.status().as_u16(),
+            content_type: extract_header_value(response.headers(), CONTENT_TYPE),
+            request_id: extract_request_id(response.headers()),
+        }
+    }
+
+    fn base_raw(&self) -> UpstreamRawError {
+        UpstreamRawError {
+            http_status: Some(self.http_status),
+            content_type: self.content_type.clone(),
+            request_id: self.request_id.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+fn translate_decoder_error(
+    err: DecoderError,
+    started: Instant,
+    total_bytes: u64,
+    meta: &SseResponseMeta,
+    frame_data: Option<&str>,
+) -> Error {
     match err {
-        DecoderError::Invalid(e) => e,
-        DecoderError::IncompleteStream => incomplete_stream_error(started, Some(total_bytes)),
-        DecoderError::StreamError(raw) => classify_sse_error_frame(&raw, started, total_bytes),
+        DecoderError::Invalid(mut e) => {
+            if let Some(data) = frame_data {
+                let (body, truncated) = extract_raw_body_from_str(data);
+                let json_val = if truncated {
+                    None
+                } else {
+                    e.raw
+                        .as_mut()
+                        .and_then(|r| r.json.take())
+                        .or_else(|| serde_json::from_str::<Value>(data).ok())
+                };
+                e.raw = Some(UpstreamRawError {
+                    http_status: Some(meta.http_status),
+                    content_type: meta.content_type.clone(),
+                    retry_after: None,
+                    request_id: meta.request_id.clone(),
+                    body,
+                    truncated,
+                    json: json_val,
+                    cause: None,
+                });
+            } else if e.raw.is_none() {
+                e.raw = Some(meta.base_raw());
+            }
+            e
+        }
+        DecoderError::IncompleteStream => {
+            incomplete_stream_error(started, Some(total_bytes)).with_raw(meta.base_raw())
+        }
+        DecoderError::StreamError(raw_val) => {
+            let mut err = classify_sse_error_frame(&raw_val, started, total_bytes);
+            let (body, truncated, json_val) = match frame_data {
+                Some(data) => {
+                    let (b, t) = extract_raw_body_from_str(data);
+                    let j = if t {
+                        None
+                    } else {
+                        serde_json::from_str::<Value>(data).ok().or(Some(raw_val))
+                    };
+                    (b, t, j)
+                }
+                None => {
+                    let serialized = raw_val.to_string();
+                    let (b, t) = extract_raw_body_from_str(&serialized);
+                    let j = if t { None } else { Some(raw_val) };
+                    (b, t, j)
+                }
+            };
+            err.raw = Some(UpstreamRawError {
+                http_status: Some(meta.http_status),
+                content_type: meta.content_type.clone(),
+                retry_after: None,
+                request_id: meta.request_id.clone(),
+                body,
+                truncated,
+                json: json_val,
+                cause: None,
+            });
+            err
+        }
     }
 }
 
@@ -1165,6 +1445,7 @@ pub(crate) fn run_sse_stream<D: SseStreamDecoder>(
     stream_limit: u64,
     mut decoder: D,
 ) -> ModelStream {
+    let meta = SseResponseMeta::from_response(&response);
     let mut bytes = response.bytes_stream();
     let stream = try_stream! {
         let mut parser = SseParser::new(stream_limit, FRAME_LIMIT);
@@ -1173,13 +1454,16 @@ pub(crate) fn run_sse_stream<D: SseStreamDecoder>(
         while let Some(chunk) = futures_util::StreamExt::next(&mut bytes).await {
             let chunk = match chunk {
                 Ok(c) => c,
-                Err(_) => {
+                Err(err) => {
+                    let mut raw = meta.base_raw();
+                    raw.cause = Some(format_error_cause(&err));
                     Err(transport_error(
                         "stream-read-exception",
                         started,
                         Some(parser.total_bytes()),
                         None,
-                    ))?
+                    )
+                    .with_raw(raw))?
                 }
             };
             let mut offset = 0;
@@ -1191,26 +1475,35 @@ pub(crate) fn run_sse_stream<D: SseStreamDecoder>(
                 let sse_events = match parser.push(slice) {
                     Ok(evs) => evs,
                     Err(SseError::InvalidUtf8) => {
+                        let mut raw = meta.base_raw();
+                        raw.cause = Some("invalid UTF-8 sequence in SSE stream".to_owned());
                         Err(transport_error(
                             "stream-read-exception",
                             started,
                             Some(parser.total_bytes()),
                             None,
-                        ))?
+                        )
+                        .with_raw(raw))?
                     }
                     Err(SseError::StreamTooLarge | SseError::FrameTooLarge) => {
-                        Err(model_error("model-stream-too-large", false))?
+                        Err(model_error("model-stream-too-large", false).with_raw(meta.base_raw()))?
                     }
                 };
 
                 for sse_ev in sse_events {
                     out.clear();
-                    let res = decoder.push(sse_ev, &mut out);
+                    let res = decoder.push(&sse_ev, &mut out);
                     for emitted in out.drain(..) {
                         yield emitted;
                     }
                     if let Err(err) = res {
-                        Err(translate_decoder_error(err, started, parser.total_bytes()))?;
+                        Err(translate_decoder_error(
+                            err,
+                            started,
+                            parser.total_bytes(),
+                            &meta,
+                            Some(&sse_ev.data),
+                        ))?;
                     }
                 }
             }
@@ -1219,29 +1512,38 @@ pub(crate) fn run_sse_stream<D: SseStreamDecoder>(
         let finished = match parser.finish() {
             Ok(fin) => fin,
             Err(SseError::InvalidUtf8) => {
+                let mut raw = meta.base_raw();
+                raw.cause = Some("invalid UTF-8 sequence in SSE stream".to_owned());
                 Err(transport_error(
                     "stream-read-exception",
                     started,
                     Some(parser.total_bytes()),
                     None,
-                ))?
+                )
+                .with_raw(raw))?
             }
             Err(SseError::StreamTooLarge | SseError::FrameTooLarge) => {
-                Err(model_error("model-stream-too-large", false))?
+                Err(model_error("model-stream-too-large", false).with_raw(meta.base_raw()))?
             }
         };
 
         if finished.truncated_tail {
-            Err(incomplete_stream_error(started, Some(parser.total_bytes())))?;
+            Err(incomplete_stream_error(started, Some(parser.total_bytes())).with_raw(meta.base_raw()))?;
         }
         if let Some(trailing_ev) = finished.trailing_event {
             out.clear();
-            let res = decoder.push(trailing_ev, &mut out);
+            let res = decoder.push(&trailing_ev, &mut out);
             for emitted in out.drain(..) {
                 yield emitted;
             }
             if let Err(err) = res {
-                Err(translate_decoder_error(err, started, parser.total_bytes()))?;
+                Err(translate_decoder_error(
+                    err,
+                    started,
+                    parser.total_bytes(),
+                    &meta,
+                    Some(&trailing_ev.data),
+                ))?;
             }
         }
 
@@ -1251,7 +1553,13 @@ pub(crate) fn run_sse_stream<D: SseStreamDecoder>(
             yield emitted;
         }
         if let Err(err) = res {
-            Err(translate_decoder_error(err, started, parser.total_bytes()))?;
+            Err(translate_decoder_error(
+                err,
+                started,
+                parser.total_bytes(),
+                &meta,
+                None,
+            ))?;
         }
     };
     Box::pin(stream)
@@ -1517,5 +1825,270 @@ mod tests {
         assert_eq!(safe_non_negative_u64(&json!(true)), None);
         assert_eq!(safe_non_negative_u64(&json!(-1)), None);
         assert_eq!(safe_non_negative_u64(&json!(1.5)), None);
+    }
+
+    #[test]
+    fn layer_1a_provider_protocol_error_and_layer_1b_raw_attachments() {
+        let now = Instant::now();
+
+        // 1. Structured `provider_protocol_error` in `type`, `error_type`, `code`, and flat envelope -> retryable `transport` (`sse-error-token`).
+        for (label, frame, expected_upstream) in [
+            (
+                "nested type",
+                json!({"error": {"type": "provider_protocol_error", "message": "upstream protocol error"}}),
+                json!({"type": "provider_protocol_error", "message": "upstream protocol error"}),
+            ),
+            (
+                "nested error_type",
+                json!({"error": {"error_type": "provider_protocol_error", "message": "proto err"}}),
+                json!({"type": "provider_protocol_error", "message": "proto err"}),
+            ),
+            (
+                "nested code",
+                json!({"error": {"code": "provider_protocol_error", "message": "code err"}}),
+                json!({"code": "provider_protocol_error", "message": "code err"}),
+            ),
+            (
+                "flat envelope error_type",
+                json!({"type": "error", "error_type": "provider_protocol_error", "message": "flat err"}),
+                json!({"type": "provider_protocol_error", "message": "flat err"}),
+            ),
+            (
+                "flat envelope code",
+                json!({"type": "error", "code": "provider_protocol_error", "message": "flat code"}),
+                json!({"type": "provider_protocol_error", "message": "flat code"}),
+            ),
+        ] {
+            let err = classify_sse_error_frame(&frame, now, 64);
+            assert_eq!(err.code, "transport", "{label}");
+            assert!(err.retryable, "{label}");
+            let details = err.details.as_ref().expect("details");
+            assert_eq!(details["transport"]["source"], "sse-error-token", "{label}");
+            assert_eq!(details["transport"]["bytes"], 64, "{label}");
+            assert_eq!(details["upstream"], expected_upstream, "{label}");
+            let raw = err.raw.as_ref().expect("raw");
+            assert_eq!(raw.http_status, Some(200), "{label}");
+            assert_eq!(raw.json.as_ref(), Some(&frame), "{label}");
+            assert!(!raw.truncated, "{label}");
+            assert!(raw.body.is_some(), "{label}");
+        }
+
+        // 2. Exclusions: message-only prose stays `model-error`; explicit `api_error` stays `model-error`;
+        //    embedded status 401 stays `model-auth`; non-SSE `provider_protocol_error` does NOT become `transport`.
+        let msg_only = classify_sse_error_frame(
+            &json!({"error": {"message": "provider_protocol_error occurred"}}),
+            now,
+            32,
+        );
+        assert_eq!(msg_only.code, "model-error");
+        assert!(!msg_only.retryable);
+
+        let api_priority = classify_sse_error_frame(
+            &json!({"error": {"type": "api_error", "code": "provider_protocol_error"}}),
+            now,
+            32,
+        );
+        assert_eq!(api_priority.code, "model-error");
+        assert!(!api_priority.retryable);
+
+        let embedded_401 = classify_sse_error_frame(
+            &json!({"error": {"code": 401, "type": "provider_protocol_error"}}),
+            now,
+            32,
+        );
+        assert_eq!(embedded_401.code, "model-auth");
+        assert!(!embedded_401.retryable);
+
+        let non_sse_payload =
+            json!({"error": {"type": "provider_protocol_error", "message": "non-sse"}}).to_string();
+        let non_sse_err = non_sse_error(
+            200,
+            non_sse_payload.as_bytes(),
+            false,
+            now,
+            non_sse_payload.len() as u64,
+        );
+        assert_eq!(non_sse_err.code, "invalid-request");
+        assert!(!non_sse_err.retryable);
+        let non_sse_raw = non_sse_err.raw.as_ref().expect("non-sse raw");
+        assert_eq!(non_sse_raw.http_status, Some(200));
+        assert_eq!(non_sse_raw.body.as_deref(), Some(non_sse_payload.as_str()));
+        assert_eq!(
+            non_sse_raw.json,
+            Some(json!({"error": {"type": "provider_protocol_error", "message": "non-sse"}}))
+        );
+
+        // 3. Layer 1b: malformed-json and non-object-frame preserve raw body & parsed JSON.
+        let html_err = parse_json_object_frame("<html>502 Bad Gateway</html>").unwrap_err();
+        assert_eq!(html_err.code, "invalid-stream");
+        assert_eq!(html_err.details, Some(json!({"reason": "malformed-json"})));
+        let html_raw = html_err.raw.as_ref().expect("html raw");
+        assert_eq!(html_raw.http_status, Some(200));
+        assert_eq!(html_raw.body.as_deref(), Some("<html>502 Bad Gateway</html>"));
+        assert!(html_raw.json.is_none());
+        assert!(!html_raw.truncated);
+
+        let arr_err = parse_json_object_frame("[1, 2, 3]").unwrap_err();
+        assert_eq!(arr_err.details, Some(json!({"reason": "non-object-frame"})));
+        let arr_raw = arr_err.raw.as_ref().expect("arr raw");
+        assert_eq!(arr_raw.body.as_deref(), Some("[1, 2, 3]"));
+        assert_eq!(arr_raw.json, Some(json!([1, 2, 3])));
+    }
+
+    #[test]
+    fn oversized_sse_frames_drop_raw_json_across_all_raw_paths() {
+        use super::{
+            DecoderError, MAX_RAW_BODY_BYTES, SseResponseMeta, invalid_stream_error,
+            translate_decoder_error,
+        };
+
+        let now = Instant::now();
+        let meta = SseResponseMeta {
+            http_status: 200,
+            content_type: Some("text/event-stream".to_owned()),
+            request_id: Some("req_huge_sse".to_owned()),
+        };
+
+        // 1. 70 KiB JSON array frame in `parse_json_object_frame` (`non-object-frame`):
+        //    `raw.truncated == true`, `raw.body.len() <= 65_536`, `raw.json == None`.
+        let huge_arr_str = format!(r#"["{}"]"#, "B".repeat(70 * 1024));
+        assert!(huge_arr_str.len() > MAX_RAW_BODY_BYTES);
+        let arr_err = parse_json_object_frame(&huge_arr_str).unwrap_err();
+        assert_eq!(arr_err.code, "invalid-stream");
+        assert_eq!(arr_err.details, Some(json!({"reason": "non-object-frame"})));
+        let arr_raw = arr_err.raw.as_ref().expect("oversized non-object raw");
+        assert!(arr_raw.truncated);
+        assert!(arr_raw.body.as_deref().unwrap().len() <= MAX_RAW_BODY_BYTES);
+        assert!(arr_raw.json.is_none());
+
+        // 2. 70 KiB valid JSON SSE error frame in `classify_sse_error_frame`:
+        //    `raw.truncated == true`, `raw.body.len() <= 65_536`, `raw.json == None`.
+        let huge_err_val = json!({
+            "error": {
+                "type": "upstream_huge_error",
+                "message": "E".repeat(70 * 1024)
+            }
+        });
+        let sse_err = classify_sse_error_frame(&huge_err_val, now, 72_000);
+        assert_eq!(sse_err.code, "model-error");
+        let sse_raw = sse_err.raw.as_ref().expect("oversized sse error raw");
+        assert!(sse_raw.truncated);
+        assert!(sse_raw.body.as_deref().unwrap().len() <= MAX_RAW_BODY_BYTES);
+        assert!(sse_raw.json.is_none());
+
+        // 3. `translate_decoder_error` `DecoderError::Invalid` with 70 KiB JSON object & array frames:
+        let huge_obj_str = format!(r#"{{"choices":"bad","pad":"{}"}}"#, "C".repeat(70 * 1024));
+        let inv_obj = translate_decoder_error(
+            DecoderError::Invalid(invalid_stream_error("invalid-choices")),
+            now,
+            72_000,
+            &meta,
+            Some(&huge_obj_str),
+        );
+        let inv_obj_raw = inv_obj.raw.as_ref().expect("translated invalid obj raw");
+        assert!(inv_obj_raw.truncated);
+        assert!(inv_obj_raw.body.as_deref().unwrap().len() <= MAX_RAW_BODY_BYTES);
+        assert!(inv_obj_raw.json.is_none());
+
+        let inv_arr = translate_decoder_error(
+            DecoderError::Invalid(parse_json_object_frame(&huge_arr_str).unwrap_err()),
+            now,
+            72_000,
+            &meta,
+            Some(&huge_arr_str),
+        );
+        let inv_arr_raw = inv_arr.raw.as_ref().expect("translated invalid arr raw");
+        assert!(inv_arr_raw.truncated);
+        assert!(inv_arr_raw.body.as_deref().unwrap().len() <= MAX_RAW_BODY_BYTES);
+        assert!(inv_arr_raw.json.is_none());
+
+        // 4. `translate_decoder_error` `DecoderError::StreamError` with `Some(frame_data)` AND `None`:
+        let huge_err_str = huge_err_val.to_string();
+        let se_with_data = translate_decoder_error(
+            DecoderError::StreamError(huge_err_val.clone()),
+            now,
+            72_000,
+            &meta,
+            Some(&huge_err_str),
+        );
+        let se_with_data_raw = se_with_data.raw.as_ref().expect("stream error with data raw");
+        assert!(se_with_data_raw.truncated);
+        assert!(se_with_data_raw.body.as_deref().unwrap().len() <= MAX_RAW_BODY_BYTES);
+        assert!(se_with_data_raw.json.is_none());
+
+        let se_without_data = translate_decoder_error(
+            DecoderError::StreamError(huge_err_val),
+            now,
+            72_000,
+            &meta,
+            None,
+        );
+        let se_without_data_raw = se_without_data
+            .raw
+            .as_ref()
+            .expect("stream error without data raw");
+        assert!(se_without_data_raw.truncated);
+        assert!(se_without_data_raw.body.as_deref().unwrap().len() <= MAX_RAW_BODY_BYTES);
+        assert!(se_without_data_raw.json.is_none());
+    }
+
+    #[test]
+    fn pre_sliced_truncated_non_sse_multibyte_utf8_produces_clean_prefix_without_fffd() {
+        use super::MAX_RAW_BODY_BYTES;
+
+        let now = Instant::now();
+
+        // Pre-sliced exact 65,536-byte buffer ending mid-3-byte CJK character ('汉' = E6 B1 89).
+        let cjk = "汉".as_bytes();
+        assert_eq!(cjk.len(), 3);
+        let prefix_len = MAX_RAW_BODY_BYTES - 2;
+        let mut pre_sliced_cjk = vec![b'a'; prefix_len];
+        pre_sliced_cjk.extend_from_slice(&cjk[..2]);
+        assert_eq!(pre_sliced_cjk.len(), MAX_RAW_BODY_BYTES);
+
+        let err_cjk = non_sse_error(200, &pre_sliced_cjk, true, now, 70_000);
+        let raw_cjk = err_cjk.raw.as_ref().expect("raw on pre-sliced CJK");
+        assert!(raw_cjk.truncated);
+        assert!(raw_cjk.json.is_none());
+        let body_cjk = raw_cjk.body.as_deref().expect("body present");
+        assert!(!body_cjk.contains('\u{FFFD}'), "must not insert U+FFFD");
+        assert_eq!(body_cjk.len(), prefix_len);
+        assert_eq!(body_cjk.as_bytes(), &pre_sliced_cjk[..prefix_len]);
+
+        // Pre-sliced exact 65,536-byte buffer ending mid-4-byte emoji ('🔥' = F0 9F 94 A5).
+        let emoji = "🔥".as_bytes();
+        assert_eq!(emoji.len(), 4);
+        let emoji_prefix_len = MAX_RAW_BODY_BYTES - 3;
+        let mut pre_sliced_emoji = vec![b'z'; emoji_prefix_len];
+        pre_sliced_emoji.extend_from_slice(&emoji[..3]);
+        assert_eq!(pre_sliced_emoji.len(), MAX_RAW_BODY_BYTES);
+
+        let err_emoji = non_sse_error(200, &pre_sliced_emoji, true, now, 70_000);
+        let raw_emoji = err_emoji.raw.as_ref().expect("raw on pre-sliced emoji");
+        assert!(raw_emoji.truncated);
+        assert!(raw_emoji.json.is_none());
+        let body_emoji = raw_emoji.body.as_deref().expect("body present");
+        assert!(!body_emoji.contains('\u{FFFD}'), "must not insert U+FFFD");
+        assert_eq!(body_emoji.len(), emoji_prefix_len);
+        assert_eq!(body_emoji.as_bytes(), &pre_sliced_emoji[..emoji_prefix_len]);
+
+        // Pre-sliced JSON error prefix + trailing split multi-byte UTF-8 still classifies error
+        // AND emits a clean UTF-8 raw.body without U+FFFD.
+        let json_prefix = br#"{"error":{"code":"rate_limit_exceeded"}}"#;
+        let mut mixed = Vec::with_capacity(MAX_RAW_BODY_BYTES);
+        mixed.extend_from_slice(json_prefix);
+        mixed.resize(MAX_RAW_BODY_BYTES - 1, b' ');
+        mixed.push(cjk[0]); // 1 lead byte of 3-byte '汉'
+        assert_eq!(mixed.len(), MAX_RAW_BODY_BYTES);
+
+        let err_mixed = non_sse_error(200, &mixed, true, now, 70_000);
+        assert_eq!(err_mixed.code, "rate-limit");
+        let raw_mixed = err_mixed.raw.as_ref().expect("raw on mixed pre-sliced");
+        assert!(raw_mixed.truncated);
+        assert!(raw_mixed.json.is_none());
+        let body_mixed = raw_mixed.body.as_deref().expect("body present");
+        assert!(!body_mixed.contains('\u{FFFD}'));
+        assert_eq!(body_mixed.len(), MAX_RAW_BODY_BYTES - 1);
+        assert!(body_mixed.starts_with(r#"{"error":{"code":"rate_limit_exceeded"}}"#));
     }
 }

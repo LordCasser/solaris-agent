@@ -19,6 +19,7 @@ pub mod surface {
     };
 }
 
+pub use crate::errors::UpstreamRawError;
 pub use crate::observation::indexed::{
     InspectorSessionView, SessionSummary, SessionSummaryStatus,
 };
@@ -27,6 +28,10 @@ pub use crate::observation::watch::{
     MAX_CONFIGURED_WATCH_QUEUE_ITEMS, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
     MIN_WATCH_QUEUE_BYTES, MIN_WATCH_QUEUE_ITEMS, WATCH_EVENT_TYPES, WatchOptions,
     WatchServerOptions, WatchStream,
+};
+pub use crate::runtime::model_error_policy::{
+    DefaultModelErrorDecision, ModelErrorContext, ModelErrorDecision, ModelErrorPolicy,
+    ModelErrorPolicyFn, ModelErrorPurpose, ModelErrorSnapshot, ModelProtocol,
 };
 pub use crate::session::SessionInspector;
 pub use crate::storage::{

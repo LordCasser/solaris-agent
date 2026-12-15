@@ -17,9 +17,11 @@ import { deadlineAfter, epochMs, now } from '../../util/time.js';
 import { providerRequest, type FrozenRequest } from '../context/request.js';
 import type { AssembledCapabilities } from '../context/selection.js';
 import {
+  DEFAULT_MODEL_ERROR_POLICY,
+  evaluateModelErrorPolicy,
+} from '../modelErrorPolicy.js';
+import {
   buildAttemptRetryEvent,
-  computeRetryDelayMs,
-  isRetryableModelError,
   sleepRetryBackoff,
 } from '../modelRetry.js';
 import { buildScheduleDeliveredChanges, type SchedulingTurn } from '../scheduler/schedulingTurn.js';
@@ -247,42 +249,95 @@ export async function executeSamplingPhase(
           );
         }
 
-        if (
-          error instanceof ModelError
-          && error.code === 'context-overflow'
-          && !overflowRetried
-          && samplingProfile.context?.compaction !== undefined
-        ) {
-          let closedBeforeCommit = false;
-          await ctx.host.runWithCommitLock(async () => {
-            const liveConv = ctx.host.getConversation(cid);
-            if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
-              closedBeforeCommit = true;
-              return;
-            }
-            ctx.host.commitChanges([
-              {
-                id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
-                value: failedAttempt(error.code, pending.startedAt, error, attemptNumber),
-              },
-            ]);
-          });
-          if (closedBeforeCommit) {
-            return { kind: 'cancelled' };
+        const code = error instanceof ModelError || error instanceof ServiceError ? error.code : 'model-failed';
+        let failedCommitSeq = 0;
+        let closedBeforeCommit = false;
+        await ctx.host.runWithCommitLock(async () => {
+          const liveConv = ctx.host.getConversation(cid);
+          if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+            closedBeforeCommit = true;
+            return;
           }
-          if (!ctx.quotaTracker.hasModelCallBudget(samplingProfile.limits)) {
-            throw error;
-          }
-          const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
-            ?? conv.activeBinding.turnDurationMs;
-          const remainingTurnMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
-          if (remainingTurnMs !== undefined && remainingTurnMs <= 0) {
-            throw new ServiceError('turn-duration-exceeded', 408, {
-              limit: turnDurationLimit,
-              actual: ctx.quotaTracker.elapsedComputeMs(),
-            });
-          }
+          failedCommitSeq = ctx.host.commitChanges([
+            {
+              id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
+              value: failedAttempt(code, pending.startedAt, error, attemptNumber),
+            },
+          ]);
+        });
+        if (closedBeforeCommit) {
+          return { kind: 'cancelled' };
+        }
 
+        // Non-ModelError (e.g. credential resolution / ServiceError) bypasses `modelErrorPolicy`.
+        if (!(error instanceof ModelError)) {
+          throw error;
+        }
+
+        // Strict preemption & close guard BEFORE evaluating `modelErrorPolicy` (cancel > interrupt > turnDurationMs > close).
+        if (signal.aborted || ctx.pendingCancel !== null) {
+          return { kind: 'cancelled' };
+        }
+        if (ctx.pendingInterrupt !== null) {
+          return { kind: 'retry-boundary', overflowRetried };
+        }
+        const liveAfterCommit = ctx.host.getConversation(cid);
+        if (liveAfterCommit === undefined || liveAfterCommit.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
+          return { kind: 'cancelled' };
+        }
+        const turnDurationLimit = liveAfterCommit.activeBinding.turnDurationMs
+          ?? conv.activeBinding.turnDurationMs;
+        const preRemainingMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
+        if (preRemainingMs !== undefined && preRemainingMs <= 0) {
+          throw new ServiceError('turn-duration-exceeded', 408, {
+            limit: turnDurationLimit,
+            actual: ctx.quotaTracker.elapsedComputeMs(),
+          });
+        }
+
+        // Evaluate `modelErrorPolicy` strictly OUTSIDE `commitMutex`.
+        const outcome = evaluateModelErrorPolicy({
+          policy: ctx.host.modelErrorPolicy ?? DEFAULT_MODEL_ERROR_POLICY,
+          sessionId: ctx.host.sessionId,
+          conversationId: cid,
+          turnId,
+          profileId: samplingProfile.id,
+          purpose: 'turn',
+          requestRef: prepared.request.requestRef,
+          model: prepared.request.model,
+          providerId: prepared.binding.provider.id,
+          protocol: prepared.binding.provider.type ?? 'chat-completions',
+          attemptNumber,
+          retryPolicy,
+          hadDelta,
+          overflowCompacted: overflowRetried,
+          compactionConfigured: samplingProfile.context?.compaction !== undefined,
+          hasModelCallBudget: ctx.quotaTracker.hasModelCallBudget(samplingProfile.limits),
+          getRemainingTurnMs: () => {
+            const limit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
+              ?? conv.activeBinding.turnDurationMs;
+            return ctx.quotaTracker.remainingTurnDurationMs(limit);
+          },
+          error,
+        });
+
+        if (outcome.action === 'invalid-policy') {
+          throw outcome.error;
+        }
+        if (outcome.action === 'turn-duration-exceeded') {
+          throw new ServiceError(
+            'turn-duration-exceeded',
+            408,
+            turnDurationLimit === undefined
+              ? undefined
+              : { limit: turnDurationLimit, actual: ctx.quotaTracker.elapsedComputeMs() },
+          );
+        }
+        if (outcome.action === 'fail') {
+          throw error;
+        }
+
+        if (outcome.action === 'compact_and_retry') {
           overflowRetried = true;
           ctx.phaseValue = 'BlockingCompact';
           const prevCoveredSeq = ctx.host.getActiveCompactionView(cid)?.coveredThroughSeq ?? 0;
@@ -324,14 +379,14 @@ export async function executeSamplingPhase(
 
           let outcomeCompacted = false;
           try {
-            const outcome = await ctx.compaction.runBlocking(
+            const compactOutcome = await ctx.compaction.runBlocking(
               compactPort,
               () => (ctx.host.getActiveCompactionView(cid)?.coveredThroughSeq ?? 0) <= prevCoveredSeq,
               ctx.compactionOptions(compactAbort.signal),
             );
-            outcomeCompacted = outcome.compacted;
+            outcomeCompacted = compactOutcome.compacted;
           } catch {
-            // Compaction failure MUST NEVER mask the original `context-overflow` error.
+            // Compaction failure MUST NEVER mask the original `ModelError`.
             outcomeCompacted = false;
           } finally {
             if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
@@ -358,62 +413,8 @@ export async function executeSamplingPhase(
           throw error;
         }
 
-        const code = error instanceof ModelError || error instanceof ServiceError ? error.code : 'model-failed';
-        let failedCommitSeq = 0;
-        let closedBeforeCommit = false;
-        await ctx.host.runWithCommitLock(async () => {
-          const liveConv = ctx.host.getConversation(cid);
-          if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
-            closedBeforeCommit = true;
-            return;
-          }
-          failedCommitSeq = ctx.host.commitChanges([
-            {
-              id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
-              value: failedAttempt(code, pending.startedAt, error, attemptNumber),
-            },
-          ]);
-        });
-        if (closedBeforeCommit) {
-          return { kind: 'cancelled' };
-        }
-
-        // Closed-set automatic retry check.
-        if (!isRetryableModelError(error)) {
-          throw error;
-        }
-        if (attemptNumber >= retryPolicy.maxAttempts) {
-          throw error;
-        }
-        if (hadDelta && !retryPolicy.retryOnMidStream) {
-          throw error;
-        }
-        if (signal.aborted || ctx.pendingCancel !== null) {
-          return { kind: 'cancelled' };
-        }
-        if (ctx.pendingInterrupt !== null) {
-          return { kind: 'retry-boundary', overflowRetried };
-        }
-        // If `maxTurnModelCalls` is exhausted, stop retrying and surface the real model error (do NOT mask as `turn-model-limit`).
-        if (!ctx.quotaTracker.hasModelCallBudget(samplingProfile.limits)) {
-          throw error;
-        }
-
-        const delayMs = computeRetryDelayMs(retryPolicy, attemptNumber, error.retryAfterMs);
-        const turnDurationLimit = ctx.host.getConversation(cid)?.activeBinding.turnDurationMs
-          ?? conv.activeBinding.turnDurationMs;
+        const delayMs = outcome.delayMs;
         const remainingMs = ctx.quotaTracker.remainingTurnDurationMs(turnDurationLimit);
-        if (remainingMs !== undefined) {
-          if (remainingMs <= 0) {
-            throw new ServiceError('turn-duration-exceeded', 408, {
-              limit: turnDurationLimit,
-              actual: ctx.quotaTracker.elapsedComputeMs(),
-            });
-          }
-          if (remainingMs <= delayMs) {
-            throw error;
-          }
-        }
 
         ctx.host.onAttemptRetry?.(
           buildAttemptRetryEvent({

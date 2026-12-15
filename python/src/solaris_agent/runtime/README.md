@@ -1,9 +1,9 @@
 # `runtime/` 模块
 
-位于 L4（五层执行内核层），遵循 Python 扁平模块化原则：高内聚的 `taskboard.py`、`interaction.py`、`sideband.py` 直接作为单文件模块置于本目录，具备多职责切面的子系统组织为子包。所有内部依赖构成严格无环 DAG（零子包/模块 SCC）：
+位于 L4（五层执行内核层），遵循 Python 扁平模块化原则：高内聚的 `taskboard.py`、`interaction.py`、`model_error_policy.py`、`sideband.py` 直接作为单文件模块置于本目录，具备多职责切面的子系统组织为子包。所有内部依赖构成严格无环 DAG（零子包/模块 SCC）：
 
 ```text
-{prompts/, tools/, scheduler/, taskboard.py, interaction.py}
+{prompts/, tools/, scheduler/, taskboard.py, interaction.py, model_error_policy.py}
     └──▶ {collaboration/, context/}
               └──▶ sideband.py
                         └──▶ execution/
@@ -16,7 +16,8 @@
 - `__init__.py`：声明 `runtime` 命名空间包（各调用方按职责显式导入，避免包初始化副作用与环路）。
 - `taskboard.py`（叶子模块）：Layer 5 渐进式 `task_board` 内置工具声明与参数校验（`TASK_BOARD_TOOL_NAME`、`build_task_board_tool`、`parse_task_board_arguments`）、拓扑可见性判定（`can_read_conversation_task_board`）、瞬态 Layer 7 提醒构造（`build_task_board_layer7_notice`）、单 `rev` 有界 `requireCleanOnSettle` 守卫（`check_task_board_clean_on_settle`）与工具执行器（`execute_task_board_tool`，关闭/正在关闭态零写回）。
 - `interaction.py`（叶子模块）：Layer 5 持久化人工交互层，收敛 `InteractionChannel`（基于 `Journal` 持久化、`asyncio.Future` 挂起与 `util.time.call_later` 有界计时，含 `create_pending`/`resolve`/`_expire_interaction` 在同一提交锁内先核验已终态精确重放、再以 `closed` 及内存/持久化 `subtree-close:*` 祖先关闭屏障拦截未恢复答复与过期写入并清理结算）、`ask_user` 内置工具与超时降级回执（`ASK_USER_TOOL_NAME`、`build_ask_user_tool`、`parse_ask_user_arguments`、`ask_user_timeout_receipt`、`ask_user_fail_timeout_receipt`）以及 fail-closed 三级工具审批门控（`evaluate_tool_approval`、`approval_denied_receipt`、`approval_timeout_receipt`）。
-- `sideband.py`：Layer 3 非侵入旁路采样原语 `run_sideband` 与受控写回器 `SidebandCommit`（覆盖 `sideband`/`probe`/`compaction`/`recall` 四类用途；`SidebandCommit.record_event(spec)` 取代旧 `record_synthetic_exchange`，公共入口严格仅允许 `{event, content, meta?, parts?}`，拒绝宿主伪造 `createdAt`、未知键、瞬态专属事件与非法旧键报 `400 invalid-input`；在单次同步 `_commit_lock` 内维护全局不变量 **`lifecycle == "idle" => len(stagedEvents) == 0`**——`idle` 直接物化持久化 `role: "event"` 主历史消息，`active`/`paused` 暂存至 `stagedEvents`；接入 `binding_fallback` 内存解析，并在调用函数式 `directive_prompt` 前向其暴露 `budget` 与完整线载荷 `estimate_tokens` 以支持压缩前缀预算拟合与 `recall_context` 发前窗口预检，同时保证先原子提交 `request.result` + `attempt(succeeded)` 再于锁外调用 `on_complete`；其余保持 `resolve_effective_provider` 物化、双模式 `tools_mode`（继承工具时复用主轮延迟工具目录）、压缩预算/强度解耦、`modelRetry` 退避重试与关闭屏障安全跳过）。
+- `model_error_policy.py`（叶子模块）：服务端级同步模型错误决策策略与统一求值器（冻结 slotted 数据类 `DefaultModelErrorDecision`、`ModelErrorDecision`［含 `.default()`/`.retry(delay_ms=None)`/`.compact_and_retry()`/`.fail()` 及严格白名单 `Mapping` 兼容］、未经 `public_diagnostics` 裁剪且递归 `MappingProxyType`/`tuple` 只读冻结的 `ModelErrorSnapshot`［附 `upstream_type`/`upstream_code`/`upstream_message`/`status`/`transport_source`/`invalid_stream_reason` 快捷属性与 `raw: UpstreamRawError | None`］与 `ModelErrorContext`、`DEFAULT_MODEL_ERROR_POLICY`、装配期同步校验 `normalize_model_error_policy`［含拒绝 `async def` 协程与异步生成器函数］、纯默认决策 `compute_default_model_error_decision` 与锁外统一求值+硬安全护栏 `evaluate_model_error_policy`，fail-closed 拦截回调及返回值属性/键读取抛错、可等待协程［调用 `.close()` 零 `RuntimeWarning`］与非法返回报 `400 invalid-model-error-policy`）。
+- `sideband.py`：Layer 3 非侵入旁路采样原语 `run_sideband` 与受控写回器 `SidebandCommit`（覆盖 `sideband`/`probe`/`compaction`/`recall` 四类用途；`SidebandCommit.record_event(spec)` 取代旧 `record_synthetic_exchange`，公共入口严格仅允许 `{event, content, meta?, parts?}`，拒绝宿主伪造 `createdAt`、未知键、瞬态专属事件与非法旧键报 `400 invalid-input`；在单次同步 `_commit_lock` 内维护全局不变量 **`lifecycle == "idle" => len(stagedEvents) == 0`**——`idle` 直接物化持久化 `role: "event"` 主历史消息，`active`/`paused` 暂存至 `stagedEvents`；接入 `binding_fallback` 内存解析，并在调用函数式 `directive_prompt` 前向其暴露 `budget` 与完整线载荷 `estimate_tokens` 以支持压缩前缀预算拟合与 `recall_context` 发前窗口预检，同时保证先原子提交 `request.result` + `attempt(succeeded)` 再于锁外调用 `on_complete`；每次失败模型尝试在确认会话未关闭且初始开放对话未进入关闭/已关闭态后［保留对已关闭对话发起只读 `probe` 的策略求值］经 `model_error_policy.py` 在 `_commit_lock` 外统一评估服务端策略并在策略异常时仍按单批原子保留原始 `attempt:<ref>:<k>` `ModelError` 与部分用量；其余保持 `resolve_effective_provider` 物化、双模式 `tools_mode`（继承工具时复用主轮延迟工具目录）、压缩预算/强度解耦、`modelRetry` 退避重试与关闭屏障安全跳过）。
 
 ## 子模块
 

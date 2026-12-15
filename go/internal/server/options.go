@@ -23,6 +23,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
 	"github.com/LordCasser/solaris-agent/go/internal/observation"
 	"github.com/LordCasser/solaris-agent/go/internal/records"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
 	"github.com/LordCasser/solaris-agent/go/internal/storage"
 	"github.com/LordCasser/solaris-agent/go/internal/surface"
 )
@@ -59,6 +60,7 @@ type AgentServerOptions struct {
 	Protocol              wire.Protocol
 	OnInteraction         func(records.InteractionRecord)
 	BindingFallback       *surface.BindingFallbackPolicy
+	ModelErrorPolicy      *errorpolicy.ModelErrorPolicy
 	Watch                 *WatchServerOptions
 }
 

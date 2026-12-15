@@ -36,15 +36,16 @@ type RecallUnitHit struct {
 
 // RecallResult is the structured payload produced by a verbatim or synthesized `recall_context` lookup.
 type RecallResult struct {
-	Mode          string           `json:"mode"` // "verbatim" | "synthesized"
-	StartUnitID   string           `json:"startUnitId"`
-	EndUnitID     string           `json:"endUnitId"`
-	StartMsgIndex uint64           `json:"startMsgIndex"`
-	EndMsgIndex   uint64           `json:"endMsgIndex"`
-	Messages      []map[string]any `json:"messages,omitempty"`
-	Answer        string           `json:"answer,omitempty"`
-	Synthesized   bool             `json:"synthesized"`
-	RequestRef    string           `json:"requestRef,omitempty"`
+	Mode            string           `json:"mode"` // "verbatim" | "synthesized"
+	StartUnitID     string           `json:"startUnitId"`
+	EndUnitID       string           `json:"endUnitId"`
+	StartMsgIndex   uint64           `json:"startMsgIndex"`
+	EndMsgIndex     uint64           `json:"endMsgIndex"`
+	Messages        []map[string]any `json:"messages,omitempty"`
+	Answer          string           `json:"answer,omitempty"`
+	Synthesized     bool             `json:"synthesized"`
+	SynthesisStatus string           `json:"synthesisStatus,omitempty"`
+	RequestRef      string           `json:"requestRef,omitempty"`
 }
 
 // RecallFormattedReceipt pairs the bounded JSON receipt string with its persisted CallEvidence
@@ -396,6 +397,9 @@ func recallResultToMap(res RecallResult) map[string]any {
 	}
 	if res.Answer != "" {
 		out["answer"] = res.Answer
+	}
+	if res.SynthesisStatus != "" {
+		out["synthesisStatus"] = res.SynthesisStatus
 	}
 	if res.RequestRef != "" {
 		out["requestRef"] = res.RequestRef

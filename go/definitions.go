@@ -11,6 +11,7 @@ import (
 	"github.com/LordCasser/solaris-agent/go/internal/records"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
 	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/execution"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
 	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
@@ -316,13 +317,19 @@ var (
 	EstimateInputTokens = llm.EstimateInputTokens
 	RedactProxyURL      = wire.RedactProxyURL
 
-	// Storage, fallback policy, and overrides constructors.
+	// Storage, fallback policy, model error policy, and overrides constructors.
 	DefaultStorageOptions        = storage.DefaultStorageOptions
 	DefaultBindingFallbackPolicy = surface.DefaultBindingFallbackPolicy
 	StrictBindingFallbackPolicy  = surface.StrictBindingFallbackPolicy
 	CustomBindingFallbackPolicy  = surface.CustomBindingFallbackPolicy
 	FallbackDecision             = surface.FallbackDecision
 	RejectDecision               = surface.RejectDecision
+	DefaultModelErrorPolicy      = errorpolicy.DefaultModelErrorPolicy
+	CustomModelErrorPolicy       = errorpolicy.CustomModelErrorPolicy
+	DefaultErrorDecision         = errorpolicy.DefaultErrorDecision
+	RetryErrorDecision           = errorpolicy.RetryErrorDecision
+	CompactAndRetryErrorDecision = errorpolicy.CompactAndRetryErrorDecision
+	FailErrorDecision            = errorpolicy.FailErrorDecision
 	EmptyOverridesLayer          = surface.EmptyOverridesLayer
 	ParseToolOverrideState       = surface.ParseToolOverrideState
 
@@ -573,10 +580,20 @@ type (
 	BindingFallbackPhase    = surface.BindingFallbackPhase
 	BindingFallbackReason   = surface.BindingFallbackReason
 	BindingFallbackAction   = surface.BindingFallbackAction
-	BindingFallbackContext  = surface.BindingFallbackContext
-	BindingFallbackDecision = surface.BindingFallbackDecision
-	BindingFallbackFn       = surface.BindingFallbackFn
-	ServerToolEntry         = surface.ServerToolEntry
+	BindingFallbackContext    = surface.BindingFallbackContext
+	BindingFallbackDecision   = surface.BindingFallbackDecision
+	BindingFallbackFn         = surface.BindingFallbackFn
+	ModelErrorPolicy          = errorpolicy.ModelErrorPolicy
+	ModelErrorPolicyMode      = errorpolicy.ModelErrorPolicyMode
+	ModelErrorAction          = errorpolicy.ModelErrorAction
+	ModelErrorPurpose         = errorpolicy.ModelErrorPurpose
+	ModelProtocol             = errorpolicy.ModelProtocol
+	DefaultModelErrorDecision = errorpolicy.DefaultModelErrorDecision
+	ModelErrorDecision        = errorpolicy.ModelErrorDecision
+	ModelErrorSnapshot        = errorpolicy.ModelErrorSnapshot
+	ModelErrorContext         = errorpolicy.ModelErrorContext
+	ModelErrorPolicyFn        = errorpolicy.ModelErrorPolicyFn
+	ServerToolEntry           = surface.ServerToolEntry
 	SessionToolEntry        = surface.SessionToolEntry
 	ToolListFilter          = surface.ToolListFilter
 	OverrideScope           = surface.OverrideScope
@@ -611,6 +628,24 @@ const (
 
 	BindingFallbackActionFallback = surface.BindingFallbackActionFallback
 	BindingFallbackActionReject   = surface.BindingFallbackActionReject
+
+	ModelErrorPolicyModeDefault = errorpolicy.ModelErrorPolicyModeDefault
+	ModelErrorPolicyModeCustom  = errorpolicy.ModelErrorPolicyModeCustom
+
+	ModelErrorActionDefault         = errorpolicy.ModelErrorActionDefault
+	ModelErrorActionRetry           = errorpolicy.ModelErrorActionRetry
+	ModelErrorActionCompactAndRetry = errorpolicy.ModelErrorActionCompactAndRetry
+	ModelErrorActionFail            = errorpolicy.ModelErrorActionFail
+
+	ModelErrorPurposeTurn       = errorpolicy.ModelErrorPurposeTurn
+	ModelErrorPurposeSideband   = errorpolicy.ModelErrorPurposeSideband
+	ModelErrorPurposeProbe      = errorpolicy.ModelErrorPurposeProbe
+	ModelErrorPurposeCompaction = errorpolicy.ModelErrorPurposeCompaction
+	ModelErrorPurposeRecall     = errorpolicy.ModelErrorPurposeRecall
+
+	ModelProtocolChatCompletions   = errorpolicy.ModelProtocolChatCompletions
+	ModelProtocolOpenAIResponses   = errorpolicy.ModelProtocolOpenAIResponses
+	ModelProtocolAnthropicMessages = errorpolicy.ModelProtocolAnthropicMessages
 
 	OverrideScopeNone    = surface.OverrideScopeNone
 	OverrideScopeServer  = surface.OverrideScopeServer

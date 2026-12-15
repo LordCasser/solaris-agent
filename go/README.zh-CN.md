@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.3.0`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
+`github.com/LordCasser/solaris-agent/go`（根包 `package solarisagent`，`v1.4.0`，要求 Go `>= 1.24.0`）是 **Solaris Agent** 运行时底座的 **Go 原生进程内 SDK**。运行时直接建立在 Go 标准并发原语之上（`context.Context`、`sync.Mutex` 短锁、`sync.WaitGroup` 确定性回收），全库零 `unsafe`，核心模块仅保留四个必要依赖（`github.com/google/uuid`、`golang.org/x/sys`、`github.com/santhosh-tekuri/jsonschema/v6`、`gopkg.in/yaml.v3`）。
 
 可选的 stdio MCP 工具源能力拆在独立子模块 `github.com/LordCasser/solaris-agent/go/mcp`（`package solarismcp`，基于官方 `github.com/modelcontextprotocol/go-sdk`）中。不接入 MCP 的业务方只依赖主模块即可，不会引入任何 MCP 依赖。
 
@@ -13,9 +13,9 @@
 ## 安装、运行环境与本地验证
 
 ```sh
-go get github.com/LordCasser/solaris-agent/go@v1.3.0
+go get github.com/LordCasser/solaris-agent/go@v1.4.0
 # 可选独立 stdio MCP 子模块：
-go get github.com/LordCasser/solaris-agent/go/mcp@v1.3.0
+go get github.com/LordCasser/solaris-agent/go/mcp@v1.4.0
 ```
 
 - **Go 工具链**：要求 `>= 1.24.0`（用于泛型三态 `Override[T]` 的 `json:",omitzero"`、`iter.Seq2` 事件流以及 `testing.T.Context`）。
@@ -41,7 +41,7 @@ GOWORK=off GOTOOLCHAIN=local GOOS=windows GOARCH=amd64 go build ./...
 python3 scripts/check-package.py --mcp
 ```
 
-- `go test -race -count=1 ./...`：在竞态检测下运行全部核心包测试，覆盖 `internal/dag_test.go`（AST 六层无环 DAG 与 L1 零 I/O 守卫）、`export_audit_test.go`（`go/types` 公开导出面审计）、`protocols_e2e_test.go`（本地 `httptest` 三协议实网往返）、`adversarial_e2e_test.go`（Pre-1.0 黄金验收 G1-G3 与 P1-P3）、`v1_2_0_watch_decoupling_test.go`（`session-service@1.2.0` `WatchStream` 事件解耦、两级有界配置与因果屏障 `delta` 无损合并）以及 `sigkill_recovery_test.go`（真实子进程 `SIGKILL` 恢复与多进程 `lockScope: "session"` 并发测试）。
+- `go test -race -count=1 ./...`：在竞态检测下运行全部核心包测试，覆盖 `internal/dag_test.go`（AST 六层无环 DAG 与 L1 零 I/O 守卫）、`export_audit_test.go`（`go/types` 公开导出面审计）、`protocols_e2e_test.go`（本地 `httptest` 三协议实网往返）、`adversarial_e2e_test.go`（Pre-1.0 黄金验收 G1-G3 与 P1-P3）、`v1_2_0_watch_decoupling_test.go`（`session-service@1.2.0` `WatchStream` 事件解耦、两级有界配置与因果屏障 `delta` 无损合并）、`v1_4_0_unified_model_error_handling_test.go`（SSE `provider_protocol_error` 分类、`UpstreamRawError` 零屏障直传与 `AgentServerOptions.ModelErrorPolicy` 统一错误策略及硬天花板测试）以及 `sigkill_recovery_test.go`（真实子进程 `SIGKILL` 恢复与多进程 `lockScope: "session"` 并发测试）。
 - `scripts/check-package.py --mcp`：在仓库目录外的临时模块中以 `GOWORK=off` 执行消费验证，确认公开入口端到端可用、核心 `go list -m all` 不含 `modelcontextprotocol/go-sdk`、`go/README.md` 与 `go/README.zh-CN.md` 中全部 Quickstart 代码块通过 `go vet` 与 `go build`、6 项编译期负向封装校验生效（包含 Go 编译器拒绝导入 `go/internal/...`），并在 `--mcp` 模式下跑通独立模块的 stdio MCP 往返。
 
 ---
@@ -153,7 +153,7 @@ func main() {
 ## 核心能力（`1.1.0`）
 
 - **四动词生命周期与统一五动词句柄**：`Close(ctx)` 仅存在于资源句柄（`AgentServer`、`Session`、`SessionInspector`、`SkillLoader`、`WatchStream`、`InteractionSubscription`），`ConversationHandle` 与 `ConversationRegistry` 不提供 `Close()`。`Cancel(ctx)` 停止在途工作并保留 `persistent` 对话开放；`Terminate(ctx)`（`Conversations().Terminate(id)`、`conv.Terminate(ctx)` 及内置 `conversation_terminate`）经可恢复的 `<= 512 KiB` 分批提交与 `subtree-close:<targetId>` 屏障终结当前分支非根子树（根对话受 `409 cannot-close-root` 保护）并释放 `maxOpenChildren` 槽位；`DeleteSession(ctx, id)` 删除静止会话存储。`ConversationHandle` 统一暴露 `Submit`/`SubmitParts`、`Steer`/`SteerMessage`、`Interrupt`、`Directive`、`Cancel`，配套基于泛型三态 `Override[T]` 的 `Configure(ctx, patch)`、前台缺省 `Session.Resume(ctx, id)`、单锁原子 `Session.ResumeAll(ctx)`、`PostToInbox` 与零轮询单对话 `WhenIdle(ctx)`。
-- **三协议流式引擎、有界上游诊断与实时回落**：内置 `chat-completions`、无状态 `openai-responses`（`store: false`）与 `anthropic-messages`（四断点缓存、同源签名隔离与 `last_pure_user_idx`），支持单 Provider 按模型覆写传输（`ResolveEffectiveProvider`）、可选 HTTP(S) 代理（`NewDefaultProtocolWithProxy`）、`Profile.Limits.ModelRetry`、封闭 16 枚举 `InvalidStreamReasons`、`model-catalog@1.1.0` 上下文溢出分类对齐（`genericOverflowErrorTypes` 含 `invalid_request`）、三路径有界未脱敏上游错误诊断（`MaxUpstreamMessageBytes = 4096` UTF-8 字节，HTTP 407 保持零详情快速返回）及协议感知 `EstimateInputTokens`。`AgentServer.ModelDefaults()` 返回 O(1) 按代次缓存的无密钥只读快照（含 `fallbackEffort`）；`BindingFallbackPolicy` 支持 `Fallback`、`Strict` 和同步 `Custom` 回调，并在短锁内防护回调 panic 与重入更新（`409 reentrant-surface-update`）；`AgentServer.Profiles()` 返回深拷贝隔离副本（关服后返回 `503 server-closed`）；`AgentServer.UpdateSurface(ctx, patch)` 原子热收窄当前能力面。
+- **三协议流式引擎、有界上游诊断、原始错误直传与统一模型错误策略**：内置 `chat-completions`、无状态 `openai-responses`（`store: false`）与 `anthropic-messages`（四断点缓存、同源签名隔离与 `last_pure_user_idx`），支持单 Provider 按模型覆写传输（`ResolveEffectiveProvider`）、可选 HTTP(S) 代理（`NewDefaultProtocolWithProxy`）、`Profile.Limits.ModelRetry`、封闭 16 枚举 `InvalidStreamReasons`、`model-catalog@1.1.0` 上下文溢出分类对齐（`genericOverflowErrorTypes` 含 `invalid_request`）、SSE 结构化 `provider_protocol_error` 精确归类为可重试 `transport`（`source: "sse-error-token"`）、三路径有界未脱敏上游错误诊断（`MaxUpstreamMessageBytes = 4096` UTF-8 字节，HTTP 407 保持零详情快速返回）、正交内存直传 `UpstreamRawError`（`ModelError.Raw`：`<= 64 KiB` 原始正文、`<= 256 B` 头字段、完整未裁剪 `JSON`、脱敏 `://***@` 的 `<= 4096 B` `Cause`；HTTP 407 仅含 `HTTPStatus: 407`）及协议感知 `EstimateInputTokens`。`AgentServerOptions.ModelErrorPolicy`（`DefaultModelErrorPolicy` / `CustomModelErrorPolicy`）提供纯运行态、严格锁外执行、带 `defer recover()` 与 fail-closed（`400 invalid-model-error-policy`）隔离的统一裁决钩子，覆盖全部 5 种采样用途（`turn`/`sideband`/`probe`/`compaction`/`recall`）并严守不可绕过硬边界（`maxAttempts`/`retryOnMidStream`/`maxTurnModelCalls`/`turnDurationMs`/单次 `compact_and_retry`），不进入 `implementationHash` v7。`AgentServer.ModelDefaults()` 返回 O(1) 按代次缓存的无密钥只读快照（含 `fallbackEffort`）；`BindingFallbackPolicy` 支持 `Fallback`、`Strict` 和同步 `Custom` 回调，并在短锁内防护回调 panic 与重入更新（`409 reentrant-surface-update`）；`AgentServer.Profiles()` 返回深拷贝隔离副本（关服后返回 `503 server-closed`）；`AgentServer.UpdateSurface(ctx, patch)` 原子热收窄当前能力面。
 - **Schema v7 持久化与 Layers 1–5**：采用追加式 `SessionSchemaVersion = 7` 与 `ImplementationDescriptorVersion = 7`（`implementationHash` v7），配合可重建侧车密集索引（`index/manifest.json` 保留最近 2 代）和内存 `activeDelegationsByTurn`。排他文件锁经 `golang.org/x/sys` 直接调用 OS 原语（Unix 使用 `unix.Flock` + `O_CLOEXEC` + 过期 inode 重试，Windows 使用 `windows.LockFileEx`），支持 `volume` 与 `session` 双粒度。涵盖 12 类原生 `role: "event"`、`SidebandCommit.RecordEvent`、8 个内置协作工具（`conversation_{spawn, configure, cancel, terminate, observe, ask, delegate, send}`）、与监督树解耦的 `delegation:<callRef>` 等待、五车道 `ToolScheduler`、`//go:embed` 内嵌提示词、内存 `SkillLoader`（`agentskills.io`）、闭合单元选择性压缩（`recall_context` / `read_artifact`）、持久化 HITL `InteractionChannel`、支持 `session-service@1.2.0` 的解耦 18 事件族 / 19 判别值动态有界 `WatchStream`（`includeTypes`/`excludeTypes` 与统一 `snapshot` 过滤、`AgentServerOptions.Watch` 与 `WatchOptions` 两级 `[1, 16_384]` 条 / `[1 KiB, 64 MiB]` 字节配置、可选无损按对话流因果屏障 `coalesceDeltas`、无锁 19 位 `activeTypeMask` 快路径、统一 `lastCommitSeq` 交付追踪、`Next(ctx)` 与 Go 1.24 `Events(ctx) iter.Seq2[WatchEvent, error]`）、`usage-statistics@1.0.0` 以及无锁只读 `InspectSession`。
 
 ---
@@ -183,11 +183,11 @@ func main() {
 
 | 层级 | 包目录 | 核心职责 |
 | --- | --- | --- |
-| **L0** | [internal/errors/](internal/errors/README.md)、[internal/util/](internal/util/README.md) | `*ServiceError`、`*ModelError`、有界诊断白名单（`PublicDiagnostics`）、规范 JSON、安全整数解码与可注入 `Clock`。 |
+| **L0** | [internal/errors/](internal/errors/README.md)、[internal/util/](internal/util/README.md) | `*ServiceError`、`*ModelError`、`UpstreamRawError`、有界诊断白名单（`PublicDiagnostics`）、规范 JSON、安全整数解码与可注入 `Clock`。 |
 | **L1** | [internal/definitions/](internal/definitions/README.md)、[internal/records/](internal/records/README.md) | 纯声明式契约（`Override[T]`、`Profile`、`Provider`、`Tool`、`MCP`、`Skill`）与 Schema v7 正交记录及 `usage-statistics@1.0.0` 聚合（零 I/O）。 |
 | **L2** | [internal/storage/](internal/storage/README.md)、[internal/llm/](internal/llm/README.md) | 声明式布局、跨平台 `flock`/`LockFileEx` 双粒度锁、Schema v7 `Journal`、可重建侧车索引与 `fork`；解耦式 `projection -> wire -> {chat, responses, anthropic} -> estimate -> llm`。 |
 | **L3** | [internal/surface/](internal/surface/README.md) | 不可变 `HostSurfaceSnapshot`、`ModelDefaults()`、`BindingFallbackPolicy`、`SkillLoader`、`ToolPool` 与 `implementationHash` v7（零 `storage`/`llm` 导入）。 |
-| **L4** | [internal/runtime/](internal/runtime/README.md)（含 `prompts`、`scheduler`、`taskboard`、`tools`、`host`、`context`、`interaction`、`sideband`、`collaboration`、`execution`） | 编译期内嵌提示词、五车道工具调度、`TaskBoard`、`jsonschema/v6` 工具校验、L4 输入校准与闭合单元压缩、持久化 HITL 通道、旁路采样、8 个内置协作工具、11 相位 `ReActLoop` 与两阶段恢复。 |
+| **L4** | [internal/runtime/](internal/runtime/README.md)（含 `errorpolicy`、`prompts`、`scheduler`、`taskboard`、`tools`、`host`、`context`、`interaction`、`sideband`、`collaboration`、`execution`） | 统一 `ModelErrorPolicy` 裁决器、编译期内嵌提示词、五车道工具调度、`TaskBoard`、`jsonschema/v6` 工具校验、L4 输入校准与闭合单元压缩、持久化 HITL 通道、旁路采样、8 个内置协作工具、11 相位 `ReActLoop` 与两阶段恢复。 |
 | **L5** | [internal/observation/](internal/observation/README.md) -> [internal/session/](internal/session/README.md) -> [internal/server/](internal/server/README.md) | 只读轨迹/用量查询与 18 事件族 `WatchStream`；私有日志会话控制面与 5 动词句柄；`AgentServer` 生命周期、singleflight `Close` 与原子 `UpdateSurface`。 |
 
 ---
@@ -207,9 +207,9 @@ func main() {
 | 文件 | 功能说明 |
 | --- | --- |
 | [doc.go](doc.go) | `package solarisagent` 包级文档，概述五层运行时能力、11 个不透明句柄与可选 `go/mcp` 边界。 |
-| [errors.go](errors.go) | `*ServiceError`、`*ModelError`、冻结模型错误码、有界诊断白名单（`PublicDiagnostics`、`MaxUpstreamMessageBytes`）及错误辅助函数。 |
-| [definitions.go](definitions.go) | `SessionSchemaVersion = 7`、冻结常量表（含 `WatchStream` 有界队列常量与 19 判别值）、11 项工具输出限幅常量与解析函数、泛型三态 `Override[T]`、声明工厂（`DefineProfile`、`DefineTool`、`DefineMCPTools`、`ValidateProvider`、`DiscoverSkills`、`EstimateInputTokens`、`UseClock`）及纯 DTO 重导出（含 `WatchServerOptions`、`WatchOptions`）。 |
-| [server.go](server.go) | 不透明句柄 `AgentServer`（含带可选 `Watch` 的 `AgentServerOptions`、`CreateAgentServer`）、`SkillLoader`（含 `CreateSkillLoader`）与 `DefaultProtocol`（含 `NewDefaultProtocol`、`NewDefaultProtocolWithProxy`）。 |
+| [errors.go](errors.go) | `*ServiceError`、`*ModelError`、`UpstreamRawError`、冻结模型错误码、有界诊断白名单（`PublicDiagnostics`、`MaxUpstreamMessageBytes`、`MaxRawErrorBodyBytes`/`HeaderBytes`/`CauseBytes`）及错误辅助函数。 |
+| [definitions.go](definitions.go) | `SessionSchemaVersion = 7`、冻结常量表（含 `WatchStream` 有界队列常量与 19 判别值、`ModelErrorPolicy`/`ModelErrorAction`/`ModelErrorPurpose`/`ModelProtocol` 枚举）、11 项工具输出限幅常量与解析函数、泛型三态 `Override[T]`、声明工厂（`DefineProfile`、`DefineTool`、`DefineMCPTools`、`ValidateProvider`、`DiscoverSkills`、`EstimateInputTokens`、`UseClock`、`DefaultModelErrorPolicy`、`CustomModelErrorPolicy`、`ModelErrorDecision` 构造器）及纯 DTO 重导出（含 `WatchServerOptions`、`WatchOptions`、`ModelErrorContext`、`ModelErrorSnapshot`）。 |
+| [server.go](server.go) | 不透明句柄 `AgentServer`（含带可选 `ModelErrorPolicy` 与 `Watch` 的 `AgentServerOptions`、`CreateAgentServer`）、`SkillLoader`（含 `CreateSkillLoader`）与 `DefaultProtocol`（含 `NewDefaultProtocol`、`NewDefaultProtocolWithProxy`）。 |
 | [session.go](session.go) | 不透明句柄 `Session`、`SessionInspector`、`SidebandCommit`，以及根边界 `SidebandOptions` 与 `PostToInboxResult`。 |
 | [conversation.go](conversation.go) | 不透明句柄 `ConversationRegistry`（无 `Close`）与 `ConversationHandle`（统一五动词、`Configure`、`Terminate`、`PostToInbox`、`WhenIdle`、`Sideband`、`Probe`、`Compact`、`Watch` 及作用域只读查询；无 `Close`/`FollowUp`）。 |
 | [streams.go](streams.go) | 不透明句柄 `WatchStream`、`InteractionChannel`（含 `OpenInteractionRequest`）与 `InteractionSubscription`。 |
@@ -217,6 +217,7 @@ func main() {
 | [protocols_e2e_test.go](protocols_e2e_test.go) | 基于本地 `httptest` 的三协议端到端测试，覆盖 `chat-completions`、`openai-responses`、`anthropic-messages` 及单 Provider 多协议覆写与 `route_handoff`。 |
 | [adversarial_e2e_test.go](adversarial_e2e_test.go) | Pre-1.0 黄金冻结验收 G1-G3 与 P1-P3、多对话协作、HITL 与零轮询 `WhenIdle`、`SkillLoader` 热重载 + `UpdateSurface` + `BindingFallback`、时间线/用量/冷重开测试、延迟工具发现与选择及审查回归用例。 |
 | [v1_2_0_watch_decoupling_test.go](v1_2_0_watch_decoupling_test.go) | `session-service@1.2.0` `WatchStream` 解耦与有界配置全 14 场景 `-race` 对抗测试（`includeTypes`/`excludeTypes`、统一 `snapshot` 过滤、两级有界配置校验与优先级、4 并发子对话因果屏障 `delta` 无损合并、零 `delta` 订阅下 `hadDelta`/`retryOnMidStream` 不变式、`ConversationHandle.Watch` 对齐、动态环形扩容超 128 条及零 `implementationHash` v7 漂移）。 |
+| [v1_4_0_unified_model_error_handling_test.go](v1_4_0_unified_model_error_handling_test.go) | 实时 `httptest` 与自定义 `Protocol` 全链路 `-race` 测试，覆盖 SSE `provider_protocol_error` 精准分类与排除对照、`UpstreamRawError` 零屏障直传（OpenRouter `metadata`、FastAPI `detail`、HTML 502、畸形 SSE 帧、代理 `Cause` 凭据脱敏、HTTP 407 零读体）、以及 `AgentServerOptions.ModelErrorPolicy`（启动零副作用校验、`implementationHash` v7 不变、5 采样用途、4 决策、硬边界不可绕过、panic/error/非法决策 fail-closed、`Turns()` 省略 `retryable` 与 `recall`/`compaction` 优雅降级）。 |
 | [sigkill_recovery_test.go](sigkill_recovery_test.go) | 真实子进程 `SIGKILL` 崩溃两阶段恢复（工具执行途中与孤儿尝试）以及多进程 `lockScope: "session"` 并发、无锁 `InspectSession` 与历史只读 `ForkSession` 测试。 |
 
 ---

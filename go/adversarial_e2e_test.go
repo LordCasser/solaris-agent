@@ -5041,6 +5041,23 @@ func TestE2EDeferredToolDiscoverySelectionAndReopen(t *testing.T) {
 			t.Fatalf("request %d did not contain %q in its last receipt: %s", i, want, content)
 		}
 	}
+	{
+		_, rejectedContent := findLastMessageText(all[4])
+		var parsed struct {
+			Error struct {
+				Code    string         `json:"code"`
+				Details map[string]any `json:"details"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(rejectedContent), &parsed); err != nil {
+			t.Fatalf("decode rejected-batch receipt JSON: %v (raw=%s)", err, rejectedContent)
+		}
+		if parsed.Error.Code != "invalid-arguments" ||
+			parsed.Error.Details["field"] != "names" ||
+			parsed.Error.Details["name"] != "missing" {
+			t.Fatalf("expected structured search_tools error details in model receipt, got %#v", parsed.Error)
+		}
+	}
 	type receipt struct {
 		Tools []struct {
 			Name        string

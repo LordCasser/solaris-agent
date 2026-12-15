@@ -1086,6 +1086,42 @@ func TestRecallSearchReadAndReceiptFormatting(t *testing.T) {
 	if err != nil || plain != detailed.Content {
 		t.Fatalf("FormatRecallReceipt wrapper mismatch: err=%v", err)
 	}
+
+	// SynthesisStatus is preserved when set ("unavailable") and omitted when empty.
+	degraded := rtcontext.RecallResult{
+		Mode:            "verbatim",
+		StartUnitID:     "u_1",
+		EndUnitID:       "u_1",
+		StartMsgIndex:   0,
+		EndMsgIndex:     0,
+		Messages:        []map[string]any{{"index": 0, "role": "user", "content": "small"}},
+		Synthesized:     false,
+		SynthesisStatus: "unavailable",
+	}
+	degOut, err := rtcontext.FormatRecallReceiptDetailed(artifactsDir, "sess_1", "call_recall_deg", degraded, 4_096)
+	if err != nil {
+		t.Fatalf("FormatRecallReceiptDetailed degraded failed: %v", err)
+	}
+	var degMap map[string]any
+	if err := json.Unmarshal([]byte(degOut.Content), &degMap); err != nil {
+		t.Fatalf("unmarshal degraded recall receipt: %v", err)
+	}
+	if degMap["synthesisStatus"] != "unavailable" {
+		t.Fatalf("expected synthesisStatus=unavailable, got %#v", degMap)
+	}
+	normal := degraded
+	normal.SynthesisStatus = ""
+	normOut, err := rtcontext.FormatRecallReceiptDetailed(artifactsDir, "sess_1", "call_recall_norm", normal, 4_096)
+	if err != nil {
+		t.Fatalf("FormatRecallReceiptDetailed normal failed: %v", err)
+	}
+	var normMap map[string]any
+	if err := json.Unmarshal([]byte(normOut.Content), &normMap); err != nil {
+		t.Fatalf("unmarshal normal recall receipt: %v", err)
+	}
+	if _, exists := normMap["synthesisStatus"]; exists {
+		t.Fatalf("expected empty synthesisStatus omitted, got %#v", normMap)
+	}
 }
 
 func TestProjectMessagesForModelSameOriginAndImagePlaceholder(t *testing.T) {

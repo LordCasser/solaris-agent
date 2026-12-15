@@ -5,6 +5,7 @@ import type { ProviderProtocol } from '../llm/types.js';
 import type { CompactionViewRecord } from '../records/conversation.js';
 import { effectiveMaxOutputTokens } from '../runtime/context/request.js';
 import type { ConversationTurnDriver } from '../runtime/execution/turnDriver.js';
+import type { ModelErrorPolicy } from '../runtime/modelErrorPolicy.js';
 import type { AttemptRetryWatchEvent } from '../runtime/modelRetry.js';
 import type { SidebandPort } from '../runtime/sideband.js';
 import type { Change } from '../storage/journal.js';
@@ -20,6 +21,7 @@ import type { ConversationRegistry } from './registry.js';
 export type SidebandPortContext = {
   readonly sessionId: string;
   readonly bindingFallback: BindingFallbackPolicy;
+  readonly modelErrorPolicy?: ModelErrorPolicy;
   readonly protocol: ProviderProtocol;
   readonly sessionSignal: AbortSignal;
   readonly artifactsDir: string;
@@ -28,6 +30,7 @@ export type SidebandPortContext = {
   readonly drivers: ReadonlyMap<string, ConversationTurnDriver>;
   readonly inFlightSidebands: Map<string, string>;
   isClosing(conversationId: string): boolean;
+  isSessionClosed?(): boolean;
   getSurface(): HostSurfaceSnapshot;
   resolveCredential(credentialRef: string): string | Promise<string>;
   ensureDriver(conversationId: string): ConversationTurnDriver;
@@ -50,12 +53,14 @@ export function createSidebandPort(
   if (initialProfile === undefined) throw new ServiceError('profile-not-found', 404, { profileId: conv.profileKey });
 
   return {
+    sessionId: ctx.sessionId,
     conversationId,
     protocol: ctx.protocol,
     sessionSignal: ctx.sessionSignal,
     artifactsDir: ctx.artifactsDir,
     streamIdleTimeoutMs: initialProfile.limits.streamIdleTimeoutMs,
     modelRetry: initialProfile.limits.modelRetry,
+    ...(ctx.modelErrorPolicy === undefined ? {} : { modelErrorPolicy: ctx.modelErrorPolicy }),
     headroomTokens: initialProfile.context?.headroomTokens,
     captureSnapshot: includeDeferredToolCatalog =>
       ctx.ensureDriver(conversationId).captureSidebandSnapshot(includeDeferredToolCatalog),
@@ -198,6 +203,7 @@ export function createSidebandPort(
     currentConversation: () => ctx.registry.get(conversationId),
     isClosing: () => ctx.isClosing(conversationId),
     isClosed: () => ctx.registry.peek(conversationId)?.lifecycle === 'closed',
+    ...(ctx.isSessionClosed === undefined ? {} : { isSessionClosed: () => ctx.isSessionClosed!() }),
     currentBranchId: () => ctx.currentBranchId(),
     currentCompactionView: () => ctx.activeCompactionViewOf(conversationId),
     commitChanges: changes => ctx.commitInternal(changes),

@@ -132,9 +132,21 @@ func ExecuteRecallContext(
 			AbortIfOverBudget: true,
 		})
 		if sbErr != nil {
-			// Propagate sideband errors (including ctx cancel), while OverBudget returns
-			// (sbRes with OverBudget=true, nil) for graceful 0-call verbatim fallback.
-			return rtcontext.RecallFormattedReceipt{}, "", sbErr
+			// Propagate cancellation/session-closed and non-model/non-policy errors;
+			// degrade recall synthesis ModelError / invalid-model-error-policy cleanly to
+			// verbatim so recall_context never crashes the parent turn while preserving
+			// persisted failed attempt + sideband records.
+			if ctx.Err() != nil || errors.IsCode(sbErr, "cancelled") || errors.IsCode(sbErr, "session-closed") {
+				return rtcontext.RecallFormattedReceipt{}, "", sbErr
+			}
+			_, isModelErr := errors.AsModelError(sbErr)
+			se, isServiceErr := errors.AsServiceError(sbErr)
+			if isModelErr || (isServiceErr && (se.IsModelError || se.Code == "invalid-model-error-policy")) {
+				result.SynthesisStatus = "unavailable"
+				sbRes = nil
+			} else {
+				return rtcontext.RecallFormattedReceipt{}, "", sbErr
+			}
 		}
 		if sbRes != nil && !sbRes.OverBudget {
 			result = rtcontext.RecallResult{

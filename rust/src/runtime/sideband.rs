@@ -26,10 +26,7 @@ use crate::definitions::{
     BoxFuture, ProfileDefinition, ResolvedModelRetry, SidebandToolsMode, resolve_model_retry,
 };
 use crate::errors::{Error, Result};
-use crate::llm::attempt::{
-    PartialUsage, build_attempt_retry_event, compute_retry_delay_ms, is_retryable_model_error,
-    run_model_attempt,
-};
+use crate::llm::attempt::{PartialUsage, build_attempt_retry_event, run_model_attempt};
 use crate::llm::estimate::estimate_input_tokens;
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
@@ -49,6 +46,10 @@ use crate::runtime::context::selection::{
     resolve_effective_effort, validate_model_for_profile,
 };
 use crate::runtime::host::SessionCore;
+use crate::runtime::model_error_policy::{
+    EffectiveModelErrorAction, ModelErrorEvalInput, ModelErrorPurpose, ModelProtocol,
+    evaluate_model_error_policy, provider_id_from_model_key,
+};
 use crate::runtime::tools::image_artifact::model_supports_image;
 use crate::runtime::tools::registry::evaluate_conversation_tools;
 use crate::runtime::tools::schema::argument_violation;
@@ -248,6 +249,7 @@ fn has_compact_span(comp_view: Option<&Value>) -> bool {
 }
 
 struct SidebandSnapshot {
+    profile_id: String,
     provider: Value,
     entry: Value,
     model_key: String,
@@ -668,6 +670,7 @@ pub(crate) async fn run_sideband(
         let eff_limits = st.effective_limits(profile);
 
         Ok(Some(SidebandSnapshot {
+            profile_id: profile.id.clone(),
             provider,
             entry,
             model_key: chosen_model,
@@ -949,15 +952,54 @@ pub(crate) async fn run_sideband(
                 if is_cancelled {
                     return Err(Error::new("cancelled", 499));
                 }
-                let can_retry = is_retryable_model_error(&err)
-                    && attempt_number < u64::from(snap.model_retry.max_attempts)
-                    && cancel_rx.as_ref().is_none_or(|crx| !*crx.borrow());
-                if !can_retry {
+                let closed_for_policy = core.is_closed_or_closing()
+                    || (!snap.target_closed
+                        && core
+                            .with_state(|st| {
+                                Ok(st.is_conversation_closed_or_closing(conversation_id))
+                            })
+                            .unwrap_or(true));
+                if closed_for_policy {
                     return Err(err);
                 }
 
-                let delay_ms =
-                    compute_retry_delay_ms(&snap.model_retry, attempt_number, err.retry_after_ms);
+                let provider_id = provider_id_from_model_key(
+                    &snap.model_key,
+                    snap.provider["id"].as_str().unwrap_or_default(),
+                );
+                let protocol = ModelProtocol::from_provider_type(snap.provider["type"].as_str());
+                let action = evaluate_model_error_policy(
+                    ModelErrorEvalInput {
+                        policy: core.model_error_policy(),
+                        session_id: core.session_id(),
+                        conversation_id,
+                        turn_id: None,
+                        profile_id: &snap.profile_id,
+                        purpose: ModelErrorPurpose::from_str_lossy(&purpose),
+                        request_ref: &req_ref,
+                        model: &snap.model_key,
+                        provider_id,
+                        protocol,
+                        attempt_number,
+                        retry_policy: &snap.model_retry,
+                        had_delta: false,
+                        overflow_compacted: false,
+                        compaction_configured: false,
+                        has_model_call_budget: true,
+                        error: &err,
+                    },
+                    || None,
+                );
+                if cancel_rx.as_ref().is_some_and(|crx| *crx.borrow()) {
+                    return Err(Error::new("cancelled", 499));
+                }
+                let delay_ms = match action {
+                    EffectiveModelErrorAction::Retry { delay_ms } => delay_ms,
+                    EffectiveModelErrorAction::PolicyError(policy_err) => return Err(policy_err),
+                    EffectiveModelErrorAction::Fail
+                    | EffectiveModelErrorAction::CompactAndRetry
+                    | EffectiveModelErrorAction::TurnDurationExceeded => return Err(err),
+                };
                 // Emit `attempt_retry` strictly AFTER failed attempt commits (so partial `usage`
                 // emits BEFORE `attempt_retry`) and ONLY while open; omit `turnId`, `hadDelta = false`.
                 if let Some(cseq) = commit_seq {

@@ -60,7 +60,7 @@ def _make_png_b64(width: int = 32, height: int = 32) -> str:
 
 
 def test_v0_11_1_storage_response_reasoning_allowlist_and_format_validation(tmp_path: Path):
-    assert __version__ == "1.3.0"
+    assert __version__ == "1.4.0"
     assert SESSION_SCHEMA_VERSION == 7
 
     journal_path = tmp_path / "journal.jsonl"
@@ -2129,3 +2129,89 @@ def test_v0_11_1_r2_p1_1_unindexed_distinct_ids_completed_slot_collisions_and_in
             await runner.cleanup()
 
     asyncio.run(run())
+
+
+def test_v1_4_0_openai_responses_tools_explicit_strict_false_and_search_tools_details() -> None:
+    from solaris_agent.definitions import define_tool
+    from solaris_agent.errors import ServiceError
+    from solaris_agent.surface.discovery import search_deferred_tools
+
+    wire = resp_wire_input(
+        {
+            "maxOutputTokens": 1024,
+            "messages": [{"role": "user", "content": "search alerts"}],
+            "tools": [
+                {
+                    "name": "search_tools",
+                    "description": "Search or admit deferred tools",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "query": {"type": "string"},
+                            "group": {"type": "string"},
+                            "limit": {"type": "integer"},
+                            "names": {"type": "array", "items": {"type": "string"}},
+                        },
+                    },
+                },
+                {
+                    "name": "triage_alert",
+                    "description": "Triage alert with optional note",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "alert_id": {"type": "string"},
+                            "note": {"type": "string"},
+                        },
+                        "required": ["alert_id"],
+                    },
+                },
+            ],
+            "responseFormat": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "triage_result",
+                    "schema": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"ok": {"type": "boolean"}},
+                        "required": ["ok"],
+                    },
+                },
+            },
+        },
+        target_model_key="oa/gpt-5",
+    )
+    assert len(wire["tools"]) == 2
+    for tool in wire["tools"]:
+        assert tool["type"] == "function"
+        assert tool["strict"] is False
+    assert wire["text"]["format"]["type"] == "json_schema"
+    assert wire["text"]["format"]["strict"] is True
+
+    pool = [define_tool(name="am_get_alert", description="Fetch alert", parameters={"type": "object"}, execute=lambda a, c: {})]
+    try:
+        search_deferred_tools(pool, {"names": ["am_get_alert"], "query": "alert", "limit": 10})
+        assert False, "expected ServiceError"
+    except ServiceError as exc:
+        assert exc.code == "invalid-arguments"
+        assert exc.details == {
+            "field": "names",
+            "reason": "mutually-exclusive",
+            "unexpectedKeys": ["limit", "query"],
+        }
+
+    try:
+        search_deferred_tools(pool, {"query": "alert", "extra": True})
+        assert False, "expected ServiceError"
+    except ServiceError as exc:
+        assert exc.code == "invalid-arguments"
+        assert exc.details == {"reason": "unexpected-keys", "unexpectedKeys": ["extra"]}
+
+    try:
+        search_deferred_tools(pool, {"names": ["missing"]})
+        assert False, "expected ServiceError"
+    except ServiceError as exc:
+        assert exc.code == "invalid-arguments"
+        assert exc.details == {"field": "names", "name": "missing"}
