@@ -39,9 +39,17 @@ type CommitOptions struct {
 // PairedReceiptGroup keeps every unpaired tool cancel receipt (`conv:<tid>:msg:<idx>`)
 // in the exact same atomic chunk as its matching `conversation:<tid>.messageCount` update
 // (BoundedSettlementPlan Invariant 2).
+//
+// When HasStagedEventReceipts is true, Receipts[StagedEventReceiptOffset:] are materialized
+// `role: "event"` messages corresponding 1:1 in order to ConversationTemplate["stagedEvents"];
+// each flushed Phase 2 chunk drops the already-materialized prefix from `stagedEvents` so
+// intermediate batches stay compact, crash-idempotent, and never pair `idle` with non-empty
+// `stagedEvents`.
 type PairedReceiptGroup struct {
-	Receipts             []storage.Change
-	ConversationTemplate map[string]any
+	Receipts                 []storage.Change
+	ConversationTemplate     map[string]any
+	HasStagedEventReceipts   bool
+	StagedEventReceiptOffset int
 }
 
 // SubtreeCloseIntent identifies an explicit subtree termination that must persist a durable
@@ -1118,19 +1126,58 @@ func packPairedReceiptGroupChunks(
 	if len(grp.Receipts) == 0 {
 		return nil
 	}
-	convSample, hasConv := buildPairedConversationChange(grp.ConversationTemplate, grp.Receipts, nil)
-	convOverhead := 64
-	if hasConv {
-		sz, err := serializedChangeBytes(convSample)
-		if err != nil {
-			return err
+
+	origStaged, _ := grp.ConversationTemplate["stagedEvents"].([]any)
+	useStagedTrim := grp.HasStagedEventReceipts &&
+		grp.ConversationTemplate != nil &&
+		len(origStaged) > 0 &&
+		grp.StagedEventReceiptOffset >= 0 &&
+		grp.StagedEventReceiptOffset+len(origStaged) <= len(grp.Receipts)
+
+	var (
+		hasConv        bool
+		convOverhead   = 64
+		receiptBudget  = 4_096
+		baseConvBytes  = 64
+		remStagedBytes []int
+	)
+
+	if useStagedTrim {
+		shellTemplate := cloneMap(grp.ConversationTemplate)
+		shellTemplate["stagedEvents"] = []any{}
+		convSample, ok := buildPairedConversationChange(shellTemplate, grp.Receipts, nil)
+		hasConv = ok
+		if hasConv {
+			sz, err := serializedChangeBytes(convSample)
+			if err != nil {
+				return err
+			}
+			baseConvBytes = sz + 64
 		}
-		convOverhead = sz + 64
+		remStagedBytes = make([]int, len(origStaged)+1)
+		for k := len(origStaged) - 1; k >= 0; k-- {
+			raw, err := util.MarshalNoEscape(origStaged[k])
+			if err != nil {
+				return err
+			}
+			remStagedBytes[k] = remStagedBytes[k+1] + len(raw) + 1
+		}
+	} else {
+		convSample, ok := buildPairedConversationChange(grp.ConversationTemplate, grp.Receipts, nil)
+		hasConv = ok
+		if hasConv {
+			sz, err := serializedChangeBytes(convSample)
+			if err != nil {
+				return err
+			}
+			convOverhead = sz + 64
+		}
+		receiptBudget = max(payloadBudget-convOverhead, 4_096)
 	}
-	receiptBudget := max(payloadBudget-convOverhead, 4_096)
 
 	var curMsgs []storage.Change
 	curBytes := 0
+	curMaterialized := 0
 	var maxIdx uint64
 	hasMaxIdx := false
 
@@ -1144,7 +1191,20 @@ func packPairedReceiptGroupChunks(
 				nextCount := maxIdx + 1
 				countPtr = &nextCount
 			}
-			if convCh, ok := buildPairedConversationChange(grp.ConversationTemplate, curMsgs, countPtr); ok {
+			tmpl := grp.ConversationTemplate
+			if useStagedTrim {
+				tmpl = cloneMap(grp.ConversationTemplate)
+				if curMaterialized >= len(origStaged) {
+					tmpl["stagedEvents"] = []any{}
+				} else {
+					rem := make([]any, len(origStaged)-curMaterialized)
+					for j, item := range origStaged[curMaterialized:] {
+						rem[j] = util.DeepCloneJSON(item)
+					}
+					tmpl["stagedEvents"] = rem
+				}
+			}
+			if convCh, ok := buildPairedConversationChange(tmpl, curMsgs, countPtr); ok {
 				curMsgs = append(curMsgs, convCh)
 			}
 		}
@@ -1153,13 +1213,27 @@ func packPairedReceiptGroupChunks(
 		curBytes = 0
 	}
 
-	for _, r := range grp.Receipts {
+	for i, r := range grp.Receipts {
 		sz, err := serializedChangeBytes(r)
 		if err != nil {
 			return err
 		}
-		if len(curMsgs) > 0 && curBytes+sz > receiptBudget {
-			flushMsgs()
+		nextMaterialized := curMaterialized
+		if useStagedTrim && i >= grp.StagedEventReceiptOffset {
+			nextMaterialized = min(i-grp.StagedEventReceiptOffset+1, len(origStaged))
+		}
+
+		if len(curMsgs) > 0 {
+			exceeds := false
+			if useStagedTrim {
+				projectedBytes := curBytes + sz + baseConvBytes + remStagedBytes[nextMaterialized]
+				exceeds = projectedBytes > payloadBudget
+			} else {
+				exceeds = curBytes+sz > receiptBudget
+			}
+			if exceeds {
+				flushMsgs()
+			}
 		}
 		if idx, ok := extractReceiptIndex(r); ok {
 			if !hasMaxIdx || idx > maxIdx {
@@ -1168,6 +1242,7 @@ func packPairedReceiptGroupChunks(
 			}
 		}
 		curBytes += sz
+		curMaterialized = nextMaterialized
 		curMsgs = append(curMsgs, r)
 	}
 	flushMsgs()

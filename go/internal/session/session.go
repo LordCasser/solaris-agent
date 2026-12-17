@@ -344,6 +344,17 @@ func (s *Session) BuildCollaborationHost() *collaboration.CollaborationHost {
 				d.ClearSteerQueueLocked()
 			}
 		},
+		TakeCancelledPartialOutputLocked: func(cid, turnID string) *records.TurnPartialOutputDraft {
+			if d := s.DriverIfExists(cid); d != nil {
+				return d.TakeCancelledPartialOutput(turnID)
+			}
+			return nil
+		},
+		ClearCancelledPartialOutputLocked: func(cid string) {
+			if d := s.DriverIfExists(cid); d != nil {
+				d.ClearCancelledPartialOutput()
+			}
+		},
 		StopBackgroundTasks: func(ctx context.Context, cids []string) error {
 			if s.background == nil || len(cids) == 0 {
 				return nil

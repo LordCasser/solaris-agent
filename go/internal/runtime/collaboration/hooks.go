@@ -93,6 +93,15 @@ type CollaborationHost struct {
 	// when a non-closing cancel runs with `reclaimQueuedInputs: false`.
 	ClearDriverSteerQueuesLocked func(cid string)
 
+	// TakeCancelledPartialOutputLocked consumes and clears any captured mid-stream partial output
+	// draft for `(cid, turnID)` from cid's driver. Safe under `SessionCore.mu -> drivers.mu -> driver.mu`.
+	TakeCancelledPartialOutputLocked func(cid, turnID string) *records.TurnPartialOutputDraft
+
+	// ClearCancelledPartialOutputLocked discards any remaining buffered cancelled partial output
+	// draft for cid after stop settlement so stale drafts never linger. Safe under
+	// `SessionCore.mu -> drivers.mu -> driver.mu`.
+	ClearCancelledPartialOutputLocked func(cid string)
+
 	// StopBackgroundTasks stops background tasks belonging to cids outside `SessionCore.mu`.
 	// When nil, callers invoke `st.Background.StopConversations(ctx, cids)` if present.
 	StopBackgroundTasks func(ctx context.Context, cids []string) error

@@ -243,6 +243,16 @@ func main() {
 	check(solarisagent.MinWatchQueueBytes == 1_024, "MinWatchQueueBytes must equal 1024")
 	check(solarisagent.MaxConfiguredWatchQueueBytes == 67_108_864, "MaxConfiguredWatchQueueBytes must equal 67108864")
 	check(len(solarisagent.AllWatchEventTypes) == 19, "AllWatchEventTypes must have 19 discriminants")
+	check(solarisagent.MaxPartialOutputTextBytes == 65_536, "MaxPartialOutputTextBytes must equal 65536")
+	check(solarisagent.MaxPartialOutputReasoningBytes == 32_768, "MaxPartialOutputReasoningBytes must equal 32768")
+	check(solarisagent.MaxPartialOutputBlocks == 64, "MaxPartialOutputBlocks must equal 64")
+	poSample := solarisagent.TurnPartialOutput{
+		Text:       "partial",
+		Blocks:     []solarisagent.PartialOutputBlock{{Type: "text", Text: "partial"}},
+		RequestRef: "req-1",
+		Attempt:    1,
+	}
+	check(poSample.AfterMessageIndex == nil && poSample.Text == "partial", "TurnPartialOutput zero-value anchor must be nil")
 
 	tmpDir, err := os.MkdirTemp("", "solaris-go-core-data-*")
 	must(err, "MkdirTemp")

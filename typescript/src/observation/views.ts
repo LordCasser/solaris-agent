@@ -27,6 +27,7 @@ import {
   MAX_SUMMARY_PREVIEW_CHARS,
   truncateCodePoints,
 } from '../records/metaIndex.js';
+import type { TurnPartialOutput } from '../records/partialOutput.js';
 import { checkedTimeline } from '../records/timeline.js';
 import { clone, isJsonObject } from '../util/json.js';
 
@@ -250,7 +251,7 @@ export type TurnResultView =
   | { readonly status: 'running'; readonly turnId: string }
   | { readonly status: 'completed'; readonly turnId: string; readonly output: unknown; readonly outputKind?: 'reply' | 'contract' }
   | { readonly status: 'failed'; readonly turnId: string; readonly code: string; readonly details?: PublicDiagnostics | Record<string, unknown>; readonly retryable?: boolean }
-  | { readonly status: 'cancelled'; readonly turnId: string };
+  | { readonly status: 'cancelled'; readonly turnId: string; readonly partialOutput?: TurnPartialOutput };
 
 export function projectSessionView(params: {
   readonly meta: SessionMetaRecord;
@@ -318,7 +319,13 @@ export function projectTurnView(turn: TurnRecord): TurnResultView {
       ...(turn.outputKind === undefined ? {} : { outputKind: turn.outputKind }),
     };
   }
-  if (turn.status === 'cancelled') return { status: 'cancelled', turnId: turn.turnId };
+  if (turn.status === 'cancelled') {
+    return {
+      status: 'cancelled',
+      turnId: turn.turnId,
+      ...(turn.partialOutput === undefined ? {} : { partialOutput: clone(turn.partialOutput) }),
+    };
+  }
   const code = turn.error?.code ?? 'internal-error';
   const retryable = modelRetryable(code);
   return {

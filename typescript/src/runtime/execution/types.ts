@@ -17,6 +17,7 @@ import type {
   ReActPhase,
   SessionMetaRecord,
 } from '../../records/conversation.js';
+import type { TurnPartialOutputDraft } from '../../records/partialOutput.js';
 import type { HostSurfaceSnapshot, ModelBinding } from '../../surface/snapshot.js';
 import type { BindingFallbackPolicy, BindingFallbackReason } from '../../surface/bindingFallback.js';
 import type { SessionOverridesPair } from '../../surface/toolPool.js';
@@ -260,6 +261,10 @@ export interface DriverExecutionContext {
   enterSuspendPhase(): () => void;
   onBoundary(wake: () => void): () => void;
   notifyBoundary(): void;
+  setCancelledPartialOutput(turnId: string, draft: TurnPartialOutputDraft | undefined): void;
+  peekCancelledPartialOutput(turnId: string): TurnPartialOutputDraft | undefined;
+  takeCancelledPartialOutput(turnId: string): TurnPartialOutputDraft | undefined;
+  clearCancelledPartialOutput(): void;
   driveTurn(turnId: string, initialRequestId: string, isCurrentLoop?: () => boolean): Promise<void>;
   finishLoopCleanup(loop: Promise<void>): void;
 }

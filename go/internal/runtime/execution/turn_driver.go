@@ -67,6 +67,8 @@ type ConversationTurnDriver struct {
 	settleBounceCount           int
 	cleanBoardRemindedRev       *uint64
 	activeToolCallRefs          map[string]struct{}
+	cancelledPartialTurnID      string
+	cancelledPartialDraft       *records.TurnPartialOutputDraft
 
 	cancelChVal     chan struct{}
 	cancelClosed    bool
@@ -327,6 +329,8 @@ func (d *ConversationTurnDriver) prepareTurnState(
 		d.seenFailedCallRefs = make(map[string]struct{})
 	}
 	d.activeToolCallRefs = make(map[string]struct{})
+	d.cancelledPartialTurnID = ""
+	d.cancelledPartialDraft = nil
 	// Reset cancel signal for the new/resumed turn.
 	if d.cancelClosed || d.cancelChVal == nil {
 		d.cancelChVal = make(chan struct{})
@@ -965,6 +969,8 @@ func (d *ConversationTurnDriver) MarkClosedSynchronized() {
 	d.pendingSettleCandidate = nil
 	d.activeTurnID = ""
 	d.activeRequestID = ""
+	d.cancelledPartialTurnID = ""
+	d.cancelledPartialDraft = nil
 	d.phase = PhaseClosed
 	d.mu.Unlock()
 	d.doneBroadcaster.Broadcast()
@@ -994,6 +1000,8 @@ func (d *ConversationTurnDriver) ClearPendingQueuesLocked() {
 	d.followUpQueue = nil
 	d.steerQueue = nil
 	d.interruptQueue = nil
+	d.cancelledPartialTurnID = ""
+	d.cancelledPartialDraft = nil
 	d.resetInterruptSignalLocked()
 	d.mu.Unlock()
 }
@@ -1003,7 +1011,43 @@ func (d *ConversationTurnDriver) ClearSteerQueueLocked() {
 	d.mu.Lock()
 	d.steerQueue = nil
 	d.interruptQueue = nil
+	d.cancelledPartialTurnID = ""
+	d.cancelledPartialDraft = nil
 	d.resetInterruptSignalLocked()
+	d.mu.Unlock()
+}
+
+func (d *ConversationTurnDriver) setCancelledPartialOutput(turnID string, draft *records.TurnPartialOutputDraft) {
+	d.mu.Lock()
+	if turnID == "" || draft == nil || len(draft.Blocks) == 0 {
+		d.cancelledPartialTurnID = ""
+		d.cancelledPartialDraft = nil
+	} else {
+		d.cancelledPartialTurnID = turnID
+		d.cancelledPartialDraft = draft
+	}
+	d.mu.Unlock()
+}
+
+// TakeCancelledPartialOutput atomically consumes and clears any captured mid-stream partial
+// output draft matching turnID. Safe under `SessionCore.mu -> drivers.mu -> driver.mu`.
+func (d *ConversationTurnDriver) TakeCancelledPartialOutput(turnID string) *records.TurnPartialOutputDraft {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if turnID == "" || d.cancelledPartialDraft == nil || d.cancelledPartialTurnID != turnID {
+		return nil
+	}
+	draft := d.cancelledPartialDraft
+	d.cancelledPartialTurnID = ""
+	d.cancelledPartialDraft = nil
+	return draft
+}
+
+// ClearCancelledPartialOutput discards any buffered cancelled partial output draft.
+func (d *ConversationTurnDriver) ClearCancelledPartialOutput() {
+	d.mu.Lock()
+	d.cancelledPartialTurnID = ""
+	d.cancelledPartialDraft = nil
 	d.mu.Unlock()
 }
 

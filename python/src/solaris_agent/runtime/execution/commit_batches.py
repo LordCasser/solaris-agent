@@ -35,12 +35,22 @@ def _serialized_row_bytes(changes: list[dict[str, Any]]) -> int:
     )
 
 
+def _unpack_p2_item(
+    item: tuple[Any, ...],
+) -> tuple[dict[str, Any], list[dict[str, Any]], int, str, int | None]:
+    if len(item) == 5:
+        conv_tmpl, msg_chs, start_cursor, stamp, staged_offset = item
+        return conv_tmpl, msg_chs, start_cursor, stamp, staged_offset
+    conv_tmpl, msg_chs, start_cursor, stamp = item
+    return conv_tmpl, msg_chs, start_cursor, stamp, None
+
+
 def commit_bounded_settlement_batches(
     host: Any,
     *,
     phase1_priority: list[dict[str, Any]] | None = None,
     phase1_rest: list[dict[str, Any]] | None = None,
-    phase2_per_conv_messages: list[tuple[dict[str, Any], list[dict[str, Any]], int, str]] | None = None,
+    phase2_per_conv_messages: list[tuple[Any, ...]] | None = None,
     phase3_settlements: list[dict[str, Any]] | None = None,
     final_receipt_changes: list[dict[str, Any]] | None = None,
     final_receipt_builder: Callable[[int], list[dict[str, Any]]] | None = None,
@@ -56,13 +66,20 @@ def commit_bounded_settlement_batches(
       1. Phase 1 marks all non-closed subtree nodes ``closed``/``stagedEvents: []`` in ``<= cap_bytes`` batches,
          with ``phase1_priority`` (root target + foreground reset) and ``multi_batch_intent_open``
          (durable ``subtree-close:<targetId>`` intent) guaranteed in batch #1.
-      2. Phase 2 commits each conversation's new messages (e.g., unpaired tool cancellation receipts)
-         in the SAME atomic batch as its corresponding ``conversation:<tid>.messageCount`` increment.
+      2. Phase 2 commits each conversation's new messages (e.g., unpaired tool cancellation receipts
+         and/or materialized ``stagedEvents``) in the SAME atomic batch as its corresponding
+         ``conversation:<tid>.messageCount`` increment. When the 5-tuple form provides
+         ``staged_event_offset``, intermediate Phase 2 chunks preserve the non-idle template
+         lifecycle/``activeTurnId`` and monotonically trim ``stagedEvents[materialized_so_far:]``
+         so NO batch ever violates ``lifecycle == "idle" => stagedEvents == []`` or drops tail events
+         on mid-settlement crash.
       3. ``safePoint: true``, ``multi_batch_intent_close`` (clearing ``subtree-close:<targetId>``), and
          ``final_receipt_changes`` / ``final_receipt_builder`` (e.g., cancel idempotency receipt with
          exact final-batch ``commitSeq``) are committed ONLY in the final batch.
       4. Reserves ``_TIMELINE_ENVELOPE_OVERHEAD_BYTES`` (2048 B) for ``node:*``/``branch:*``/``current``/``point:*``
-         so every committed physical JSONL row stays strictly ``<= cap_bytes``.
+         so every committed physical JSONL row stays strictly ``<= cap_bytes`` (except when a single
+         record plus remaining unmaterialized ``stagedEvents`` already exceeds ``cap_bytes`` on disk,
+         which remains strictly below the 1 MiB journal limit).
     """
     p1_prio = list(phase1_priority or ())
     p1_rest = list(phase1_rest or ())
@@ -75,11 +92,21 @@ def commit_bounded_settlement_batches(
 
     # Fast path: build combined single batch and commit atomically when <= payload_cap.
     p2_flat: list[dict[str, Any]] = []
-    for final_conv, msg_chs, start_cursor, stamp in p2_items:
+    for item in p2_items:
+        conv_tmpl, msg_chs, start_cursor, stamp, staged_offset = _unpack_p2_item(item)
         p2_flat.extend(msg_chs)
-        upd_c = clone(final_conv)
+        upd_c = clone(conv_tmpl)
         upd_c["messageCount"] = start_cursor + len(msg_chs)
         upd_c["updatedAt"] = stamp
+        if staged_offset is not None:
+            raw_staged = conv_tmpl.get("stagedEvents")
+            if (
+                isinstance(raw_staged, list)
+                and raw_staged
+                and staged_offset >= 0
+                and (staged_offset + len(raw_staged)) <= len(msg_chs)
+            ):
+                upd_c["stagedEvents"] = []
         p2_flat.append(conversation_change(upd_c))
 
     single_dyn_recs = (
@@ -126,34 +153,86 @@ def commit_bounded_settlement_batches(
     if p1_seed or p1_rest:
         _pack_into_batches(p1_seed, p1_rest)
 
-    # Phase 2: per-conversation message appends atomically paired with incremental messageCount.
-    for final_conv, msg_chs, start_cursor, stamp in p2_items:
+    # Phase 2: per-conversation message appends atomically paired with incremental messageCount
+    # (and monotonic prefix trimming of remaining `stagedEvents` when `staged_offset` is provided).
+    for item in p2_items:
+        conv_tmpl, msg_chs, start_cursor, stamp, staged_offset = _unpack_p2_item(item)
         if not msg_chs:
             continue
+        raw_staged = conv_tmpl.get("stagedEvents")
+        orig_staged: list[Any] = list(raw_staged) if isinstance(raw_staged, list) else []
+        use_staged_trim = (
+            staged_offset is not None
+            and bool(orig_staged)
+            and staged_offset >= 0
+            and (staged_offset + len(orig_staged)) <= len(msg_chs)
+        )
+        if use_staged_trim:
+            shell_conv = clone(conv_tmpl)
+            shell_conv["stagedEvents"] = []
+            shell_conv["messageCount"] = start_cursor + len(msg_chs)
+            shell_conv["updatedAt"] = stamp
+            base_conv_bytes = (
+                _serialized_change_bytes(conversation_change(shell_conv))
+                + _ROW_ENVELOPE_OVERHEAD_BYTES
+            )
+            rem_staged_bytes = [0] * (len(orig_staged) + 1)
+            for k in range(len(orig_staged) - 1, -1, -1):
+                item_raw = len(
+                    json.dumps(orig_staged[k], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                )
+                rem_staged_bytes[k] = rem_staged_bytes[k + 1] + item_raw + 1
+        else:
+            sample_conv = clone(conv_tmpl)
+            sample_conv["messageCount"] = start_cursor + len(msg_chs)
+            sample_conv["updatedAt"] = stamp
+            base_conv_bytes = (
+                _serialized_change_bytes(conversation_change(sample_conv))
+                + _ROW_ENVELOPE_OVERHEAD_BYTES
+            )
+            rem_staged_bytes = []
+
         cur_cursor = start_cursor
         sub: list[dict[str, Any]] = []
-        base_conv_bytes = _serialized_change_bytes(conversation_change(final_conv)) + _ROW_ENVELOPE_OVERHEAD_BYTES
-        sub_bytes = base_conv_bytes
+        sub_msg_bytes = 0
+        cur_materialized = 0
+
+        def _flush_p2() -> None:
+            nonlocal cur_cursor, sub, sub_msg_bytes
+            if not sub:
+                return
+            cur_cursor += len(sub)
+            step_conv = clone(conv_tmpl)
+            step_conv["messageCount"] = cur_cursor
+            step_conv["updatedAt"] = stamp
+            if use_staged_trim:
+                if cur_materialized >= len(orig_staged):
+                    step_conv["stagedEvents"] = []
+                else:
+                    step_conv["stagedEvents"] = clone(orig_staged[cur_materialized:])
+            batches.append(_dedup_changes_last_wins([*sub, conversation_change(step_conv)]))
+            sub = []
+            sub_msg_bytes = 0
+
         for idx_m, mch in enumerate(msg_chs):
             m_bytes = _serialized_change_bytes(mch)
-            if sub and (sub_bytes + m_bytes) > payload_cap:
-                cur_cursor += len(sub)
-                step_conv = clone(final_conv)
-                step_conv["messageCount"] = cur_cursor
-                step_conv["updatedAt"] = stamp
-                batches.append(_dedup_changes_last_wins([*sub, conversation_change(step_conv)]))
-                sub = [mch]
-                sub_bytes = base_conv_bytes + m_bytes
-            else:
-                sub.append(mch)
-                sub_bytes += m_bytes
-            if idx_m == len(msg_chs) - 1 and sub:
-                cur_cursor += len(sub)
-                step_conv = clone(final_conv)
-                step_conv["messageCount"] = cur_cursor
-                step_conv["updatedAt"] = stamp
-                batches.append(_dedup_changes_last_wins([*sub, conversation_change(step_conv)]))
-                sub = []
+            next_materialized = cur_materialized
+            if use_staged_trim and staged_offset is not None and idx_m >= staged_offset:
+                next_materialized = min(idx_m - staged_offset + 1, len(orig_staged))
+            if sub:
+                if use_staged_trim:
+                    projected = (
+                        sub_msg_bytes + m_bytes + base_conv_bytes + rem_staged_bytes[next_materialized]
+                    )
+                    exceeds = projected > payload_cap
+                else:
+                    exceeds = (base_conv_bytes + sub_msg_bytes + m_bytes) > payload_cap
+                if exceeds:
+                    _flush_p2()
+            sub.append(mch)
+            sub_msg_bytes += m_bytes
+            cur_materialized = next_materialized
+        _flush_p2()
 
     # Phase 3: remaining settlements packed at <= payload_cap.
     if p3_items:

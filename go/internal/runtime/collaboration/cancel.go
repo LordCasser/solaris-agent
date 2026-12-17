@@ -52,6 +52,7 @@ type StopSettleSummary struct {
 	OutboundOpenRefs      []string
 	HasBusinessSettlement bool
 	HasPreservedFollowUps bool
+	FinalCommitSeq        uint64
 }
 
 // ParseCancelArgs strictly validates `conversation_cancel` arguments (`{ targetId }`).
@@ -101,6 +102,7 @@ type convStopContribution struct {
 func collectConversationStopSettlementLocked(
 	core *host.SessionCore,
 	st *host.SessionState,
+	hostHooks *CollaborationHost,
 	cid string,
 	closePermanently bool,
 	reclaimQueuedInputs bool,
@@ -204,6 +206,11 @@ func collectConversationStopSettlementLocked(
 	}
 
 	// 7. Running `conv:<cid>:turn:*` cancellation + target running delegation settlement.
+	type cancelledTurnEntry struct {
+		turnID  string
+		turnRec map[string]any
+	}
+	var cancelledTurns []cancelledTurnEntry
 	settledTurnIDs := make(map[string]struct{})
 	cancelRunningTurn := func(turnObj map[string]any) {
 		tid := strField(turnObj, "turnId")
@@ -218,10 +225,7 @@ func collectConversationStopSettlementLocked(
 		updTurn["status"] = "cancelled"
 		updTurn["error"] = map[string]any{"code": "cancelled"}
 		updTurn["finishedAt"] = stamp
-		contrib.phase3Changes = append(contrib.phase3Changes, storage.Change{
-			ID:    records.TurnKey(cid, tid),
-			Value: updTurn,
-		})
+		cancelledTurns = append(cancelledTurns, cancelledTurnEntry{turnID: tid, turnRec: updTurn})
 		contrib.hasBusinessSettlement = true
 
 		// Settle any running delegation bound to this exact turn as `cancelled` so OTP `DOWN`
@@ -293,7 +297,10 @@ func collectConversationStopSettlementLocked(
 
 	for _, pair := range st.Journal.UnpairedAssistantMsgIndices(cid) {
 		msg, err := st.Journal.ReadMessageAtSeq(cid, pair[0], pair[1])
-		if err != nil || msg == nil {
+		if err != nil {
+			return nil, err
+		}
+		if msg == nil {
 			continue
 		}
 		msgTurnID := strField(msg, "turnId")
@@ -347,19 +354,19 @@ func collectConversationStopSettlementLocked(
 		} else {
 			msg = fmt.Sprintf(`Tool %q cancelled.`, name)
 		}
-		receipt = tools.ErrorContent(code, msg, nil)
+		bounded := tools.BoundedErrorReceiptAndRecord(code, msg, nil, 0)
+		receipt = bounded.Content
+		errObj := cloneMap(bounded.Error)
+		if isUncertain {
+			errObj["effectUncertain"] = true
+		}
 
 		updCall = cloneMap(call)
 		updCall["status"] = status
 		updCall["receiptContent"] = receipt
 		updCall["receiptIsError"] = true
-		errObj := map[string]any{
-			"code":    code,
-			"message": msg,
-		}
 		if isUncertain {
 			updCall["effectUncertain"] = true
-			errObj["effectUncertain"] = true
 		}
 		updCall["error"] = errObj
 		if sched, ok := updCall["schedule"].(map[string]any); ok && sched != nil {
@@ -387,7 +394,7 @@ func collectConversationStopSettlementLocked(
 			if becomesClosed {
 				cancelMsg = fmt.Sprintf(`Tool %q cancelled because conversation closed.`, decl.name)
 			}
-			receipt := tools.ErrorContent("cancelled", cancelMsg, nil)
+			receipt := tools.BoundedErrorReceiptAndRecord("cancelled", cancelMsg, nil, 0).Content
 			pairedReceipts = append(pairedReceipts, storage.Change{
 				ID:    records.MessageKey(cid, msgCursor),
 				Value: buildToolReceiptMessage(msgCursor, decl.callRef, decl.callID, decl.name, receipt, nil, true, decl.turnID, decl.requestID, stamp),
@@ -427,15 +434,17 @@ func collectConversationStopSettlementLocked(
 			if becomesClosed {
 				cancelMsg = fmt.Sprintf(`Tool %q cancelled because conversation closed.`, cmp.Or(strField(rawCall, "name"), decl.name))
 			}
-			receipt = tools.ErrorContent("cancelled", cancelMsg, nil)
+			receipt = tools.BoundedErrorReceiptAndRecord("cancelled", cancelMsg, nil, 0).Content
 		}
 		isErr := strField(rawCall, "status") != "succeeded"
 		if b, ok := rawCall["receiptIsError"].(bool); ok {
 			isErr = b
 		}
 		var parts any
-		if rp, exists := rawCall["receiptParts"]; exists && rp != nil {
-			parts = util.DeepCloneJSON(rp)
+		if !isErr {
+			if rp, exists := rawCall["receiptParts"]; exists && rp != nil {
+				parts = util.DeepCloneJSON(rp)
+			}
 		}
 		if sched, ok := rawCall["schedule"].(map[string]any); ok && sched != nil && strField(sched, "ack") != "" {
 			if deliv, _ := sched["delivered"].(bool); !deliv {
@@ -503,48 +512,92 @@ func collectConversationStopSettlementLocked(
 		contrib.hasBusinessSettlement = true
 	}
 
-	// 9. Build initial close/stop conversation template and final conversation record.
-	stagedLen := 0
-	if staged, ok := conv["stagedEvents"].([]any); ok {
-		stagedLen = len(staged)
-	}
+	// 9. Build initial close seal (only when closing), intermediate Phase 2 template,
+	// and final conversation record.
+	origStaged, _ := conv["stagedEvents"].([]any)
+	stagedLen := len(origStaged)
 	if stagedLen > 0 {
 		contrib.hasBusinessSettlement = true
 	}
 
-	initialSeal := cloneMap(conv)
-	delete(initialSeal, "pauseReason")
-	delete(initialSeal, "pauseNote")
-	initialSeal["activeTurnId"] = nil
-	initialSeal["updatedAt"] = stamp
+	var initialSeal map[string]any
+	finalConv := cloneMap(conv)
+	delete(finalConv, "pauseReason")
+	delete(finalConv, "pauseNote")
+	finalConv["activeTurnId"] = nil
+	finalConv["updatedAt"] = stamp
 
 	if becomesClosed {
+		initialSeal = cloneMap(finalConv)
 		initialSeal["lifecycle"] = string(records.LifecycleClosed)
 		initialSeal["stagedEvents"] = []any{}
 		if strField(initialSeal, "closedAt") == "" {
 			initialSeal["closedAt"] = stamp
 		}
+		finalConv = cloneMap(initialSeal)
 	} else {
-		initialSeal["lifecycle"] = string(records.LifecycleIdle)
+		finalConv["lifecycle"] = string(records.LifecycleIdle)
 	}
-
-	finalConv := cloneMap(initialSeal)
 	finalConv["messageCount"] = msgCursor
 
 	// When returning to `idle` (non-closing cancel), materialize stagedEvents as durable `role:"event"` messages!
+	stagedReceiptOffset := len(pairedReceipts)
+	stagedMaterializedCount := 0
 	if !becomesClosed && stagedLen > 0 {
 		var stagedMsgChanges []storage.Change
-		materialized := MaterializeStagedEventsIntoChanges(cid, finalConv, activeTurnID, "", stamp, &stagedMsgChanges)
-		if materialized > 0 {
+		stagedMaterializedCount = MaterializeStagedEventsIntoChanges(cid, finalConv, activeTurnID, "", stamp, &stagedMsgChanges)
+		if stagedMaterializedCount > 0 {
 			pairedReceipts = append(pairedReceipts, stagedMsgChanges...)
 			msgCursor, _ = util.ParseSafeNonNegInt(finalConv["messageCount"])
 		}
 	}
 
+	// Attach bounded mid-stream partialOutput onto cancelled running turns using final msgCursor
+	// (strictly after pairedReceipts and stagedEvents materialization, and never during session
+	// shutdown), then append finalized turn changes to phase3Changes (zero post-append map mutation).
+	for _, ct := range cancelledTurns {
+		if !st.ResourcesClosing && hostHooks != nil && hostHooks.TakeCancelledPartialOutputLocked != nil {
+			if draft := hostHooks.TakeCancelledPartialOutputLocked(cid, ct.turnID); draft != nil {
+				if po := records.MaterializeTurnPartialOutput(draft, int(msgCursor)); po != nil {
+					if poMap := records.TurnPartialOutputToMap(po); poMap != nil {
+						ct.turnRec["partialOutput"] = poMap
+					}
+				}
+			}
+		}
+		contrib.phase3Changes = append(contrib.phase3Changes, storage.Change{
+			ID:    records.TurnKey(cid, ct.turnID),
+			Value: ct.turnRec,
+		})
+	}
+	if hostHooks != nil && hostHooks.ClearCancelledPartialOutputLocked != nil {
+		hostHooks.ClearCancelledPartialOutputLocked(cid)
+	}
+
 	if len(pairedReceipts) > 0 {
+		var phase2Template map[string]any
+		hasStagedReceipts := false
+		if becomesClosed {
+			phase2Template = cloneMap(initialSeal)
+		} else {
+			// Preserve the pre-settlement non-idle lifecycle (`active`/`paused`) across
+			// intermediate Phase 2 chunks so NO committed batch ever violates
+			// `lifecycle == "idle" => stagedEvents == []`; when already `idle`, clear
+			// `stagedEvents` on the template directly.
+			phase2Template = cloneMap(conv)
+			phase2Template["messageCount"] = origMsgCount
+			phase2Template["updatedAt"] = stamp
+			if prevLifecycle == records.LifecycleIdle {
+				phase2Template["stagedEvents"] = []any{}
+			} else if stagedMaterializedCount > 0 && stagedMaterializedCount == stagedLen {
+				hasStagedReceipts = true
+			}
+		}
 		contrib.pairedReceiptGroup = &host.PairedReceiptGroup{
-			Receipts:             pairedReceipts,
-			ConversationTemplate: cloneMap(initialSeal),
+			Receipts:                 pairedReceipts,
+			ConversationTemplate:     phase2Template,
+			HasStagedEventReceipts:   hasStagedReceipts,
+			StagedEventReceiptOffset: stagedReceiptOffset,
 		}
 	}
 
@@ -699,17 +752,42 @@ func SettleConversationForStopLocked(
 	reclaimQueuedInputs bool,
 	stamp string,
 ) (StopSettleSummary, error) {
+	summary, _, err := SettleConversationForStopWithExtraLocked(
+		core, st, wg, hostHooks, cid, closePermanently, reclaimQueuedInputs, nil, stamp,
+	)
+	return summary, err
+}
+
+// SettleConversationForStopWithExtraLocked settles a single conversation for `cancel`
+// (`closePermanently=false`) or permanent close (`closePermanently=true`) under `SessionCore.mu`,
+// optionally attaching `buildExtra` changes (including an atomic `directive:<cid>:<reqId>`
+// receipt stamped with the final batch's exact commitSeq) strictly onto the final commit batch
+// of `core.CommitBoundedSettlementLocked`.
+//
+// Returns `(summary, extraCommitted, err)` where `summary.FinalCommitSeq` records the actual
+// final committed journal sequence number across single-batch and multi-batch chunked commits.
+func SettleConversationForStopWithExtraLocked(
+	core *host.SessionCore,
+	st *host.SessionState,
+	wg *DependencyWaitGraph,
+	hostHooks *CollaborationHost,
+	cid string,
+	closePermanently bool,
+	reclaimQueuedInputs bool,
+	buildExtra func(conv map[string]any, commitSeq uint64) []storage.Change,
+	stamp string,
+) (StopSettleSummary, bool, error) {
 	if core == nil || st == nil || st.Journal == nil {
-		return StopSettleSummary{}, errors.NewService("session-closed", 503, "", nil)
+		return StopSettleSummary{}, false, errors.NewService("session-closed", 503, "", nil)
 	}
 	if stamp == "" {
 		stamp = util.NowISO()
 	}
 
 	alreadySettled := make(map[string]struct{})
-	contrib, err := collectConversationStopSettlementLocked(core, st, cid, closePermanently, reclaimQueuedInputs, alreadySettled, stamp)
+	contrib, err := collectConversationStopSettlementLocked(core, st, hostHooks, cid, closePermanently, reclaimQueuedInputs, alreadySettled, stamp)
 	if err != nil || contrib == nil {
-		return StopSettleSummary{ConversationID: cid}, err
+		return StopSettleSummary{ConversationID: cid}, false, err
 	}
 
 	var plan host.BoundedSettlementPlan
@@ -745,9 +823,39 @@ func SettleConversationForStopLocked(
 	}
 	plan.EmitSafePoint = contrib.hasBusinessSettlement
 
+	// Attach buildExtra (including `directive:<cid>:<reqId>` idempotency receipt) strictly
+	// onto the FINAL batch so idempotency receipt and safe point commit atomically.
+	var extras []storage.Change
+	if buildExtra != nil {
+		convForExtra := st.GetConversation(cid)
+		if contrib.convMutated && contrib.finalConv != nil {
+			convForExtra = contrib.finalConv
+		}
+		extras = buildExtra(cloneMap(convForExtra), st.Journal.Seq()+1)
+		for _, ch := range extras {
+			if plan.FinalDirectiveReceipt == nil && strings.HasPrefix(ch.ID, records.DirectivePrefix) {
+				cp := ch
+				plan.FinalDirectiveReceipt = &cp
+			} else {
+				plan.FinalOnlyChanges = append(plan.FinalOnlyChanges, ch)
+			}
+		}
+	}
+
+	var (
+		extraCommitted bool
+		finalCommitSeq uint64
+	)
 	if !plan.IsEmpty() {
-		if _, err := core.CommitBoundedSettlementLocked(st, plan); err != nil {
-			return StopSettleSummary{}, err
+		batches, err := core.CommitBoundedSettlementLocked(st, plan)
+		if err != nil {
+			return StopSettleSummary{}, false, err
+		}
+		if len(batches) > 0 {
+			finalCommitSeq = batches[len(batches)-1].Seq
+		}
+		if len(extras) > 0 {
+			extraCommitted = true
 		}
 	}
 
@@ -777,7 +885,8 @@ func SettleConversationForStopLocked(
 		OutboundOpenRefs:      contrib.outboundOpenRefs,
 		HasBusinessSettlement: contrib.hasBusinessSettlement,
 		HasPreservedFollowUps: contrib.hasPreservedFollowUps,
-	}, nil
+		FinalCommitSeq:        finalCommitSeq,
+	}, extraCommitted, nil
 }
 
 // ExecuteCancel cancels active work on targetID and its subtree bottom-up:

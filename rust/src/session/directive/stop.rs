@@ -14,13 +14,16 @@ use crate::records::conversation::{
     turn_change,
 };
 use crate::records::delegation::{build_terminal_delegation_outcome, delegation_change};
+use crate::records::partial_output::materialize as materialize_partial_output;
 use crate::records::runtime_event::materialize_staged_events_into_changes;
 use crate::records::summary::DELEGATION_PREFIX;
 use crate::runtime::collaboration::settlement::{
     cancel_delegation_by_ref_locked, settle_delegations_for_target_turn_locked,
     settle_delegations_on_close_locked,
 };
-use crate::runtime::host::{BoundedSettlementPlan, SessionCore, SessionState};
+use crate::runtime::host::{
+    BoundedSettlementPlan, PairedReceiptGroup, SessionCore, SessionState,
+};
 use crate::runtime::interaction::InteractionChannel;
 use crate::runtime::tools::records::{call_change, error_content, is_persisted_call_replay_safe};
 use crate::session::Session;
@@ -31,8 +34,12 @@ use crate::util::time::now;
 pub(super) struct StopSettleSummary {
     pub updated_conv: Value,
     pub phase1_close_seal: Option<Value>,
-    pub phase2_receipt_group: Option<(Vec<Value>, Value)>,
+    pub phase2_receipt_group: Option<PairedReceiptGroup>,
     pub phase3_settlements: Vec<Value>,
+    /// Final non-closing `conversation:<tid>` transition (`lifecycle: "idle"`, `activeTurnId`
+    /// removed, `stagedEvents: []`) emitted strictly AFTER all Phase 3 turn/delegation/interaction
+    /// settlements across all cancelled targets.
+    pub final_idle_conv: Option<Value>,
     pub settled_any_work: bool,
     pub has_preserved_follow_up: bool,
     pub removed_delegation_edges: Vec<String>,
@@ -138,6 +145,7 @@ impl Session {
             let records_snap = st.journal.working_set().clone();
             let mut actually_cancelled: Vec<String> = Vec::new();
             let mut removed_delegation_edges: Vec<String> = Vec::new();
+            let mut deferred_idle_convs: Vec<Value> = Vec::new();
 
             for tid in &target_ids {
                 let Some(conv) = st.get_conversation(tid) else {
@@ -165,6 +173,9 @@ impl Session {
                     plan.phase2_paired_receipt_groups.push(rg);
                 }
                 plan.phase3_settlements.extend(summary.phase3_settlements);
+                if let Some(idle_conv) = summary.final_idle_conv {
+                    deferred_idle_convs.push(idle_conv);
+                }
                 if summary.updated_conv["lifecycle"].as_str() == Some("closed") {
                     auto_closed_ephemeral.insert(tid.clone());
                 } else if summary.has_preserved_follow_up
@@ -173,6 +184,11 @@ impl Session {
                     drain_targets.push(tid.clone());
                 }
             }
+            // Append non-closing `conversation:<tid>` `idle` transitions strictly AFTER all
+            // `turn_change(cancelled)`, `delegation:*`, and `interaction:*` settlements so no
+            // chunk can ever mark a conversation `idle` while its turn/delegations are still
+            // `running` (preserving crash-recovery safety across multi-batch cancels).
+            plan.phase3_settlements.extend(deferred_idle_convs);
 
             if !auto_closed_ephemeral.is_empty() {
                 let mut fg_ch = Vec::new();
@@ -335,13 +351,14 @@ impl Session {
 
         let mut active_turn_id: Option<String> = None;
         let mut active_req_id: Option<String> = None;
+        let mut cancelled_turns: Vec<Value> = Vec::new();
         for mut t in load_conversation_turns(records_snap, tid) {
             if t["status"].as_str() == Some("running") {
                 active_turn_id = t["turnId"].as_str().map(str::to_owned);
                 active_req_id = t["requestId"].as_str().map(str::to_owned);
                 t["status"] = json!("cancelled");
                 t["finishedAt"] = json!(stamp);
-                phase3_settlements.push(turn_change(t));
+                cancelled_turns.push(t);
                 settled_any_work = true;
             }
         }
@@ -480,6 +497,15 @@ impl Session {
         }
 
         let orig_cursor = conv["messageCount"].as_u64().unwrap_or(0);
+        let orig_conv = conv.clone();
+        let prev_lifecycle = orig_conv["lifecycle"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let orig_staged_len = orig_conv
+            .get("stagedEvents")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         let mut upd = conv;
         let mut cursor = orig_cursor;
         let mut paired_msg_changes: Vec<Value> = Vec::new();
@@ -580,6 +606,8 @@ impl Session {
         }
         let mut phase1_close_seal: Option<Value> = None;
         let mut already_closed_conv_changed = false;
+        let staged_receipt_offset = paired_msg_changes.len();
+        let mut staged_materialized_count = 0usize;
         if !was_already_closed {
             if will_close {
                 upd["lifecycle"] = json!("closed");
@@ -590,15 +618,15 @@ impl Session {
                 seal["messageCount"] = json!(orig_cursor);
                 phase1_close_seal = Some(conversation_change(seal));
             } else {
-                if materialize_staged_events_into_changes(
+                staged_materialized_count = materialize_staged_events_into_changes(
                     tid,
                     &mut upd,
                     None,
                     None,
                     stamp,
                     &mut paired_msg_changes,
-                ) > 0
-                {
+                );
+                if staged_materialized_count > 0 {
                     settled_any_work = true;
                 }
                 upd["lifecycle"] = json!("idle");
@@ -619,10 +647,62 @@ impl Session {
             }
         }
 
+        // Attach any bounded cancelled partial output AFTER unpaired tool receipts and
+        // `stagedEvents` materialization have finalized `upd["messageCount"]` so
+        // `afterMessageIndex` points to the exact last committed message (or `null` when 0).
+        let final_message_count = upd["messageCount"].as_u64().unwrap_or(0);
+        let drv = self.drivers.lock().unwrap().get(tid).cloned();
+        for mut t in cancelled_turns {
+            if let Some(ref d) = drv
+                && let Some(turn_id) = t["turnId"].as_str()
+                && let Some(draft) = d.take_cancelled_partial_output(turn_id)
+            {
+                t["partialOutput"] =
+                    materialize_partial_output(draft, final_message_count).to_json();
+            }
+            phase3_settlements.push(turn_change(t));
+        }
+        if let Some(ref d) = drv {
+            d.clear_cancelled_partial_output();
+        }
+
+        let mut final_idle_conv: Option<Value> = None;
         let phase2_receipt_group = if !paired_msg_changes.is_empty() {
-            Some((paired_msg_changes, upd.clone()))
+            if will_close {
+                Some(PairedReceiptGroup::new(paired_msg_changes, upd.clone()))
+            } else {
+                // Keep intermediate Phase 2 chunks at pre-settlement non-idle `lifecycle`
+                // (`active`/`paused`) + `activeTurnId` while monotonically trimming
+                // `stagedEvents` per flushed chunk, and defer the final `idle` transition
+                // until AFTER all Phase 3 turn/delegation/interaction settlements commit.
+                let mut phase2_template = orig_conv;
+                phase2_template["messageCount"] = json!(orig_cursor);
+                phase2_template["updatedAt"] = json!(stamp);
+                let grp = if prev_lifecycle == "idle" {
+                    phase2_template["stagedEvents"] = json!([]);
+                    PairedReceiptGroup::new(paired_msg_changes, phase2_template)
+                } else if staged_materialized_count > 0
+                    && staged_materialized_count == orig_staged_len
+                {
+                    PairedReceiptGroup::with_staged_events(
+                        paired_msg_changes,
+                        phase2_template,
+                        staged_receipt_offset,
+                    )
+                } else {
+                    PairedReceiptGroup::new(paired_msg_changes, phase2_template)
+                };
+                if !was_already_closed {
+                    final_idle_conv = Some(conversation_change(upd.clone()));
+                }
+                Some(grp)
+            }
         } else {
-            if phase1_close_seal.is_none() && (!was_already_closed || already_closed_conv_changed) {
+            if !will_close && !was_already_closed {
+                final_idle_conv = Some(conversation_change(upd.clone()));
+            } else if phase1_close_seal.is_none()
+                && (!was_already_closed || already_closed_conv_changed)
+            {
                 phase3_settlements.push(conversation_change(upd.clone()));
             }
             None
@@ -633,9 +713,153 @@ impl Session {
             phase1_close_seal,
             phase2_receipt_group,
             phase3_settlements,
+            final_idle_conv,
             settled_any_work,
             has_preserved_follow_up,
             removed_delegation_edges,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    use crate::{
+        AgentServerOptions, CreateSessionOptions, ModelStream, ProfileOptions, Protocol, Result,
+        UsageQuery, create_agent_server, define_profile,
+    };
+
+    struct GatedRaceProtocol {
+        delta_sent: Arc<Notify>,
+        release_result: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Protocol for GatedRaceProtocol {
+        async fn stream(&self, _request: Value) -> Result<ModelStream> {
+            let delta_sent = Arc::clone(&self.delta_sent);
+            let release_result = Arc::clone(&self.release_result);
+            let s = async_stream::try_stream! {
+                yield json!({"type": "delta", "kind": "reasoning", "blockIndex": 0, "text": "Pre-commit reasoning."});
+                yield json!({"type": "delta", "kind": "text", "blockIndex": 1, "text": "Commit1 race draft."});
+                tokio::task::yield_now().await;
+                delta_sent.notify_one();
+                release_result.notified().await;
+                yield json!({
+                    "type": "result",
+                    "text": "Commit1 race draft.",
+                    "blocks": [
+                        {"type": "reasoning", "text": "Pre-commit reasoning."},
+                        {"type": "text", "text": "Commit1 race draft."}
+                    ],
+                    "stop": "stop",
+                    "usage": {"input": 41, "output": 19},
+                    "finalFields": ["input", "output"]
+                });
+            };
+            Ok(Box::pin(s))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn v150_review_p1_2_commit1_cancel_race_preserves_partial_output_and_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let delta_sent = Arc::new(Notify::new());
+        let release_result = Arc::new(Notify::new());
+        let proto = Arc::new(GatedRaceProtocol {
+            delta_sent: Arc::clone(&delta_sent),
+            release_result: Arc::clone(&release_result),
+        });
+        let provider = json!({
+            "id": "prov",
+            "type": "chat-completions",
+            "baseUrl": "http://127.0.0.1:9/v1",
+            "auth": {"scheme": "bearer", "credentialRef": "key"},
+            "models": [{"id": "fast", "contextTokens": 32768, "maxOutputTokens": 4096}],
+        });
+        let profile =
+            define_profile(ProfileOptions::new("main", "You are helpful.", "prov/fast")).unwrap();
+        let mut opts = AgentServerOptions::new(dir.path(), vec![profile], vec![provider]);
+        opts.resolve_credential =
+            Some(Arc::new(|_| Box::pin(async { Ok("test-key".to_owned()) })));
+        opts.protocol = Some(proto);
+        let srv = create_agent_server(opts).unwrap();
+        let sess = srv
+            .create_session(CreateSessionOptions::new("main"))
+            .await
+            .unwrap();
+
+        sess.submit("Trigger Commit 1 cancel race", None, None)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), delta_sent.notified())
+            .await
+            .expect("delta_sent timeout");
+
+        // Hold SessionCore.state on an OS thread so sampling.rs completes run_model_attempt
+        // cleanly and blocks right at Commit 1's `with_state(...)`.
+        let (lock_held_tx, lock_held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_lock_tx, release_lock_rx) = std::sync::mpsc::channel::<()>();
+        let core_lock = Arc::clone(&sess.core);
+        let lock_thread = std::thread::spawn(move || {
+            let _guard = core_lock.lock_state_raw();
+            let _ = lock_held_tx.send(());
+            let _ = release_lock_rx.recv();
+        });
+        lock_held_rx.recv().unwrap();
+
+        // Release stream result so model_task finishes and sampling.rs parks on Commit 1 lock.
+        release_result.notify_one();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Arm cancel_tx while sampling.rs is parked on Commit 1 lock, then release the lock.
+        let drv = sess.drivers.lock().unwrap().get("main").cloned().unwrap();
+        let abort_task = tokio::spawn(async move {
+            drv.abort_for_cancel().await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = release_lock_tx.send(());
+        lock_thread.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), abort_task)
+            .await
+            .expect("abort_task timeout")
+            .unwrap();
+
+        sess.cancel_conversation("main", false, None).await.unwrap();
+        sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+
+        // Commit 1 MUST NOT have committed an assistant message; partialOutput + usage preserved.
+        let msgs = sess.messages(None).unwrap();
+        assert_eq!(msgs.len(), 1, "expected only user message, got {msgs:?}");
+        assert_eq!(msgs[0]["role"], json!("user"));
+
+        let turns = sess.turns(None).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["status"], json!("cancelled"));
+        let po = &turns[0]["partialOutput"];
+        assert_eq!(po["text"], json!("Commit1 race draft."), "turn={:?}", turns[0]);
+        assert_eq!(
+            po["blocks"],
+            json!([
+                {"type": "reasoning", "text": "Pre-commit reasoning."},
+                {"type": "text", "text": "Commit1 race draft."}
+            ])
+        );
+        assert_eq!(po["afterMessageIndex"], json!(0));
+        assert_eq!(po["attempt"], json!(1));
+        assert_eq!(po["truncated"], json!(false));
+
+        let usage = sess.usage_query(UsageQuery::default()).unwrap();
+        assert_eq!(usage["totals"]["tokens"]["input"]["observed"], json!(41));
+        assert_eq!(usage["totals"]["tokens"]["output"]["observed"], json!(19));
+
+        sess.close().await;
+        srv.close().await;
     }
 }

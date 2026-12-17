@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.4.0`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
+`github.com/LordCasser/solaris-agent/go` (`package solarisagent`, `v1.5.0`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
 
 Optional stdio MCP server connectivity lives in the standalone sub-module `github.com/LordCasser/solaris-agent/go/mcp` (`package solarismcp`, built on the official `github.com/modelcontextprotocol/go-sdk`), so callers that do not use MCP take zero MCP dependency.
 
@@ -13,9 +13,9 @@ Host applications declare their own model catalog, domain tools, `Agent Skills`,
 ## Installation, Requirements & Verification
 
 ```sh
-go get github.com/LordCasser/solaris-agent/go@v1.4.0
+go get github.com/LordCasser/solaris-agent/go@v1.5.0
 # Optional standalone stdio MCP sub-module:
-go get github.com/LordCasser/solaris-agent/go/mcp@v1.4.0
+go get github.com/LordCasser/solaris-agent/go/mcp@v1.5.0
 ```
 
 - **Go toolchain**: `>= 1.24.0` (uses `json:",omitzero"` for tri-state `Override[T]`, `iter.Seq2` streams, and `testing.T.Context`).
@@ -208,7 +208,7 @@ All internal packages live under [internal/](internal/README.md), where the Go c
 | --- | --- |
 | [doc.go](doc.go) | Package-level documentation for `package solarisagent`, summarizing the 5 runtime layers, 11 opaque handles, and `go/mcp` boundary. |
 | [errors.go](errors.go) | `*ServiceError`, `*ModelError`, `UpstreamRawError`, frozen model error taxonomies, bounded diagnostic tables (`PublicDiagnostics`, `MaxUpstreamMessageBytes`, `MaxRawErrorBodyBytes`/`HeaderBytes`/`CauseBytes`), and error helpers. |
-| [definitions.go](definitions.go) | `SessionSchemaVersion = 7`, frozen constants (including WatchStream bounded queue constants & 19 event discriminants, `ModelErrorPolicy` / `ModelErrorAction` / `ModelErrorPurpose` / `ModelProtocol` enums), 11 tool-output sizing constants/resolvers, tri-state `Override[T]`, declarative factories (`DefineProfile`, `DefineTool`, `DefineMCPTools`, `ValidateProvider`, `DiscoverSkills`, `EstimateInputTokens`, `UseClock`, `DefaultModelErrorPolicy`, `CustomModelErrorPolicy`, `ModelErrorDecision` builders), and pure DTO re-exports (`WatchServerOptions`, `WatchOptions`, `ModelErrorContext`, `ModelErrorSnapshot`, etc.). |
+| [definitions.go](definitions.go) | `SessionSchemaVersion = 7`, frozen constants (including WatchStream bounded queue constants & 19 event discriminants, `MaxPartialOutputTextBytes`/`MaxPartialOutputReasoningBytes`/`MaxPartialOutputBlocks`, `ModelErrorPolicy` / `ModelErrorAction` / `ModelErrorPurpose` / `ModelProtocol` enums), 11 tool-output sizing constants/resolvers, tri-state `Override[T]`, declarative factories (`DefineProfile`, `DefineTool`, `DefineMCPTools`, `ValidateProvider`, `DiscoverSkills`, `EstimateInputTokens`, `UseClock`, `DefaultModelErrorPolicy`, `CustomModelErrorPolicy`, `ModelErrorDecision` builders), and pure DTO re-exports (`WatchServerOptions`, `WatchOptions`, `PartialOutputBlock`, `TurnPartialOutput`, `ModelErrorContext`, `ModelErrorSnapshot`, etc.). |
 | [server.go](server.go) | Opaque handles `AgentServer` (`AgentServerOptions` with optional `ModelErrorPolicy` and `Watch`, `CreateAgentServer`), `SkillLoader` (`CreateSkillLoader`), and `DefaultProtocol` (`NewDefaultProtocol`, `NewDefaultProtocolWithProxy`). |
 | [session.go](session.go) | Opaque handles `Session`, `SessionInspector`, and `SidebandCommit`, plus root-boundary `SidebandOptions` and `PostToInboxResult`. |
 | [conversation.go](conversation.go) | Opaque handles `ConversationRegistry` (no `Close`) and `ConversationHandle` (unified 5 verbs, `Configure`, `Terminate`, `PostToInbox`, `WhenIdle`, `Sideband`, `Probe`, `Compact`, `Watch`, scoped read-only queries; no `Close`/`FollowUp`). |
@@ -218,11 +218,12 @@ All internal packages live under [internal/](internal/README.md), where the Go c
 | [adversarial_e2e_test.go](adversarial_e2e_test.go) | Pre-1.0 Golden G1-G3 and P1-P3 conformance suites, multi-conversation collaboration, HITL + zero-polling `WhenIdle`, `SkillLoader` live reload + `UpdateSurface` + `BindingFallback`, timeline/usage/cold-reopen checks, deferred tool discovery and selection, and review regressions. |
 | [v1_2_0_watch_decoupling_test.go](v1_2_0_watch_decoupling_test.go) | Full 14-scenario adversarial `-race` suite for `session-service@1.2.0` WatchStream decoupling (`includeTypes`/`excludeTypes`, uniform `snapshot` filtering, two-level bounded config validation & precedence, 4-sub-agent lossless causal-barrier `delta` coalescing, lock-free `hadDelta`/`retryOnMidStream` invariance, `ConversationHandle.Watch` parity, growable ring > 128 items, and zero `implementationHash` v7 drift). |
 | [v1_4_0_unified_model_error_handling_test.go](v1_4_0_unified_model_error_handling_test.go) | Live `httptest` and custom-protocol `-race` E2E suite for SSE `provider_protocol_error` classification, `UpstreamRawError` zero-barrier passthrough (OpenRouter metadata, FastAPI `detail`, HTML 502, malformed SSE, proxy `Cause` credential scrubbing, HTTP 407 zero body read), and `AgentServerOptions.ModelErrorPolicy` (startup zero side effects, `implementationHash` v7 invariance, all 5 purposes, all 4 decisions, hard ceilings, fail-closed panic/error/invalid-decision, `Turns()` projection, and graceful `recall`/`compaction` degradation). |
+| [v1_5_0_cancelled_turn_partial_output_test.go](v1_5_0_cancelled_turn_partial_output_test.go) | Full `-race` E2E suite for `async-execution-engine@1.2.0` / `session-service@1.4.0` bounded display-only `TurnRecord.partialOutput` (reasoning+text cancel parity across live/cold/inspector, zero context/compaction/watch leakage, reasoning-only & independent `64 KiB`/`32 KiB` budgets without 413, multi-step tool loop `afterMessageIndex`, retry/interrupt/tool_call-only/0-delta/recover exclusions, active child `Terminate`, `stagedEvents`, `ForkSession`, `Rewind`, and `implementationHash` v7 invariance). |
 | [sigkill_recovery_test.go](sigkill_recovery_test.go) | Real child-process `SIGKILL` crash recovery mid-tool/orphan-attempt two-phase recovery and multi-process `lockScope: "session"` concurrency + read-only historical `ForkSession` tests. |
 
 ---
 
 ## Versioning & License
 
-- **Version**: `1.1.0` (Go sub-module tags follow `go/v1.1.0` and `go/mcp/v1.1.0`; SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **Version**: `1.5.0` (Go sub-module tags follow `go/v1.5.0` and `go/mcp/v1.5.0`; SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
 - **License**: Apache License 2.0. See [LICENSE](LICENSE).

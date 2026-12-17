@@ -185,8 +185,9 @@ async def recover_session(host: Any) -> dict[str, Any]:
         stamp = now()
         phase1_priority: list[dict[str, Any]] = []
         phase1_rest: list[dict[str, Any]] = []
-        phase2_per_conv_messages: list[tuple[dict[str, Any], list[dict[str, Any]], int, str]] = []
+        phase2_per_conv_messages: list[tuple[Any, ...]] = []
         phase3_settlements: list[dict[str, Any]] = []
+        final_idle_conv_changes: list[dict[str, Any]] = []
         live_running_cids = {cid for cid, d in host.drivers.items() if d.is_running}
         closing_cids = {
             cid
@@ -981,7 +982,9 @@ async def recover_session(host: Any) -> dict[str, Any]:
                 else:
                     # Global invariant: lifecycle == "idle" => stagedEvents == [].
                     staged = list(upd.get("stagedEvents") or [])
+                    staged_event_offset: int | None = None
                     if staged:
+                        staged_event_offset = len(conv_msg_changes)
                         se_ch, cursor = materialize_staged_events_locked(
                             cid,
                             staged,
@@ -990,14 +993,20 @@ async def recover_session(host: Any) -> dict[str, Any]:
                             request_id=running_turn.get("requestId", "recovered") if running_turn else "recovered",
                         )
                         conv_msg_changes.extend(se_ch)
+                        if len(se_ch) != len(staged):
+                            staged_event_offset = None
                     upd["lifecycle"] = "idle"
                     upd["stagedEvents"] = []
+                    upd["messageCount"] = cursor
                     upd["updatedAt"] = stamp
                     if conv_msg_changes:
-                        phase2_per_conv_messages.append((upd, conv_msg_changes, start_cursor, stamp))
-                    else:
-                        upd["messageCount"] = start_cursor
-                        phase1_rest.append(conversation_change(upd))
+                        p2_conv = clone(val)
+                        p2_conv["messageCount"] = start_cursor
+                        p2_conv["updatedAt"] = stamp
+                        phase2_per_conv_messages.append(
+                            (p2_conv, conv_msg_changes, start_cursor, stamp, staged_event_offset)
+                        )
+                    final_idle_conv_changes.append(conversation_change(upd))
                 recovered_convs.append(cid)
                 if upd["lifecycle"] == "idle":
                     idle_to_drain.append(cid)
@@ -1115,6 +1124,8 @@ async def recover_session(host: Any) -> dict[str, Any]:
             if not (subtree_members_by_target.get(t, {t}) & skip_cids)
         ]
         final_subtree_clears = [subtree_close_clear_change(t) for t in clear_subtree_targets]
+
+        phase3_settlements.extend(final_idle_conv_changes)
 
         if (
             phase1_priority

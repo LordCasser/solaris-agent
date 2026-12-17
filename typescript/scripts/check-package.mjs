@@ -51,6 +51,9 @@ import {
   LAYER7_NOTICE_NAMES,
   MAX_CONFIGURED_WATCH_QUEUE_BYTES,
   MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
+  MAX_PARTIAL_OUTPUT_BLOCKS,
+  MAX_PARTIAL_OUTPUT_REASONING_BYTES,
+  MAX_PARTIAL_OUTPUT_TEXT_BYTES,
   MAX_TOOL_OUTPUT_BYTES,
   MAX_TOOL_OUTPUT_CONTEXT_RATIO,
   MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
@@ -103,6 +106,9 @@ assert.equal(MAX_CONFIGURED_WATCH_QUEUE_ITEMS, 16_384);
 assert.equal(DEFAULT_WATCH_QUEUE_BYTES, 1_048_576);
 assert.equal(MIN_WATCH_QUEUE_BYTES, 1_024);
 assert.equal(MAX_CONFIGURED_WATCH_QUEUE_BYTES, 67_108_864);
+assert.equal(MAX_PARTIAL_OUTPUT_TEXT_BYTES, 65_536);
+assert.equal(MAX_PARTIAL_OUTPUT_REASONING_BYTES, 32_768);
+assert.equal(MAX_PARTIAL_OUTPUT_BLOCKS, 64);
 assert.equal(LAYER7_NOTICE_NAMES.has('tool_changes_notice'), true);
 // v0.20.0: conversation_terminate replaces conversation_close (ordered immediately after conversation_cancel); conversation_close still reserved by conversation_* prefix
 assert.equal(RESERVED_TOOL_NAMES.includes('conversation_terminate'), true);
@@ -700,6 +706,7 @@ const CONSUMER_TS = `import {
   type NormalizedModelRetryPolicy,
   type OpenSessionOptions,
   type OverrideScope,
+  type PartialOutputBlock,
   type PostToInboxDelivery,
   type PostToInboxOptions,
   type PostToInboxResult,
@@ -753,6 +760,7 @@ const CONSUMER_TS = `import {
   type ToolScheduleView,
   type TransportDiagnostic,
   type TransportSource,
+  type TurnPartialOutput,
   type TurnSettleContext,
   type TurnsQueryOptions,
   type UpdateMetadataOptions,
@@ -774,6 +782,16 @@ export async function typeCheck(server: AgentServer): Promise<void> {
     metadata: { cid: ctx.childConversationId },
     skills: [],
   });
+  const _poBlock: PartialOutputBlock = { type: 'text', text: 'draft' };
+  const _po: TurnPartialOutput = {
+    text: 'draft',
+    blocks: [_poBlock],
+    requestRef: 'req-1',
+    attempt: 1,
+    afterMessageIndex: null,
+    truncated: false,
+  };
+  void _po;
   const skillDef: SkillDefinition = { id: 'ops/smoke', description: 'Smoke', body: '# Smoke' };
   const skillFilter: ListSkillsFilter = { prefix: 'ops/' };
   const skills: SkillSummary[] = server.listSkills(skillFilter);

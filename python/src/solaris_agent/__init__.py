@@ -1,6 +1,6 @@
 """Solaris Agent native Python SDK (Layers 1–5 unified Conversation runtime)."""
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 from .definitions import (
     BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES,
@@ -64,6 +64,11 @@ from .observation import (
     WatchStream,
 )
 from .records.conversation import SESSION_SCHEMA_VERSION
+from .records.partial_output import (
+    MAX_PARTIAL_OUTPUT_BLOCKS,
+    MAX_PARTIAL_OUTPUT_REASONING_BYTES,
+    MAX_PARTIAL_OUTPUT_TEXT_BYTES,
+)
 from .records.runtime_event import (
     PERSISTENT_RUNTIME_EVENT_KINDS,
     RUNTIME_EVENT_KINDS,
@@ -142,6 +147,9 @@ __all__ = [
     "LAYER7_NOTICE_NAMES",
     "MAX_CONFIGURED_WATCH_QUEUE_BYTES",
     "MAX_CONFIGURED_WATCH_QUEUE_ITEMS",
+    "MAX_PARTIAL_OUTPUT_BLOCKS",
+    "MAX_PARTIAL_OUTPUT_REASONING_BYTES",
+    "MAX_PARTIAL_OUTPUT_TEXT_BYTES",
     "MAX_SKILL_BODY_BYTES",
     "MAX_TOOL_OUTPUT_BYTES",
     "MAX_TOOL_OUTPUT_CONTEXT_RATIO",

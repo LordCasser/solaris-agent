@@ -479,6 +479,7 @@ impl ConversationTurnDriver {
                         .insert(self.cid.clone(), reason.as_str());
                 }
                 st.commit_changes(&changes)?;
+                self.clear_active_and_cancelled_partial_output();
                 self.host
                     .wait_graph()
                     .remove_delegation_edges(&removed_del_refs);
@@ -522,6 +523,7 @@ impl ConversationTurnDriver {
                             .insert(self.cid.clone(), reason.as_str());
                     }
                     st.commit_changes(&changes)?;
+                    self.clear_active_and_cancelled_partial_output();
                     self.host
                         .wait_graph()
                         .remove_delegation_edges(&removed_del_refs);

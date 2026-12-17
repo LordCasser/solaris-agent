@@ -87,6 +87,9 @@ from solaris_agent import (
     ERROR_CONTENT_MAX_BYTES,
     MAX_CONFIGURED_WATCH_QUEUE_BYTES,
     MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
+    MAX_PARTIAL_OUTPUT_BLOCKS,
+    MAX_PARTIAL_OUTPUT_REASONING_BYTES,
+    MAX_PARTIAL_OUTPUT_TEXT_BYTES,
     MAX_TOOL_OUTPUT_BYTES,
     MAX_TOOL_OUTPUT_CONTEXT_RATIO,
     MIN_BATCH_PER_CALL_OUTPUT_BYTES,
@@ -313,7 +316,10 @@ async def main():
         # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity, context-aware output limits, conversation_terminate, conversation_configure,
         # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0, Pre-1.0 API Freeze
-        assert __version__ == "1.4.0"
+        assert __version__ == "1.5.0"
+        assert MAX_PARTIAL_OUTPUT_TEXT_BYTES == 65_536
+        assert MAX_PARTIAL_OUTPUT_REASONING_BYTES == 32_768
+        assert MAX_PARTIAL_OUTPUT_BLOCKS == 64
         assert REASONING_EFFORTS == ("none", "minimal", "low", "medium", "high", "xhigh", "max")
         assert "conversation_terminate" in RESERVED_TOOL_NAMES
         assert "conversation_close" not in RESERVED_TOOL_NAMES

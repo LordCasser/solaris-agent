@@ -379,6 +379,7 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 
 		// Step 1b: Handle empty `interrupt([])` -> POSIX WUNTRACED pause (`Paused(user_interrupt)`).
 		if shouldPauseInterrupt {
+			d.ClearCancelledPartialOutput()
 			ws := st.Journal.WorkingSet()
 			pausedDels := collaboration.SettleTargetPausedDelegationsChanges(
 				ws,
@@ -513,6 +514,7 @@ func (d *ConversationTurnDriver) executeBoundaryCommit(
 			return quotaErr
 		}
 		if quotaReached {
+			d.ClearCancelledPartialOutput()
 			pausedDels := collaboration.SettleTargetPausedDelegationsChanges(
 				ws,
 				d.cid,

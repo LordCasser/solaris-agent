@@ -11,13 +11,14 @@ use tokio::sync::{Notify, watch};
 use crate::definitions::{BoxFuture, ConversationConfigurePatch, SettleCandidate, ToolDefinition};
 use crate::errors::{Error, Result};
 use crate::llm::transport_diagnostics::public_diagnostics;
-use crate::records::attempt::attempt_change;
+use crate::records::attempt::{attempt_change, attempt_key};
 use crate::records::conversation::{
     conversation_change, message_change, turn_change, turn_key,
 };
 use crate::records::delegation::{
     build_completed_delegation_outcome, build_terminal_delegation_outcome,
 };
+use crate::records::partial_output::{PartialOutputBuffer, TurnPartialOutputDraft};
 use crate::records::runtime_event::materialize_staged_events_into_changes;
 use crate::runtime::collaboration::inbox::has_wakeable_inbox;
 use crate::runtime::collaboration::settlement::{
@@ -130,6 +131,10 @@ pub(in crate::runtime::execution) struct DriverMutable {
     pub(in crate::runtime::execution) turn_task: Option<tokio::task::JoinHandle<()>>,
     pub(in crate::runtime::execution) active_pinned_core: Option<Arc<HostSurfaceSnapshot>>,
     pub(in crate::runtime::execution) active_model_abort: Option<tokio::task::AbortHandle>,
+    pub(in crate::runtime::execution) active_partial_buf:
+        Option<(String, Arc<Mutex<PartialOutputBuffer>>)>,
+    pub(in crate::runtime::execution) cancelled_partial_output:
+        Option<(String, TurnPartialOutputDraft)>,
     pub(in crate::runtime::execution) scheduling_turn: Option<Arc<SchedulingTurn>>,
     pub(in crate::runtime::execution) batch_abort_tx: Option<watch::Sender<bool>>,
     pub(in crate::runtime::execution) steer_queue: Vec<SteerEntry>,
@@ -262,6 +267,8 @@ impl ConversationTurnDriver {
                 turn_task: None,
                 active_pinned_core: None,
                 active_model_abort: None,
+                active_partial_buf: None,
+                cancelled_partial_output: None,
                 scheduling_turn: None,
                 batch_abort_tx: None,
                 steer_queue: Vec::new(),
@@ -280,6 +287,42 @@ impl ConversationTurnDriver {
     /// 3) inside commit lock on recovered pending approval resumption.
     pub(crate) fn active_pinned_core(&self) -> Option<Arc<HostSurfaceSnapshot>> {
         self.state.lock().unwrap().active_pinned_core.clone()
+    }
+
+    pub(in crate::runtime::execution) fn finish_active_partial_buf_for_cancel(
+        &self,
+        turn_id: &str,
+        partial_buf: &Arc<Mutex<PartialOutputBuffer>>,
+    ) {
+        let draft = partial_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finalize();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_partial_buf = None;
+        g.cancelled_partial_output = draft.map(|d| (turn_id.to_owned(), d));
+    }
+
+    pub(in crate::runtime::execution) fn clear_active_and_cancelled_partial_output(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.active_partial_buf = None;
+        g.cancelled_partial_output = None;
+    }
+
+    pub(crate) fn take_cancelled_partial_output(
+        &self,
+        turn_id: &str,
+    ) -> Option<TurnPartialOutputDraft> {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match g.cancelled_partial_output.as_ref() {
+            Some((tid, _)) if tid == turn_id => g.cancelled_partial_output.take().map(|(_, d)| d),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear_cancelled_partial_output(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.cancelled_partial_output = None;
     }
 
     pub(crate) fn is_running(&self) -> bool {
@@ -487,14 +530,27 @@ impl ConversationTurnDriver {
                 let _ = h.await;
             }
         }
-        let late_sched = {
+        let (late_partial_buf, late_sched) = {
             let mut g = self.state.lock().unwrap();
             g.steer_queue.clear();
             g.interrupt_queue.clear();
             g.active_pinned_core = None;
             g.phase = "Idle".to_owned();
-            g.scheduling_turn.take()
+            let late_buf = if g.cancelled_partial_output.is_none() {
+                g.active_partial_buf.take()
+            } else {
+                g.active_partial_buf = None;
+                None
+            };
+            (late_buf, g.scheduling_turn.take())
         };
+        if let Some((tid, buf)) = late_partial_buf {
+            let draft = buf.lock().unwrap_or_else(|e| e.into_inner()).finalize();
+            let mut g = self.state.lock().unwrap();
+            if g.cancelled_partial_output.is_none() {
+                g.cancelled_partial_output = draft.map(|d| (tid, d));
+            }
+        }
         if let Some(ls) = late_sched {
             ls.close().await;
         }
@@ -623,6 +679,8 @@ impl ConversationTurnDriver {
         {
             let mut g = self.state.lock().unwrap();
             g.active_pinned_core = Some(Arc::clone(&pinned_core));
+            g.active_partial_buf = None;
+            g.cancelled_partial_output = None;
             g.accepted_contract_output = None;
             g.pending_settle_candidate = rehydrated_candidate;
             g.seen_failed_call_refs.clear();
@@ -643,6 +701,7 @@ impl ConversationTurnDriver {
                 let sched = {
                     let mut g = drv.state.lock().unwrap();
                     g.active_pinned_core = None;
+                    g.active_partial_buf = None;
                     g.scheduling_turn.take()
                 };
                 if let Some(st) = sched {
@@ -931,7 +990,15 @@ impl ConversationTurnDriver {
         final_fields: Option<&[String]>,
     ) -> Option<u64> {
         self.core
-            .with_state(|st| -> Result<u64> {
+            .with_state(|st| -> Result<Option<u64>> {
+                // `attempt:*` is session-global accounting (`commit_accounting_changes`), NOT
+                // conversation timeline state. Intentionally commit confirmed usage/finalFields
+                // even if this conversation is `closing` (`terminate()` race) as long as the
+                // session itself is open and the started `attempt:<req_ref>:<n>` is still `pending`.
+                let att_key = attempt_key(req_ref, attempt_number);
+                if st.journal.latest_attempt_status(&att_key) != Some("pending") {
+                    return Ok(None);
+                }
                 let mut err_obj = json!({"code": code});
                 if let Some(d) = error_details {
                     err_obj["details"] = d.clone();
@@ -958,9 +1025,10 @@ impl ConversationTurnDriver {
                 {
                     rec["finalFields"] = json!(ff);
                 }
-                st.commit_accounting_changes(&[attempt_change(rec)])
+                Ok(Some(st.commit_accounting_changes(&[attempt_change(rec)])?))
             })
             .ok()
+            .flatten()
     }
 
     pub(in crate::runtime::execution) fn complete_turn(
@@ -971,6 +1039,7 @@ impl ConversationTurnDriver {
         output_kind: &str,
         response_ref: Option<&str>,
     ) -> Result<()> {
+        self.clear_active_and_cancelled_partial_output();
         self.set_phase("Idle");
         self.core.with_state(|st| -> Result<()> {
             let Some(conv) = st.get_conversation(&self.cid) else {
@@ -1107,6 +1176,7 @@ impl ConversationTurnDriver {
         message: &str,
         details: Option<&Value>,
     ) {
+        self.clear_active_and_cancelled_partial_output();
         self.set_phase("Idle");
         let mut cancelled_interactions: Vec<Value> = Vec::new();
         let _ = self.core.with_state(|st| -> Result<()> {
@@ -1305,7 +1375,10 @@ impl ConversationTurnDriver {
                 }
                 if !receipt_changes.is_empty() {
                     plan.phase2_paired_receipt_groups
-                        .push((receipt_changes, upd_conv));
+                        .push(crate::runtime::host::PairedReceiptGroup::new(
+                            receipt_changes,
+                            upd_conv,
+                        ));
                 }
                 plan.phase3_settlements.push(turn_change(turn_rec));
                 SessionCore::append_close_cleanup_locked(

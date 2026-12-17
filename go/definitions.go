@@ -38,6 +38,15 @@ const (
 	// MaxSessionMetadataBytes caps serialized session metadata (16 KiB).
 	MaxSessionMetadataBytes = session.MaxSessionMetadataBytes
 
+	// MaxPartialOutputTextBytes caps serialized inner JSON bytes retained across `"text"` blocks on a cancelled turn (64 KiB).
+	MaxPartialOutputTextBytes = records.MaxPartialOutputTextBytes
+
+	// MaxPartialOutputReasoningBytes caps serialized inner JSON bytes retained across `"reasoning"` blocks on a cancelled turn (32 KiB).
+	MaxPartialOutputReasoningBytes = records.MaxPartialOutputReasoningBytes
+
+	// MaxPartialOutputBlocks caps the total number of blocks retained on a cancelled turn's partialOutput (64).
+	MaxPartialOutputBlocks = records.MaxPartialOutputBlocks
+
 	// MaxStreamBytes is the declared per-model transport byte ceiling (64 MiB).
 	MaxStreamBytes = definitions.MaxStreamBytes
 
@@ -661,6 +670,8 @@ const (
 
 type (
 	ContentBlock               = records.ContentBlock
+	PartialOutputBlock         = records.PartialOutputBlock
+	TurnPartialOutput          = records.TurnPartialOutput
 	TurnRecord                 = records.TurnRecord
 	ConversationRecord         = records.ConversationRecord
 	ConversationCreator        = records.ConversationCreator

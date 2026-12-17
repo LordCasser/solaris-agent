@@ -19,7 +19,7 @@ from ...llm.attempt import (
 )
 from ...llm.estimate import estimate_input_tokens
 from ...llm.transport_diagnostics import public_diagnostics
-from ...records.attempt import attempt_change, request_change
+from ...records.attempt import attempt_change, attempt_key, request_change
 from ...records.conversation import (
     conversation_change,
     load_active_window_messages,
@@ -27,6 +27,7 @@ from ...records.conversation import (
     load_session_overrides,
     message_change,
 )
+from ...records.partial_output import PartialOutputBuffer
 from ...surface.skills import load_active_skills
 from ...surface.snapshot import HostSurfaceSnapshot, compose_turn_surface
 from ...util.ids import new_ref
@@ -243,7 +244,24 @@ async def record_attempt_terminal(
     details: dict[str, Any] | None = None,
 ) -> int:
     """Persist terminal ``attempt:<req_ref>:<attempt_number>`` and return its commitSeq."""
+    if getattr(driver.host, "_closed", False):
+        return 0
+
     def _write() -> int:
+        if getattr(driver.host, "_closed", False):
+            return 0
+        att_key = attempt_key(req_ref, attempt_number)
+        journal = getattr(driver.host, "_journal", None)
+        if journal is not None:
+            sec = getattr(journal, "secondary_meta", None)
+            if sec is not None:
+                att_meta = sec.attempts_latest.get(att_key)
+                if not isinstance(att_meta, dict) or att_meta.get("status") != "pending":
+                    return int(getattr(journal, "seq", 0))
+            else:
+                att_rec = journal.records.get(att_key)
+                if not isinstance(att_rec, dict) or att_rec.get("status") != "pending":
+                    return int(getattr(journal, "seq", 0))
         err_obj: dict[str, Any] = {"code": code}
         if isinstance(details, dict) and details:
             err_obj["details"] = clone(details)
@@ -341,6 +359,7 @@ async def execute_sampling_step(
     host = driver.host
     cid = driver.cid
 
+    driver.clear_cancelled_partial_output()
     driver.phase = "Sampling"
     driver.quota_tracker.steps += 1
 
@@ -372,11 +391,60 @@ async def execute_sampling_step(
         )
         return live["activeBinding"].get("turnDurationMs", eff_lim.get("turnDurationMs"))
 
+    def _is_cancelled_or_closing() -> bool:
+        return driver._cancel_event.is_set() or (
+            hasattr(host, "is_closing") and host.is_closing(cid)
+        )
+
     attempt_number = 1
     started_at = ""
     outcome: dict[str, Any] | None = None
+    partial_buf: PartialOutputBuffer | None = None
+
+    async def _handle_preemption(
+        usage: dict[str, Any] | None,
+        final_fields: list[str] | None,
+    ) -> dict[str, Any] | None:
+        if _is_cancelled_or_closing():
+            driver.set_cancelled_partial_output(
+                turn_id,
+                partial_buf.finalize() if partial_buf is not None else None,
+            )
+            await record_attempt_terminal(
+                driver,
+                req_ref,
+                turn_id,
+                model_key,
+                started_at,
+                "cancelled",
+                "cancelled",
+                attempt_number=attempt_number,
+                usage=usage,
+                final_fields=final_fields,
+            )
+            return {"action": "return"}
+        if driver._interrupt_event.is_set():
+            driver.clear_cancelled_partial_output()
+            await record_attempt_terminal(
+                driver,
+                req_ref,
+                turn_id,
+                model_key,
+                started_at,
+                "cancelled",
+                "cancelled",
+                attempt_number=attempt_number,
+                usage=usage,
+                final_fields=final_fields,
+            )
+            if _is_cancelled_or_closing():
+                return {"action": "return"}
+            return {"action": "continue"}
+        return None
 
     while True:
+        driver.clear_cancelled_partial_output()
+        partial_buf = None
         secret = await host.resolve_credential_value(cred_ref)
         if driver._cancel_event.is_set():
             return {"action": "return"}
@@ -438,30 +506,9 @@ async def execute_sampling_step(
         committed_pending = await host.run_with_commit_lock(_commit_req_pending)
         if not committed_pending:
             return {"action": "return"}
-        if driver._cancel_event.is_set():
-            await record_attempt_terminal(
-                driver,
-                req_ref,
-                turn_id,
-                model_key,
-                started_at,
-                "cancelled",
-                "cancelled",
-                attempt_number=attempt_number,
-            )
-            return {"action": "return"}
-        if driver._interrupt_event.is_set():
-            await record_attempt_terminal(
-                driver,
-                req_ref,
-                turn_id,
-                model_key,
-                started_at,
-                "cancelled",
-                "cancelled",
-                attempt_number=attempt_number,
-            )
-            return {"action": "continue"}
+        preempted = await _handle_preemption(None, None)
+        if preempted is not None:
+            return preempted
 
         stream_usage: dict[str, Any] = {}
         stream_final_fields: list[str] = []
@@ -469,8 +516,13 @@ async def execute_sampling_step(
         delta_seq = 0
         last_delta_kind: str | None = None
         fallback_block_index = -1
+        partial_buf = PartialOutputBuffer(req_ref, attempt_number)
 
-        def _on_delta(ev: dict[str, Any], _num: int = attempt_number) -> None:
+        def _on_delta(
+            ev: dict[str, Any],
+            _num: int = attempt_number,
+            _pbuf: PartialOutputBuffer = partial_buf,
+        ) -> None:
             nonlocal had_delta, delta_seq, last_delta_kind, fallback_block_index
             etype = ev.get("type")
             if etype == "delta":
@@ -492,6 +544,7 @@ async def execute_sampling_step(
                     bidx = fallback_block_index
                 had_delta = True
                 delta_seq += 1
+                _pbuf.push(kind, bidx, text)
                 if host.has_watch_subscribers_for("delta"):
                     host.emit_watch({
                         "type": "delta",
@@ -529,6 +582,13 @@ async def execute_sampling_step(
                 driver._cancel_event,
             )
         except asyncio.CancelledError:
+            preempted = await _handle_preemption(
+                stream_usage or None,
+                stream_final_fields or None,
+            )
+            if preempted is not None:
+                return preempted
+            driver.clear_cancelled_partial_output()
             await record_attempt_terminal(
                 driver,
                 req_ref,
@@ -541,40 +601,19 @@ async def execute_sampling_step(
                 usage=stream_usage or None,
                 final_fields=stream_final_fields or None,
             )
-            if driver._cancel_event.is_set():
+            if _is_cancelled_or_closing():
                 return {"action": "return"}
             if driver._interrupt_event.is_set():
                 return {"action": "continue"}
             raise
         except ServiceError as exc:
-            if driver._cancel_event.is_set():
-                await record_attempt_terminal(
-                    driver,
-                    req_ref,
-                    turn_id,
-                    model_key,
-                    started_at,
-                    "cancelled",
-                    "cancelled",
-                    attempt_number=attempt_number,
-                    usage=stream_usage or None,
-                    final_fields=stream_final_fields or None,
-                )
-                return {"action": "return"}
-            if driver._interrupt_event.is_set():
-                await record_attempt_terminal(
-                    driver,
-                    req_ref,
-                    turn_id,
-                    model_key,
-                    started_at,
-                    "cancelled",
-                    "cancelled",
-                    attempt_number=attempt_number,
-                    usage=stream_usage or None,
-                    final_fields=stream_final_fields or None,
-                )
-                return {"action": "continue"}
+            preempted = await _handle_preemption(
+                stream_usage or None,
+                stream_final_fields or None,
+            )
+            if preempted is not None:
+                return preempted
+            driver.clear_cancelled_partial_output()
             await record_attempt_terminal(
                 driver,
                 req_ref,
@@ -590,34 +629,13 @@ async def execute_sampling_step(
             raise
         except ModelError as exc:
             # Strict terminal preemption precedence: cancel > interrupt > turnDurationMs > stream-idle-timeout
-            if driver._cancel_event.is_set():
-                await record_attempt_terminal(
-                    driver,
-                    req_ref,
-                    turn_id,
-                    model_key,
-                    started_at,
-                    "cancelled",
-                    "cancelled",
-                    attempt_number=attempt_number,
-                    usage=stream_usage or None,
-                    final_fields=stream_final_fields or None,
-                )
-                return {"action": "return"}
-            if driver._interrupt_event.is_set():
-                await record_attempt_terminal(
-                    driver,
-                    req_ref,
-                    turn_id,
-                    model_key,
-                    started_at,
-                    "cancelled",
-                    "cancelled",
-                    attempt_number=attempt_number,
-                    usage=stream_usage or None,
-                    final_fields=stream_final_fields or None,
-                )
-                return {"action": "continue"}
+            preempted = await _handle_preemption(
+                stream_usage or None,
+                stream_final_fields or None,
+            )
+            if preempted is not None:
+                return preempted
+            driver.clear_cancelled_partial_output()
             rem_after_err = driver.quota_tracker.remaining_duration_s(_get_turn_duration_ms())
             if exc.code == "stream-idle-timeout" and rem_after_err is not None and rem_after_err <= 0:
                 await record_attempt_terminal(
@@ -768,6 +786,13 @@ async def execute_sampling_step(
             await fail_turn_fn(turn_id, request_id, exc.code, str(exc), sanitized_details)
             return {"action": "return"}
         except Exception:
+            preempted = await _handle_preemption(
+                stream_usage or None,
+                stream_final_fields or None,
+            )
+            if preempted is not None:
+                return preempted
+            driver.clear_cancelled_partial_output()
             await record_attempt_terminal(
                 driver,
                 req_ref,
@@ -787,35 +812,12 @@ async def execute_sampling_step(
         break
 
     assert outcome is not None
-    if driver._cancel_event.is_set():
-        await record_attempt_terminal(
-            driver,
-            req_ref,
-            turn_id,
-            model_key,
-            started_at,
-            "cancelled",
-            "cancelled",
-            attempt_number=attempt_number,
-            usage=outcome.get("usage"),
-            final_fields=outcome.get("finalFields"),
-        )
-        return {"action": "return"}
-
-    if driver._interrupt_event.is_set():
-        await record_attempt_terminal(
-            driver,
-            req_ref,
-            turn_id,
-            model_key,
-            started_at,
-            "cancelled",
-            "cancelled",
-            attempt_number=attempt_number,
-            usage=outcome.get("usage"),
-            final_fields=outcome.get("finalFields"),
-        )
-        return {"action": "continue"}
+    preempted = await _handle_preemption(
+        outcome.get("usage"),
+        outcome.get("finalFields"),
+    )
+    if preempted is not None:
+        return preempted
 
     raw_tool_calls = outcome["toolCalls"]
     batch_entries: list[dict[str, Any]] = []
@@ -1033,7 +1035,15 @@ async def execute_sampling_step(
 
     committed_step = await host.run_with_commit_lock(_commit_assistant_step)
     if not committed_step:
+        if _is_cancelled_or_closing():
+            await _handle_preemption(
+                outcome.get("usage"),
+                outcome.get("finalFields"),
+            )
+        else:
+            driver.clear_cancelled_partial_output()
         return {"action": "return"}
+    driver.clear_cancelled_partial_output()
 
     if batch_entries:
         return {"action": "batch", "response_ref": req_ref, "batch_entries": batch_entries}

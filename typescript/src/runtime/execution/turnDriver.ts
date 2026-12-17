@@ -20,6 +20,7 @@ import {
   delegationChange,
   type DelegationRecord,
 } from '../../records/delegation.js';
+import type { TurnPartialOutputDraft } from '../../records/partialOutput.js';
 import {
   buildDelegationAssignedEvent,
   materializeRuntimeEvents,
@@ -127,6 +128,7 @@ export class ConversationTurnDriver implements DriverDrainContext {
   settleBounceCount = 0;
   cleanBoardRemindedRev: number | null = null;
   interruptedStreamRef: { requestRef: string; attempt: number } | null = null;
+  private cancelledPartialOutput: { readonly turnId: string; readonly draft: TurnPartialOutputDraft } | null = null;
 
   constructor(readonly host: TurnDriverHost) {
     this.compaction = new CompactionCoordinator(
@@ -202,6 +204,9 @@ export class ConversationTurnDriver implements DriverDrainContext {
       this.followUpQueue.length = 0;
       this.steerQueue.length = 0;
       this.pendingInterrupt = null;
+      if (!this.host.isClosing(this.host.conversationId)) {
+        this.clearCancelledPartialOutput();
+      }
       for (const rec of durableQueued) {
         const item: PendingDirectiveItem = {
           requestId: rec.requestId,
@@ -313,6 +318,7 @@ export class ConversationTurnDriver implements DriverDrainContext {
     this.quotaTracker.startTurn();
     this.settleBounceCount = 0;
     this.cleanBoardRemindedRev = null;
+    this.clearCancelledPartialOutput();
     this.phaseValue = 'BoundaryCommit';
     this.host.onStateChanged?.();
     this.launchLoopDetached(params.turnId, params.requestId);
@@ -359,6 +365,27 @@ export class ConversationTurnDriver implements DriverDrainContext {
       if (!this.boundaryListeners.has(wake)) continue;
       try { wake(); } catch { /* isolate listener */ }
     }
+  }
+
+  setCancelledPartialOutput(turnId: string, draft: TurnPartialOutputDraft | undefined): void {
+    this.cancelledPartialOutput = draft === undefined ? null : { turnId, draft };
+  }
+
+  peekCancelledPartialOutput(turnId: string): TurnPartialOutputDraft | undefined {
+    const captured = this.cancelledPartialOutput;
+    if (captured === null || captured.turnId !== turnId) return undefined;
+    return captured.draft;
+  }
+
+  takeCancelledPartialOutput(turnId: string): TurnPartialOutputDraft | undefined {
+    const captured = this.cancelledPartialOutput;
+    this.cancelledPartialOutput = null;
+    if (captured === null || captured.turnId !== turnId) return undefined;
+    return captured.draft;
+  }
+
+  clearCancelledPartialOutput(): void {
+    this.cancelledPartialOutput = null;
   }
 
   assembleCapabilities(conv?: ConversationRecord, surfaceOverride?: HostSurfaceSnapshot): AssembledCapabilities {
@@ -486,6 +513,7 @@ export class ConversationTurnDriver implements DriverDrainContext {
       : new Map<string, BindingFallbackReason>([[conv.conversationId, fallbackReason]]);
 
     if (hitlPlan.kind === 'waiting') {
+      this.clearCancelledPartialOutput();
       const turnId = conv.activeTurnId ?? hitlPlan.waitingItems[0]!.call.turnId;
       const activeConv: ConversationRecord = {
         ...conv,
@@ -534,6 +562,7 @@ export class ConversationTurnDriver implements DriverDrainContext {
     this.turnAbort = new AbortController();
     this.acceptedContractOutput = { hasOutput: false, value: undefined };
     this.pendingReplyCandidate = null;
+    this.clearCancelledPartialOutput();
     this.quotaTracker.resumeTurn();
     this.phaseValue = 'BoundaryCommit';
 
@@ -670,6 +699,7 @@ export class ConversationTurnDriver implements DriverDrainContext {
     this.followUpQueue.length = 0;
     this.steerQueue.length = 0;
     this.pendingInterrupt = null;
+    this.clearCancelledPartialOutput();
     this.activeTurnId = null;
     this.phaseValue = 'Closed';
     this.wakeIdleWaiters();
@@ -684,6 +714,7 @@ export class ConversationTurnDriver implements DriverDrainContext {
     this.notifyBoundary();
     await this.compaction.close();
     await this.whenIdle().catch(() => undefined);
+    this.clearCancelledPartialOutput();
   }
 
   wakeIdleWaiters(): void {
@@ -796,6 +827,7 @@ export class ConversationTurnDriver implements DriverDrainContext {
     this.turnAbort = new AbortController();
     this.acceptedContractOutput = { hasOutput: false, value: undefined };
     this.pendingReplyCandidate = null;
+    this.clearCancelledPartialOutput();
     if (isResuming) {
       this.quotaTracker.resumeTurn();
     } else {
@@ -971,6 +1003,7 @@ export class ConversationTurnDriver implements DriverDrainContext {
 
         // ==================== PHASE: BoundaryCommit ====================
         this.phaseValue = 'BoundaryCommit';
+        this.clearCancelledPartialOutput();
         const boundary = await executeBoundaryCommit(this, turnId, currentRequestId);
         if (boundary.kind === 'paused') {
           if (ownsLoop()) this.phaseValue = 'Paused';

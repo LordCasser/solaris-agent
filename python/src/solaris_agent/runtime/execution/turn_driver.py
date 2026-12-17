@@ -66,6 +66,30 @@ class ConversationTurnDriver:
         self._seen_failed_call_refs: set[str] = set()
         self._inbox_wake_pending = False
         self.in_delegation_gate_wait = False
+        self._cancelled_partial_output: tuple[str, dict[str, Any]] | None = None
+
+    def set_cancelled_partial_output(
+        self,
+        turn_id: str,
+        draft: dict[str, Any] | None,
+    ) -> None:
+        """Store finalized partial-output draft for a cancelled sampling attempt on ``turn_id``."""
+        if draft is None:
+            self._cancelled_partial_output = None
+        else:
+            self._cancelled_partial_output = (turn_id, draft)
+
+    def take_cancelled_partial_output(self, turn_id: str) -> dict[str, Any] | None:
+        """Consume and return the cancelled partial-output draft if it matches ``turn_id``."""
+        entry = self._cancelled_partial_output
+        if entry is None or entry[0] != turn_id:
+            return None
+        self._cancelled_partial_output = None
+        return entry[1]
+
+    def clear_cancelled_partial_output(self) -> None:
+        """Discard any transient cancelled partial-output draft."""
+        self._cancelled_partial_output = None
 
     @property
     def phase(self) -> str:
@@ -161,6 +185,8 @@ class ConversationTurnDriver:
     def enqueue_interrupt(self, entry: dict[str, Any]) -> None:
         self._interrupt_queue.append(entry)
         self._interrupt_event.set()
+        if not self._cancel_event.is_set():
+            self.clear_cancelled_partial_output()
         if self._active_model_task is not None and not self._active_model_task.done():
             self._active_model_task.cancel()
         if entry.get("cancel_running_tools"):
@@ -207,6 +233,7 @@ class ConversationTurnDriver:
             raise ServiceError("conversation-closed", 409, {"conversationId": self.cid})
         self._cancel_event.clear()
         self._interrupt_event.clear()
+        self.clear_cancelled_partial_output()
         self._accepted_contract_output = None
         self._pending_reply_candidate = None
         self._active_turn_id = turn_id
@@ -353,6 +380,7 @@ class ConversationTurnDriver:
 
             while not self._cancel_event.is_set():
                 # Phase 1: BoundaryCommit
+                self.clear_cancelled_partial_output()
                 self.phase = "BoundaryCommit"
                 boundary = await run_boundary_commit(
                     self,

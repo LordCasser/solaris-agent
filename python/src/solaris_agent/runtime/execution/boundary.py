@@ -500,6 +500,7 @@ async def run_boundary_commit(
 
         # 5. Check pause from empty interrupt([]) -> POSIX WUNTRACED
         if should_pause_interrupt:
+            driver.clear_cancelled_partial_output()
             updated["messageCount"] = cursor
             updated["lifecycle"] = "paused"
             updated["activeTurnId"] = turn_id
@@ -534,6 +535,7 @@ async def run_boundary_commit(
         if max_sess_tok is not None:
             usage_now = host.confirmed_session_tokens_lower_bound()
             if usage_now >= max_sess_tok:
+                driver.clear_cancelled_partial_output()
                 updated["messageCount"] = cursor
                 updated["lifecycle"] = "paused"
                 updated["activeTurnId"] = turn_id

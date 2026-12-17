@@ -357,6 +357,15 @@ export type {
   TurnRecord,
 } from './records/conversation.js';
 export {
+  MAX_PARTIAL_OUTPUT_BLOCKS,
+  MAX_PARTIAL_OUTPUT_REASONING_BYTES,
+  MAX_PARTIAL_OUTPUT_TEXT_BYTES,
+} from './records/partialOutput.js';
+export type {
+  PartialOutputBlock,
+  TurnPartialOutput,
+} from './records/partialOutput.js';
+export {
   PERSISTENT_RUNTIME_EVENT_KINDS,
   RUNTIME_EVENT_KINDS,
   TRANSIENT_RUNTIME_EVENT_KINDS,

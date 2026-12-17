@@ -707,14 +707,20 @@ func (d *ConversationTurnDriver) SubmitCancel(ctx context.Context, state Pending
 			}
 			becameClosed = summary.Closed
 			hasPreservedFollowUps = summary.HasPreservedFollowUps
+			var onExtra func(uint64)
 			d.mu.Lock()
 			if didExtra {
 				state.ExtraCommitted = true
+				state.CommittedSeq = summary.FinalCommitSeq
+				onExtra = state.OnExtraCommitted
 			}
 			state.Settled = true
 			state.BecameClosed = becameClosed
 			state.HasPreservedFollowUps = hasPreservedFollowUps
 			d.mu.Unlock()
+			if onExtra != nil {
+				onExtra(summary.FinalCommitSeq)
+			}
 			return nil
 		})
 		if err != nil {

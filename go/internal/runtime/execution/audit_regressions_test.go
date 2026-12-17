@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1537,5 +1538,148 @@ func TestP1_2_CompletionGateDrainsLiveScheduledParallelToolWithoutCancelling(t *
 			}
 			return nil
 		})
+	})
+}
+
+type chanModelStream struct {
+	ch <-chan wire.ModelEvent
+}
+
+func (s *chanModelStream) Next(ctx context.Context) (wire.ModelEvent, error) {
+	select {
+	case ev, ok := <-s.ch:
+		if !ok {
+			return wire.ModelEvent{}, io.EOF
+		}
+		return ev, nil
+	case <-ctx.Done():
+		return wire.ModelEvent{}, ctx.Err()
+	}
+}
+
+func (s *chanModelStream) Close() error { return nil }
+
+func TestV150_ReviewP1_2_Commit1CancelRacePreservesPartialOutputAndUsage(t *testing.T) {
+	deltaReady := make(chan struct{})
+	releaseResult := make(chan struct{})
+
+	h := newTestHarness(t, testHarnessOpts{
+		handlers: []streamHandler{
+			func(_ context.Context, _ wire.ModelRequest) (wire.ModelStream, error) {
+				ch := make(chan wire.ModelEvent, 4)
+				go func() {
+					defer close(ch)
+					ch <- wire.ModelEvent{Kind: wire.EventReasoningDelta, BlockIndex: 0, Text: "Pre-commit reasoning."}
+					ch <- wire.ModelEvent{Kind: wire.EventTextDelta, BlockIndex: 1, Text: "Commit1 race draft."}
+					close(deltaReady)
+					<-releaseResult
+					inTok := uint64(41)
+					outTok := uint64(19)
+					ch <- wire.ModelEvent{
+						Kind:        wire.EventDone,
+						Text:        "Commit1 race draft.",
+						Blocks:      []map[string]any{{"type": "reasoning", "text": "Pre-commit reasoning."}, {"type": "text", "text": "Commit1 race draft."}},
+						StopReason:  "stop",
+						Usage:       &wire.Usage{Input: &inTok, Output: &outTok},
+						FinalFields: []string{"input", "output"},
+					}
+				}()
+				return &chanModelStream{ch: ch}, nil
+			},
+		},
+	})
+
+	_ = h.SendUserMessage(t, "main", "Trigger Commit 1 cancel race", DirectiveFollowUp)
+	select {
+	case <-deltaReady:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for deltaReady")
+	}
+
+	// Hold SessionCore state lock so Commit 1 in sampling.go blocks right after RunModelAttempt succeeds.
+	lockHeld := make(chan struct{})
+	releaseLock := make(chan struct{})
+	lockDone := make(chan struct{})
+	go func() {
+		defer close(lockDone)
+		_ = h.core.WithState(context.Background(), func(_ *host.SessionState) error {
+			close(lockHeld)
+			<-releaseLock
+			return nil
+		})
+	}()
+	<-lockHeld
+
+	// Release model stream result -> RunModelAttempt returns cleanly and sampling parks on Commit 1 lock.
+	close(releaseResult)
+	time.Sleep(40 * time.Millisecond)
+
+	// Arm cancel via SubmitCancel (sets pendingCancel + closes cancelCh BEFORE waiting for loopDone).
+	drv := h.DriverFor("main")
+	cancelDone := make(chan error, 1)
+	reclaim := true
+	go func() {
+		cancelDone <- drv.SubmitCancel(t.Context(), PendingCancelState{
+			RequestID:           util.NewUUID(),
+			ReclaimQueuedInputs: &reclaim,
+		})
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !drv.isCancelled() {
+		if time.Now().After(deadline) {
+			close(releaseLock)
+			t.Fatal("timed out waiting for drv.isCancelled()")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Release SessionCore state lock -> Commit 1 MUST abort, preserve partialOutput + confirmed usage,
+	// and write ZERO assistant message.
+	close(releaseLock)
+	<-lockDone
+	if err := <-cancelDone; err != nil {
+		t.Fatalf("SubmitCancel: %v", err)
+	}
+	h.WaitAllIdle(t, 5*time.Second)
+
+	_ = h.core.WithState(t.Context(), func(st *host.SessionState) error {
+		msgs, err := st.Journal.LoadConversationMessages("main")
+		if err != nil {
+			t.Fatalf("LoadConversationMessages: %v", err)
+		}
+		if len(msgs) != 1 || strField(msgs[0], "role") != "user" {
+			t.Fatalf("expected only user message (no assistant commit on Commit-1 cancel race), got %#v", msgs)
+		}
+		turns, err := st.Journal.LoadConversationTurns("main")
+		if err != nil || len(turns) != 1 {
+			t.Fatalf("LoadConversationTurns: (%d, err=%v)", len(turns), err)
+		}
+		if strField(turns[0], "status") != "cancelled" {
+			t.Fatalf("expected cancelled turn, got %#v", turns[0])
+		}
+		po := mapField(turns[0], "partialOutput")
+		if po == nil || strField(po, "text") != "Commit1 race draft." {
+			t.Fatalf("expected partialOutput preserved on Commit-1 cancel race, got %#v", turns[0])
+		}
+		if afterIdx, ok := util.ParseSafeNonNegInt(po["afterMessageIndex"]); !ok || afterIdx != 0 {
+			t.Fatalf("expected afterMessageIndex=0, got %#v", po["afterMessageIndex"])
+		}
+		reqRef := strField(po, "requestRef")
+		rawAtt, err := st.Journal.GetRecord(records.AttemptKey(reqRef, 1))
+		if err != nil {
+			t.Fatalf("GetRecord(attempt): %v", err)
+		}
+		att := asMap(rawAtt)
+		if strField(att, "status") != "cancelled" {
+			t.Fatalf("expected attempt status=cancelled, got %#v", att)
+		}
+		usageMap := mapField(att, "usage")
+		inTok, okIn := util.ParseSafeNonNegInt(usageMap["input"])
+		outTok, okOut := util.ParseSafeNonNegInt(usageMap["output"])
+		if !okIn || !okOut || inTok != 41 || outTok != 19 {
+			t.Fatalf("expected confirmed usage (41, 19) preserved on cancelled attempt, got %#v", usageMap)
+		}
+		return nil
 	})
 }

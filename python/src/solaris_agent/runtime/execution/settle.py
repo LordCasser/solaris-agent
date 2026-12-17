@@ -681,6 +681,7 @@ async def execute_completion_gate(
 
             paused_ok = await host.run_with_commit_lock(_commit_host_pause)
             _clear_candidates()
+            driver.clear_cancelled_partial_output()
             if paused_ok:
                 driver.phase = "Paused"
                 host.notify_state_change()
@@ -869,6 +870,7 @@ async def complete_turn(
         return True
 
     wrote = await host.run_with_commit_lock(_write)
+    driver.clear_cancelled_partial_output()
     if wrote:
         driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"
         host.notify_state_change()
@@ -967,6 +969,7 @@ async def fail_turn(
         return True
 
     wrote = await host.run_with_commit_lock(_write)
+    driver.clear_cancelled_partial_output()
     if wrote:
         driver.phase = "Closed" if (host.get_conversation(cid) or {}).get("lifecycle") == "closed" else "Idle"
         host.notify_state_change()

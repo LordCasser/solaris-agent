@@ -2205,7 +2205,6 @@ func (s *Session) executeCancelDirective(
 		RequestID:           reqID,
 		ReclaimQueuedInputs: &reclaimQueued,
 		BuildExtraChanges: func(updatedConv map[string]any, commitSeq uint64) []storage.Change {
-			committedSeq.Store(commitSeq)
 			rec := map[string]any{
 				"conversationId": cid,
 				"requestId":      reqID,
@@ -2228,6 +2227,9 @@ func (s *Session) executeCancelDirective(
 				ID:    records.DirectiveKey(cid, reqID),
 				Value: rec,
 			}}
+		},
+		OnExtraCommitted: func(finalSeq uint64) {
+			committedSeq.Store(finalSeq)
 		},
 	})
 	if cancelErr != nil {

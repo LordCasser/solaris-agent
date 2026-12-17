@@ -434,6 +434,24 @@ func TestRootPackageConstantsAndFactories(t *testing.T) {
 			solarisagent.MaxRawErrorHeaderBytes,
 			solarisagent.MaxRawErrorCauseBytes)
 	}
+	if solarisagent.MaxPartialOutputTextBytes != 65_536 ||
+		solarisagent.MaxPartialOutputReasoningBytes != 32_768 ||
+		solarisagent.MaxPartialOutputBlocks != 64 {
+		t.Fatalf("unexpected partial output bounds: text=%d reasoning=%d blocks=%d",
+			solarisagent.MaxPartialOutputTextBytes,
+			solarisagent.MaxPartialOutputReasoningBytes,
+			solarisagent.MaxPartialOutputBlocks)
+	}
+	poSample := solarisagent.TurnPartialOutput{
+		Text:       "hello",
+		Blocks:     []solarisagent.PartialOutputBlock{{Type: "text", Text: "hello"}},
+		RequestRef: "req-1",
+		Attempt:    1,
+	}
+	poJSON, err := json.Marshal(poSample)
+	if err != nil || !strings.Contains(string(poJSON), `"afterMessageIndex":null`) {
+		t.Fatalf("TurnPartialOutput nil afterMessageIndex marshal = %s err=%v", string(poJSON), err)
+	}
 	if len(solarisagent.ReasoningEfforts) != 7 {
 		t.Fatalf("ReasoningEfforts len = %d, want 7", len(solarisagent.ReasoningEfforts))
 	}

@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（TypeScript，`1.4.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
+`solaris-agent`（TypeScript，`1.5.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
 
 宿主通过包根入口声明模型目录、领域工具、`Agent Skills` 与 `Profile` 策略，即可在进程内自由装配单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不捆绑 HTTP 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，TypeScript 原生约束见 [typescript/openspec/](openspec/README.md)。
 
@@ -109,9 +109,9 @@ try {
 | **服务与会话** | `createAgentServer`、`Session`、`SessionInspector`、`SESSION_SCHEMA_VERSION`、`resolveSingleToolOutputLimit`、`resolveToolOutputLimit` 及容量常量 | 校验并冻结宿主配置、获取双粒度排他锁并返回 `AgentServer`；支持 `openSession`、`forkSession`、`deleteSession`、`listSessionSummaries`、无锁 `inspectSession`、`modelDefaults`、`profiles`、`updateSurface` 与全套只读轨迹 API。 |
 | **Agent Skills** | `createSkillLoader`、`parseSkillMarkdown`、`parseSkillDir`、`discoverSkills`、`isValidSkillId`、`isValidSkillPattern`、`matchesSkillPattern` | 纯内存实时 `SkillLoader`（多根、`transform`、`staticSkills`、singleflight `reload()`、防抖 `lstat` 监听）与零依赖 `agentskills.io` 解析发现工具。 |
 | **协议与估算** | `defaultProtocol`、`createDefaultProtocol`、`chatCompletions`、`openaiResponses`、`anthropicMessages`、`estimateInputTokens` | 三内置流式协议、`createDefaultProtocol({ proxy })` 代理路由与协议感知输入 token 估算。 |
-| **声明与常量** | `defineProfile`、`defineTool`、`defineMcpTools`、`McpToolSource`、`validateProvider`、`resolveEffectiveProvider`、`modelBindingHash`、`splitModel`、`RESERVED_TOOL_NAMES`、`COLLABORATION_TOOL_NAMES`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`LAYER7_NOTICE_NAMES`、`WATCH_EVENT_TYPES`、`DEFAULT_WATCH_QUEUE_ITEMS`、`MIN_WATCH_QUEUE_ITEMS`、`MAX_CONFIGURED_WATCH_QUEUE_ITEMS`、`DEFAULT_WATCH_QUEUE_BYTES`、`MIN_WATCH_QUEUE_BYTES`、`MAX_CONFIGURED_WATCH_QUEUE_BYTES`、`intersectGroupPatterns` | 声明统一 `ProfileDefinition`、多协议 Provider、本机工具、`WatchStream` 规范 19 判别值与有界队列配置常量，以及按需 stdio MCP 工具源（peer `@modelcontextprotocol/sdk` 按需安装）。 |
+| **声明与常量** | `defineProfile`、`defineTool`、`defineMcpTools`、`McpToolSource`、`validateProvider`、`resolveEffectiveProvider`、`modelBindingHash`、`splitModel`、`RESERVED_TOOL_NAMES`、`COLLABORATION_TOOL_NAMES`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`LAYER7_NOTICE_NAMES`、`WATCH_EVENT_TYPES`、`DEFAULT_WATCH_QUEUE_ITEMS`、`MIN_WATCH_QUEUE_ITEMS`、`MAX_CONFIGURED_WATCH_QUEUE_ITEMS`、`DEFAULT_WATCH_QUEUE_BYTES`、`MIN_WATCH_QUEUE_BYTES`、`MAX_CONFIGURED_WATCH_QUEUE_BYTES`、`MAX_PARTIAL_OUTPUT_TEXT_BYTES`、`MAX_PARTIAL_OUTPUT_REASONING_BYTES`、`MAX_PARTIAL_OUTPUT_BLOCKS`、`intersectGroupPatterns` | 声明统一 `ProfileDefinition`、多协议 Provider、本机工具、`WatchStream` 规范 19 判别值与有界队列常量、取消轮次有界 `partialOutput` 限幅常量（`64 KiB` text / `32 KiB` reasoning / `64` 块），以及按需 stdio MCP 工具源（peer `@modelcontextprotocol/sdk` 按需安装）。 |
 | **错误契约与恢复策略** | `ServiceError`、`ModelError`、`RETRYABLE_MODEL_CODES`、`TRANSPORT_SOURCES`、`INVALID_STREAM_REASONS`、`DEFAULT_MODEL_ERROR_POLICY` | 携带稳定 `code`、HTTP 状态码、有界结构化诊断详情（含 `<= 4096` UTF-8 字节原样 `upstream.message`）、内存态 `UpstreamRawError` 原始上游透传与宿主 `modelErrorPolicy` 默认常量。 |
-| **公开句柄与 DTO** | `AgentServer`、`AgentServerOptions`、`ModelDefaultsSnapshot`、`BindingFallbackPolicy`、`UpstreamRawError`、`DefaultModelErrorDecision`、`ModelErrorDecision`、`ModelErrorSnapshot`、`ModelErrorContext`、`ResolveModelErrorPolicy`、`ModelErrorPolicy`、`ConversationHandle`、`ConversationRegistryHandle`、`ConfigureConversationPatch`、`ConfigureConversationResult`、`ResumeResult`、`PostToInboxOptions`、`PostToInboxResult`、`InteractionChannel`、`SidebandSpec`、`ProbeResult`、`WatchEvent`、`WatchEventType`、`WatchServerOptions`、`WatchOptions`、`ConversationWatchOptions`、`WatchStream`、`StorageOptions`、`UpdateSurfacePatch`、`SkillLoader` | 严格 TypeScript 类型声明，不泄漏内部实现类型。 |
+| **公开句柄与 DTO** | `AgentServer`、`AgentServerOptions`、`ModelDefaultsSnapshot`、`BindingFallbackPolicy`、`UpstreamRawError`、`DefaultModelErrorDecision`、`ModelErrorDecision`、`ModelErrorSnapshot`、`ModelErrorContext`、`ResolveModelErrorPolicy`、`ModelErrorPolicy`、`PartialOutputBlock`、`TurnPartialOutput`、`ConversationHandle`、`ConversationRegistryHandle`、`ConfigureConversationPatch`、`ConfigureConversationResult`、`ResumeResult`、`PostToInboxOptions`、`PostToInboxResult`、`InteractionChannel`、`SidebandSpec`、`ProbeResult`、`WatchEvent`、`WatchEventType`、`WatchServerOptions`、`WatchOptions`、`ConversationWatchOptions`、`WatchStream`、`StorageOptions`、`UpdateSurfacePatch`、`SkillLoader` | 严格 TypeScript 类型声明，不泄漏内部实现类型。 |
 
 ---
 
@@ -138,5 +138,5 @@ try {
 
 ## 版本与许可证
 
-- **当前版本**：`1.1.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **当前版本**：`1.5.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
 - **许可证**：Apache License 2.0，详见 [LICENSE](LICENSE)。

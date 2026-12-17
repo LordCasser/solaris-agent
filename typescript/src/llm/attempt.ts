@@ -89,6 +89,7 @@ export class AttemptObservation {
   private reference: string | null = null;
   private attempt: number | null = null;
   private notify: (() => void) | null = null;
+  private deltaRecorder: ((kind: 'text' | 'reasoning', blockIndex: number, text: string) => void) | null = null;
   private blocks: ContentBlock[] | null = null;
   private sequence = 0;
   private last: DeltaBody | null = null;
@@ -141,6 +142,11 @@ export class AttemptObservation {
     this.notify = notify;
   }
 
+  /** Attach an optional real-time delta sink decoupled from `preview`/`discard()` lifecycle. */
+  setDeltaRecorder(fn: ((kind: 'text' | 'reasoning', blockIndex: number, text: string) => void) | null): void {
+    this.deltaRecorder = fn;
+  }
+
   get preview(): readonly ContentBlock[] | null { return this.blocks; }
 
   get lastDelta(): DeltaBody | null { return this.last; }
@@ -179,6 +185,7 @@ export class AttemptObservation {
       text,
       sequence: this.sequence,
     };
+    this.deltaRecorder?.(kind as 'text' | 'reasoning', at, text);
     this.notify?.();
   }
 

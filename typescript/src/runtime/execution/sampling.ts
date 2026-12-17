@@ -12,6 +12,7 @@ import {
 } from '../../llm/attempt.js';
 import type { ContentBlock, ModelResult } from '../../llm/types.js';
 import type { ConversationRecord } from '../../records/conversation.js';
+import { PartialOutputBuffer } from '../../records/partialOutput.js';
 import type { ModelBinding } from '../../surface/snapshot.js';
 import { deadlineAfter, epochMs, now } from '../../util/time.js';
 import { providerRequest, type FrozenRequest } from '../context/request.js';
@@ -63,6 +64,7 @@ export async function executeSamplingPhase(
   let overflowRetried = params.overflowRetried;
 
   ctx.phaseValue = 'Sampling';
+  ctx.clearCancelledPartialOutput();
   const samplingProfile = ctx.activeProfile();
   const retryPolicy = resolveModelRetryPolicy(samplingProfile.limits.modelRetry ?? ctx.host.modelRetry);
   if (params.skipStepQuota !== true) {
@@ -74,6 +76,7 @@ export async function executeSamplingPhase(
   let sampleResult!: ModelResult;
   let attemptNumber = 1;
   let finalPendingStartedAt = '';
+  let lastPartialBuffer: PartialOutputBuffer | null = null;
 
   const streamController = new AbortController();
   ctx.streamAbort = streamController;
@@ -115,10 +118,19 @@ export async function executeSamplingPhase(
 
   try {
     while (true) {
+      ctx.clearCancelledPartialOutput();
       const pending = pendingAttempt(attemptNumber);
       finalPendingStartedAt = pending.startedAt;
       const observation = new AttemptObservation();
+      const partialBuffer = new PartialOutputBuffer(prepared.request.requestRef, attemptNumber);
+      lastPartialBuffer = partialBuffer;
+      observation.setDeltaRecorder((kind, blockIndex, text) => {
+        partialBuffer.push(kind, blockIndex, text);
+      });
       ctx.host.onObservation?.(prepared.request.requestRef, attemptNumber, observation, turnId);
+      const captureCancelledPartialOutput = (): void => {
+        ctx.setCancelledPartialOutput(turnId, partialBuffer.finalize());
+      };
 
       let abortedForClose = false;
       await ctx.host.runWithCommitLock(async () => {
@@ -172,8 +184,9 @@ export async function executeSamplingPhase(
         schedulingTurn.recordModelLatency(Math.max(0, epochMs(now()) - t0));
         overflowRetried = false;
 
-        // If cancel or interrupt landed right as the stream finished, discard this response.
-        if (signal.aborted || ctx.pendingCancel !== null) {
+        // If cancel, close, or interrupt landed right as the stream finished, discard this response.
+        if (signal.aborted || ctx.pendingCancel !== null || ctx.host.isClosing(cid)) {
+          captureCancelledPartialOutput();
           await ctx.host.runWithCommitLock(async () => {
             const liveConv = ctx.host.getConversation(cid);
             if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
@@ -182,13 +195,20 @@ export async function executeSamplingPhase(
             ctx.host.commitChanges([
               {
                 id: `attempt:${prepared.request.requestRef}:${attemptNumber}`,
-                value: failedAttempt('cancelled', pending.startedAt, undefined, attemptNumber),
+                value: {
+                  ...failedAttempt('cancelled', pending.startedAt, undefined, attemptNumber),
+                  ...(sampleResult.usage === undefined ? {} : { usage: sampleResult.usage }),
+                  ...(sampleResult.finalFields === undefined || sampleResult.finalFields.length === 0
+                    ? {}
+                    : { finalFields: sampleResult.finalFields }),
+                },
               },
             ]);
           });
           return { kind: 'cancelled' };
         }
         if (ctx.pendingInterrupt !== null) {
+          ctx.clearCancelledPartialOutput();
           await commitInterruptCancelledAttempt(attemptNumber, pending.startedAt, observation);
           return { kind: 'retry-boundary', overflowRetried };
         }
@@ -198,7 +218,8 @@ export async function executeSamplingPhase(
         const hadDelta = observation.lastDelta !== null;
 
         // Strict preemption precedence: external cancel > interrupt > turnDurationMs > retryable model error.
-        if (signal.aborted || ctx.pendingCancel !== null) {
+        if (signal.aborted || ctx.pendingCancel !== null || ctx.host.isClosing(cid)) {
+          captureCancelledPartialOutput();
           await ctx.host.runWithCommitLock(async () => {
             const liveConv = ctx.host.getConversation(cid);
             if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
@@ -215,6 +236,7 @@ export async function executeSamplingPhase(
         }
 
         if (ctx.pendingInterrupt !== null) {
+          ctx.clearCancelledPartialOutput();
           ctx.interruptedStreamRef = { requestRef: prepared.request.requestRef, attempt: attemptNumber };
           await commitInterruptCancelledAttempt(attemptNumber, pending.startedAt, observation);
           return { kind: 'retry-boundary', overflowRetried };
@@ -456,6 +478,7 @@ export async function executeSamplingPhase(
           return { kind: 'cancelled' };
         }
 
+        ctx.clearCancelledPartialOutput();
         ctx.quotaTracker.checkAndRecordModelCall(samplingProfile.limits);
         attemptNumber += 1;
       }
@@ -483,10 +506,27 @@ export async function executeSamplingPhase(
   };
 
   let closedBeforeCommit = false;
+  let cancelledBeforeCommit = false;
   await ctx.host.runWithCommitLock(async () => {
     const liveConv = ctx.host.getConversation(cid);
     if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
       closedBeforeCommit = true;
+      return;
+    }
+    if (signal.aborted || ctx.pendingCancel !== null) {
+      cancelledBeforeCommit = true;
+      ctx.host.commitChanges([
+        {
+          id: `attempt:${completedRequest.requestRef}:${attemptNumber}`,
+          value: {
+            ...failedAttempt('cancelled', finalPendingStartedAt, undefined, attemptNumber),
+            ...(sampleResult.usage === undefined ? {} : { usage: sampleResult.usage }),
+            ...(sampleResult.finalFields === undefined || sampleResult.finalFields.length === 0
+              ? {}
+              : { finalFields: sampleResult.finalFields }),
+          },
+        },
+      ]);
       return;
     }
     const deliveredChanges = schedulingEnabled
@@ -543,9 +583,13 @@ export async function executeSamplingPhase(
       ctx.host.commitChanges(chunk);
     }
   });
-  if (closedBeforeCommit) {
+  if (closedBeforeCommit || cancelledBeforeCommit) {
+    if ((ctx.host.isClosing(cid) || cancelledBeforeCommit) && lastPartialBuffer !== null) {
+      ctx.setCancelledPartialOutput(turnId, lastPartialBuffer.finalize());
+    }
     return { kind: 'cancelled' };
   }
+  ctx.clearCancelledPartialOutput();
   schedulingTurn.accepted(completedRequest.requestRef, completedRequest);
 
   return {

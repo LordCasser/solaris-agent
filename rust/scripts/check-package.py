@@ -154,6 +154,7 @@ use solaris_agent::{
     DiscoverSkillsOptions, ERROR_CONTENT_MAX_BYTES, EffectiveOverrideScope, Error,
     ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, InspectorSessionView,
     KnowledgeOptions, MAX_CONFIGURED_WATCH_QUEUE_BYTES, MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
+    MAX_PARTIAL_OUTPUT_BLOCKS, MAX_PARTIAL_OUTPUT_REASONING_BYTES, MAX_PARTIAL_OUTPUT_TEXT_BYTES,
     MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_CONTEXT_RATIO, MAX_WATCH_QUEUE_BYTES,
     MAX_WATCH_QUEUE_ITEMS, MIN_BATCH_PER_CALL_OUTPUT_BYTES,
     MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, MIN_TOOL_OUTPUT_BYTES, MIN_WATCH_QUEUE_BYTES,
@@ -163,7 +164,7 @@ use solaris_agent::{
     ModelDefaultsSnapshot, ModelErrorContext, ModelErrorDecision, ModelErrorPolicy,
     ModelErrorPolicyFn, ModelErrorPurpose, ModelErrorSnapshot, ModelProtocol, ModelRetryOptions,
     ModelStream, OverrideScope,
-    PERSISTENT_RUNTIME_EVENT_KINDS, ParseSkillOptions, PostToInboxOptions, ProbeOptions,
+    PERSISTENT_RUNTIME_EVENT_KINDS, ParseSkillOptions, PartialOutputBlock, PostToInboxOptions, ProbeOptions,
     ProfileModelDefaults, ProfileOptions, Protocol, ProxyConfig, REASONING_EFFORTS,
     RUNTIME_EVENT_KINDS, ReadArtifactOptions, ResolveSpawnFn, RetentionPolicy, RuntimeEventSpec,
     SESSION_SCHEMA_VERSION,
@@ -176,7 +177,7 @@ use solaris_agent::{
     TaskBoardVisibility, ToolDelivery, ToolDiscoveryMode, ToolFactsByRefsOptions,
     ToolFactsByRefsResult, ToolFactsOptions, ToolGroupUpdate, ToolListFilter, ToolOptions,
     ToolOverrideState, ToolOwner, ToolPoolConfig, ToolPoolMode, ToolSchedulingOptions, ToolStatus,
-    TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, UpstreamRawError, UsageQuery,
+    TurnPartialOutput, TurnSettleContext, UpdateMetadataOptions, UpdateSurfacePatch, UpstreamRawError, UsageQuery,
     WATCH_EVENT_TYPES,
     WatchOptions, WatchServerOptions, WatchStream, create_agent_server,
     define_profile, define_tool, discover_skills, is_reserved_tool_name, parse_skill_dir,
@@ -260,6 +261,20 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
             }
         })
     }));
+    assert_eq!(MAX_PARTIAL_OUTPUT_TEXT_BYTES, 65_536);
+    assert_eq!(MAX_PARTIAL_OUTPUT_REASONING_BYTES, 32_768);
+    assert_eq!(MAX_PARTIAL_OUTPUT_BLOCKS, 64);
+    let po_sample = TurnPartialOutput {
+        text: "partial".into(),
+        blocks: vec![PartialOutputBlock::Text { text: "partial".into() }],
+        request_ref: "req-1".into(),
+        attempt: 1,
+        after_message_index: None,
+        truncated: false,
+    };
+    let po_json = po_sample.to_json();
+    assert_eq!(po_json.get("afterMessageIndex"), Some(&Value::Null));
+    assert_eq!(TurnPartialOutput::from_json(&po_json), Some(po_sample));
     let _default_proto = DefaultProtocol::new();
     let _env_proto = DefaultProtocol::from_env_proxy().unwrap();
     assert_eq!(_env_proto.proxy_config(), &ProxyConfig::env());

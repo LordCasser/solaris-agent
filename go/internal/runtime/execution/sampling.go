@@ -98,6 +98,7 @@ func (d *ConversationTurnDriver) executeSamplingStep(
 	schedulingEnabled bool,
 	pinnedCore *surface.HostSurfaceSnapshot,
 ) (stepSamplingOutcome, error) {
+	d.ClearCancelledPartialOutput()
 	activeBinding := mapField(conv, "activeBinding")
 	var (
 		limits       definitions.ProfileLimits
@@ -237,11 +238,12 @@ func (d *ConversationTurnDriver) executeSamplingStep(
 
 	overflowRetried := false
 	var (
-		outcome            *llm.AttemptOutcome
-		succeededAttemptNo uint64
-		succeededStartedAt string
-		reqRef             string
-		finalBuilt         *FrozenStepPayload
+		outcome             *llm.AttemptOutcome
+		succeededAttemptNo  uint64
+		succeededStartedAt  string
+		reqRef              string
+		finalBuilt          *FrozenStepPayload
+		succeededPartialBuf *records.PartialOutputBuffer
 	)
 
 overflowLoop:
@@ -257,6 +259,7 @@ overflowLoop:
 		var attemptNumber uint64 = 1
 
 		for {
+			d.ClearCancelledPartialOutput()
 			// Pre-attempt strict preemption order: cancel > interrupt > turnDurationMs.
 			if d.isCancelled() {
 				return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
@@ -365,6 +368,7 @@ overflowLoop:
 				hadDelta     atomic.Bool
 				dt           deltaTracker
 			)
+			partialBuf := records.NewPartialOutputBuffer(reqRef, int(attemptNumber))
 			onDelta := func(ev wire.ModelEvent) {
 				switch ev.Kind {
 				case wire.EventUsage:
@@ -386,6 +390,7 @@ overflowLoop:
 					}
 					blockIdx, seq := dt.next(kind, explicitIdx)
 					hadDelta.Store(true)
+					partialBuf.Push(kind, blockIdx, ev.Text)
 					if !d.core.HasWatchSubscribersFor("delta") {
 						return
 					}
@@ -465,22 +470,33 @@ overflowLoop:
 			}
 
 			// Strict preemption order: cancel > interrupt > turnDurationMs > model error!
-			if d.isCancelled() || (waitErr != nil && errors.IsCode(waitErr, "cancelled")) {
+			// Evaluate `IsConversationClosing` (acquires `SessionCore.mu`) BEFORE `isCancelled()`
+			// so a cancel armed while waiting on the state lock is observed immediately.
+			isClosing := d.core.IsConversationClosing(d.cid)
+			if isClosing || d.isCancelled() || (waitErr != nil && errors.IsCode(waitErr, "cancelled")) {
+				if d.core.IsClosedOrClosing() {
+					d.ClearCancelledPartialOutput()
+				} else {
+					d.setCancelledPartialOutput(turnID, partialBuf.Finalize())
+				}
 				u, ff := snapUsage()
 				_, _ = d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "cancelled", "cancelled", nil, u, ff, false)
 				return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
 			}
 			if d.isInterrupted() || (waitErr != nil && errors.IsCode(waitErr, "interrupted")) {
+				d.ClearCancelledPartialOutput()
 				u, ff := snapUsage()
 				_, _ = d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "cancelled", "interrupted", nil, u, ff, true)
 				return stepSamplingOutcome{kind: stepSamplingRetryBoundary}, nil
 			}
 			if waitErr != nil && errors.IsCode(waitErr, "turn-duration-exceeded") {
+				d.ClearCancelledPartialOutput()
 				u, ff := snapUsage()
 				_, _ = d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "failed", "turn-duration-exceeded", nil, u, ff, false)
 				return stepSamplingOutcome{}, waitErr
 			}
 			if err := d.quotaTracker.CheckTurnDuration(getTurnDurationMS()); err != nil {
+				d.ClearCancelledPartialOutput()
 				u, ff := snapUsage()
 				_, _ = d.recordAttemptTerminal(reqRef, attemptNumber, turnID, stepBuilt.ModelKey, startedAt, "failed", "turn-duration-exceeded", nil, u, ff, false)
 				return stepSamplingOutcome{}, err
@@ -491,8 +507,11 @@ overflowLoop:
 				succeededAttemptNo = attemptNumber
 				succeededStartedAt = startedAt
 				finalBuilt = stepBuilt
+				succeededPartialBuf = partialBuf
 				break overflowLoop
 			}
+
+			d.ClearCancelledPartialOutput()
 
 			modelErr := callRes.err
 			if modelErr == nil {
@@ -846,7 +865,7 @@ overflowLoop:
 	committedStep := false
 	err = d.core.WithState(ctx, func(st *host.SessionState) error {
 		liveConv := st.GetConversation(d.cid)
-		if liveConv == nil || st.IsConvRecordClosedOrClosing(d.cid, liveConv) {
+		if liveConv == nil || st.IsConvRecordClosedOrClosing(d.cid, liveConv) || d.isCancelled() {
 			return nil
 		}
 		stamp := util.NowISO()
@@ -966,8 +985,31 @@ overflowLoop:
 		return stepSamplingOutcome{}, err
 	}
 	if !committedStep {
+		if d.isCancelled() || d.core.IsConversationClosing(d.cid) {
+			if d.core.IsClosedOrClosing() {
+				d.ClearCancelledPartialOutput()
+			} else {
+				d.setCancelledPartialOutput(turnID, succeededPartialBuf.Finalize())
+			}
+			_, _ = d.recordAttemptTerminal(
+				reqRef,
+				succeededAttemptNo,
+				turnID,
+				finalBuilt.ModelKey,
+				succeededStartedAt,
+				"cancelled",
+				"cancelled",
+				nil,
+				outcome.Usage,
+				outcome.FinalFields,
+				false,
+			)
+		} else {
+			d.ClearCancelledPartialOutput()
+		}
 		return stepSamplingOutcome{kind: stepSamplingCancelled}, nil
 	}
+	d.ClearCancelledPartialOutput()
 
 	if len(batchEntries) > 0 {
 		return stepSamplingOutcome{

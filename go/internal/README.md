@@ -9,7 +9,7 @@
 | L0 | [errors/](errors/README.md) | 仅标准库：`*ServiceError`、`*ModelError`、`UpstreamRawError`、封闭模型错误表与有界诊断清洗器（`PublicDiagnostics`） |
 | L0 | [util/](util/README.md) | 规范 JSON、严格安全整数、可注入时钟、跨语言标识符与 UTF-8/Base64 辅助 |
 | L1 | [definitions/](definitions/README.md) | 零 I/O 声明式契约：`Override[T]`、常量表、Provider/Profile/Tool/MCP/Skill 校验 |
-| L1 | [records/](records/README.md) | 零 I/O Schema v7 正交记录契约、时间线索引与 `usage-statistics@1.0.0` 聚合 |
+| L1 | [records/](records/README.md) | 零 I/O Schema v7 正交记录契约（含取消轮次受限流式部分输出 `PartialOutputBuffer`/`TurnPartialOutput`）、时间线索引与 `usage-statistics@1.0.0` 聚合 |
 | L4 | [runtime/](runtime/README.md) | 运行时执行栈（含统一模型错误策略 [runtime/errorpolicy/](runtime/errorpolicy/README.md) 与编译期内嵌提示词 [runtime/prompts/](runtime/prompts/README.md)） |
 
 ## 文件说明

@@ -79,17 +79,55 @@ pub(crate) const BOUNDED_SETTLEMENT_CHUNK_BYTES: usize = 512 * 1024;
 /// stays strictly `<= BOUNDED_SETTLEMENT_CHUNK_BYTES` (`524_288` B) (P1-6).
 const TIMELINE_ENVELOPE_OVERHEAD_BYTES: usize = 4096;
 
+/// Paired message-receipt group committed in Phase 2 of [`BoundedSettlementPlan`].
+///
+/// Every `conv:<tid>:msg:<idx>` receipt in `receipts` is packed in the exact same atomic batch as
+/// its matching `conversation:<tid>.messageCount` increment. When `staged_event_offset` is `Some`,
+/// `receipts[offset..]` correspond 1:1 to `conv_template["stagedEvents"]`, and `conv_template`
+/// retains its pre-settlement non-idle `lifecycle` (`"active"`/`"paused"`) + `activeTurnId` so
+/// intermediate Phase 2 chunks monotonically trim `stagedEvents[materialized_so_far..]` without
+/// ever committing `lifecycle == "idle"` with non-empty `stagedEvents` or marking the conversation
+/// `idle` before Phase 3 turn/delegation settlements commit.
+pub(crate) struct PairedReceiptGroup {
+    pub receipts: Vec<Value>,
+    pub conv_template: Value,
+    pub staged_event_offset: Option<usize>,
+}
+
+impl PairedReceiptGroup {
+    pub(crate) fn new(receipts: Vec<Value>, conv_template: Value) -> Self {
+        Self {
+            receipts,
+            conv_template,
+            staged_event_offset: None,
+        }
+    }
+
+    pub(crate) fn with_staged_events(
+        receipts: Vec<Value>,
+        conv_template: Value,
+        staged_event_offset: usize,
+    ) -> Self {
+        Self {
+            receipts,
+            conv_template,
+            staged_event_offset: Some(staged_event_offset),
+        }
+    }
+}
+
 /// Structured settlement plan enforcing the 3 chunked atomic invariants whenever total serialized
 /// bytes exceed [`BOUNDED_SETTLEMENT_CHUNK_BYTES`]:
 /// 1. `phase1_close_seals` commits first (with target root & foreground reset in Batch 1).
-/// 2. Each `(receipt_changes, conv_template)` in `phase2_paired_receipt_groups` keeps every
+/// 2. Each [`PairedReceiptGroup`] in `phase2_paired_receipt_groups` keeps every
 ///    `conv:<tid>:msg:<idx>` in the exact same atomic batch as its matching
-///    `conversation:<tid>.messageCount` increment.
+///    `conversation:<tid>.messageCount` increment (and monotonically trims `stagedEvents` on
+///    non-closing cancels while preserving pre-settlement non-idle lifecycle).
 /// 3. `final_only_changes` (e.g. `directive:` idempotency receipt) and optional `safePoint: true`
 ///    are committed ONLY in the final batch.
 pub(crate) struct BoundedSettlementPlan {
     pub phase1_close_seals: Vec<Value>,
-    pub phase2_paired_receipt_groups: Vec<(Vec<Value>, Value)>,
+    pub phase2_paired_receipt_groups: Vec<PairedReceiptGroup>,
     pub phase3_settlements: Vec<Value>,
     pub final_only_changes: Vec<Value>,
     /// Optional `(target_conversation_id, started_at)` for explicit subtree closure:
@@ -146,6 +184,127 @@ fn pack_into_chunks(items: Vec<Value>, max_bytes: usize, out: &mut Vec<Vec<Value
     if !cur.is_empty() {
         out.push(cur);
     }
+}
+
+fn pack_paired_receipt_group_chunks(
+    grp: PairedReceiptGroup,
+    payload_budget: usize,
+    chunks: &mut Vec<Vec<Value>>,
+) {
+    if grp.receipts.is_empty() {
+        return;
+    }
+
+    let orig_staged: Vec<Value> = grp
+        .conv_template
+        .get("stagedEvents")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let use_staged_trim = grp.staged_event_offset.is_some_and(|offset| {
+        !orig_staged.is_empty() && offset.saturating_add(orig_staged.len()) <= grp.receipts.len()
+    });
+    let staged_offset = grp.staged_event_offset.unwrap_or(0);
+
+    let (base_conv_bytes, rem_staged_bytes, receipt_budget) = if use_staged_trim {
+        let mut shell = grp.conv_template.clone();
+        shell["stagedEvents"] = json!([]);
+        let base = serialized_change_bytes(&conversation_change(shell)).saturating_add(64);
+        let mut rem = vec![0usize; orig_staged.len() + 1];
+        for k in (0..orig_staged.len()).rev() {
+            let ev_sz = serde_json::to_vec(&orig_staged[k]).map_or(0, |b| b.len() + 1);
+            rem[k] = rem[k + 1].saturating_add(ev_sz);
+        }
+        (base, rem, 0usize)
+    } else {
+        let conv_overhead =
+            serialized_change_bytes(&conversation_change(grp.conv_template.clone()))
+                .saturating_add(64);
+        (
+            0usize,
+            Vec::new(),
+            payload_budget.saturating_sub(conv_overhead).max(4096),
+        )
+    };
+
+    let mut cur_msgs: Vec<Value> = Vec::new();
+    let mut cur_bytes: usize = 0;
+    let mut cur_materialized: usize = 0;
+    let mut max_idx_in_chunk: u64 = 0;
+    let mut has_max_idx = false;
+
+    let flush_msgs = |cur_msgs: &mut Vec<Value>,
+                      cur_bytes: &mut usize,
+                      cur_materialized: usize,
+                      max_idx_in_chunk: u64,
+                      has_max_idx: bool,
+                      chunks: &mut Vec<Vec<Value>>| {
+        if cur_msgs.is_empty() {
+            return;
+        }
+        let mut conv_sub = grp.conv_template.clone();
+        if has_max_idx {
+            conv_sub["messageCount"] = json!(max_idx_in_chunk + 1);
+        }
+        if use_staged_trim {
+            if cur_materialized >= orig_staged.len() {
+                conv_sub["stagedEvents"] = json!([]);
+            } else {
+                conv_sub["stagedEvents"] = Value::Array(orig_staged[cur_materialized..].to_vec());
+            }
+        }
+        cur_msgs.push(conversation_change(conv_sub));
+        chunks.push(dedup_changes_keep_last(std::mem::take(cur_msgs)));
+        *cur_bytes = 0;
+    };
+
+    for (i, r) in grp.receipts.into_iter().enumerate() {
+        let sz = serialized_change_bytes(&r);
+        let next_materialized = if use_staged_trim && i >= staged_offset {
+            (i - staged_offset + 1).min(orig_staged.len())
+        } else {
+            cur_materialized
+        };
+
+        if !cur_msgs.is_empty() {
+            let exceeds = if use_staged_trim {
+                let projected = cur_bytes
+                    .saturating_add(sz)
+                    .saturating_add(base_conv_bytes)
+                    .saturating_add(rem_staged_bytes[next_materialized]);
+                projected > payload_budget
+            } else {
+                cur_bytes.saturating_add(sz) > receipt_budget
+            };
+            if exceeds {
+                flush_msgs(
+                    &mut cur_msgs,
+                    &mut cur_bytes,
+                    cur_materialized,
+                    max_idx_in_chunk,
+                    has_max_idx,
+                    chunks,
+                );
+            }
+        }
+        if let Some(idx) = r.pointer("/value/index").and_then(Value::as_u64)
+            && (!has_max_idx || idx > max_idx_in_chunk)
+        {
+            max_idx_in_chunk = idx;
+            has_max_idx = true;
+        }
+        cur_bytes = cur_bytes.saturating_add(sz);
+        cur_materialized = next_materialized;
+        cur_msgs.push(r);
+    }
+    flush_msgs(
+        &mut cur_msgs,
+        &mut cur_bytes,
+        cur_materialized,
+        max_idx_in_chunk,
+        has_max_idx,
+        chunks,
+    );
 }
 
 fn dedup_changes_keep_last(changes: Vec<Value>) -> Vec<Value> {
@@ -430,9 +589,9 @@ impl SessionState {
         // 1. Assemble deduplicated single-batch candidate and measure serialized bytes.
         let mut combined: Vec<Value> = Vec::new();
         combined.extend(plan.phase1_close_seals.iter().cloned());
-        for (receipts, conv_rec) in &plan.phase2_paired_receipt_groups {
-            combined.extend(receipts.iter().cloned());
-            combined.push(conversation_change(conv_rec.clone()));
+        for grp in &plan.phase2_paired_receipt_groups {
+            combined.extend(grp.receipts.iter().cloned());
+            combined.push(conversation_change(grp.conv_template.clone()));
         }
         combined.extend(plan.phase3_settlements.iter().cloned());
         combined.extend(plan.final_only_changes.iter().cloned());
@@ -477,39 +636,12 @@ impl SessionState {
         // Invariant 1: Phase 1 close seals first (intent + target root + foreground reset in Batch 1).
         pack_into_chunks(plan.phase1_close_seals, payload_budget, &mut chunks);
 
-        // Invariant 2: Each unpaired tool cancel receipt MUST share an atomic batch with its
-        // matching `conversation:<tid>.messageCount` increment.
-        for (receipts, conv_template) in plan.phase2_paired_receipt_groups {
-            if receipts.is_empty() {
-                continue;
-            }
-            let conv_overhead =
-                serialized_change_bytes(&conversation_change(conv_template.clone())).saturating_add(64);
-            let receipt_budget = payload_budget.saturating_sub(conv_overhead).max(4096);
-            let mut cur_msgs: Vec<Value> = Vec::new();
-            let mut cur_bytes: usize = 0;
-            let mut max_idx_in_chunk: u64 = 0;
-            for r in receipts {
-                let sz = serialized_change_bytes(&r);
-                if !cur_msgs.is_empty() && cur_bytes.saturating_add(sz) > receipt_budget {
-                    let mut conv_sub = conv_template.clone();
-                    conv_sub["messageCount"] = json!(max_idx_in_chunk + 1);
-                    cur_msgs.push(conversation_change(conv_sub));
-                    chunks.push(std::mem::take(&mut cur_msgs));
-                    cur_bytes = 0;
-                }
-                if let Some(idx) = r.pointer("/value/index").and_then(Value::as_u64) {
-                    max_idx_in_chunk = max_idx_in_chunk.max(idx);
-                }
-                cur_bytes = cur_bytes.saturating_add(sz);
-                cur_msgs.push(r);
-            }
-            if !cur_msgs.is_empty() {
-                let mut conv_sub = conv_template;
-                conv_sub["messageCount"] = json!(max_idx_in_chunk + 1);
-                cur_msgs.push(conversation_change(conv_sub));
-                chunks.push(cur_msgs);
-            }
+        // Invariant 2: Each unpaired tool cancel receipt or materialized `stagedEvent` MUST share
+        // an atomic batch with its matching `conversation:<tid>.messageCount` increment (and on
+        // non-closing cancels, monotonically trimmed `stagedEvents` while preserving non-idle
+        // `lifecycle` + `activeTurnId`).
+        for grp in plan.phase2_paired_receipt_groups {
+            pack_paired_receipt_group_chunks(grp, payload_budget, &mut chunks);
         }
 
         // Phase 3: Remaining settlements (turns, calls, attempts, delegations, HITL, compact tombstones).
@@ -545,6 +677,7 @@ impl SessionState {
         let mut last_seq = self.journal.seq();
         let total_chunks = chunks.len();
         for (i, chunk) in chunks.into_iter().enumerate() {
+            let chunk = dedup_changes_keep_last(chunk);
             let is_final = i + 1 == total_chunks;
             last_seq = if is_final && plan.emit_safe_point {
                 self.commit_with_timeline_point(&chunk, plan.point_kind)?
@@ -900,6 +1033,13 @@ impl SessionCore {
 
     pub(crate) fn is_closed_or_closing(&self) -> bool {
         self.resources_closed.load(Ordering::SeqCst) || self.state.lock().unwrap().closed
+    }
+
+    pub(crate) fn is_conversation_closing(&self, cid: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_conversation_closed_or_closing(cid)
     }
 
     pub(crate) fn artifacts_dir(&self) -> &Path {

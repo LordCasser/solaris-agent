@@ -27,6 +27,7 @@ import {
   type SubtreeCloseIntentRecord,
   type TurnRecord,
 } from '../records/conversation.js';
+import { materializeTurnPartialOutput } from '../records/partialOutput.js';
 import {
   collectDelegatorTurnOpenCallRefs,
   settleClosedSubtreeDelegationsChanges,
@@ -349,41 +350,6 @@ export async function terminateConversationSubtree(
             hasBusinessSettlement = true;
           }
 
-          const settledTurnIds = new Set<string>();
-          if (conv.activeTurnId !== null) {
-            const rawTurn = branchRecords.get(`conv:${tid}:turn:${conv.activeTurnId}`);
-            if (isJsonObject(rawTurn) && rawTurn.status === 'running') {
-              const turn = rawTurn as unknown as TurnRecord;
-              phase3Changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
-              settledTurnIds.add(turn.turnId);
-              hasBusinessSettlement = true;
-            }
-          }
-          if (metaView !== undefined) {
-            for (const slot of metaView.lifecycleByKind('turn')) {
-              if (slot.meta.cid !== tid || slot.meta.status !== 'running') continue;
-              const rawTurn = branchRecords.get(slot.meta.id);
-              if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') continue;
-              const turn = rawTurn as unknown as TurnRecord;
-              if (settledTurnIds.has(turn.turnId)) continue;
-              phase3Changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
-              settledTurnIds.add(turn.turnId);
-              hasBusinessSettlement = true;
-            }
-          } else {
-            const turnPrefix = `conv:${tid}:turn:`;
-            for (const key of branchRecords.keys()) {
-              if (!key.startsWith(turnPrefix)) continue;
-              const rawTurn = branchRecords.get(key);
-              if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') continue;
-              const turn = rawTurn as unknown as TurnRecord;
-              if (settledTurnIds.has(turn.turnId)) continue;
-              phase3Changes.push(turnChange({ ...turn, status: 'cancelled', error: { code: 'cancelled' }, finishedAt: stamp }));
-              settledTurnIds.add(turn.turnId);
-              hasBusinessSettlement = true;
-            }
-          }
-
           const pairedRefs = new Set<string>();
           const callIdByRef = new Map<string, string>();
           const unpairedDecls: Array<{
@@ -599,6 +565,51 @@ export async function terminateConversationSubtree(
             hasBusinessSettlement = true;
           }
 
+          // Settle running turns AFTER `msgCursor` reaches its final post-receipt message count
+          // so `partialOutput.afterMessageIndex` matches the exact closed conversation message count.
+          const driver = ctx.drivers.get(tid);
+          const settledTurnIds = new Set<string>();
+          const settleRunningTurn = (turn: TurnRecord): void => {
+            if (settledTurnIds.has(turn.turnId)) return;
+            const draft = driver?.peekCancelledPartialOutput(turn.turnId);
+            const partialOutput = draft === undefined
+              ? undefined
+              : materializeTurnPartialOutput(draft, msgCursor);
+            phase3Changes.push(
+              turnChange({
+                ...turn,
+                status: 'cancelled',
+                error: { code: 'cancelled' },
+                ...(partialOutput === undefined ? {} : { partialOutput }),
+                finishedAt: stamp,
+              }),
+            );
+            settledTurnIds.add(turn.turnId);
+            hasBusinessSettlement = true;
+          };
+          if (conv.activeTurnId !== null) {
+            const rawTurn = branchRecords.get(`conv:${tid}:turn:${conv.activeTurnId}`);
+            if (isJsonObject(rawTurn) && rawTurn.status === 'running') {
+              settleRunningTurn(rawTurn as unknown as TurnRecord);
+            }
+          }
+          if (metaView !== undefined) {
+            for (const slot of metaView.lifecycleByKind('turn')) {
+              if (slot.meta.cid !== tid || slot.meta.status !== 'running') continue;
+              const rawTurn = branchRecords.get(slot.meta.id);
+              if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') continue;
+              settleRunningTurn(rawTurn as unknown as TurnRecord);
+            }
+          } else {
+            const turnPrefix = `conv:${tid}:turn:`;
+            for (const key of branchRecords.keys()) {
+              if (!key.startsWith(turnPrefix)) continue;
+              const rawTurn = branchRecords.get(key);
+              if (!isJsonObject(rawTurn) || rawTurn.status !== 'running') continue;
+              settleRunningTurn(rawTurn as unknown as TurnRecord);
+            }
+          }
+
           const closedConv: ConversationRecord = {
             ...initialClosedConv,
             messageCount: msgCursor,
@@ -727,6 +738,9 @@ export async function terminateConversationSubtree(
         for (const updated of updatedConvs) {
           ctx.registry.adoptConversation(updated);
           ctx.drivers.get(updated.conversationId)?.markClosedSynchronized();
+        }
+        for (const tid of settlementIds) {
+          ctx.drivers.get(tid)?.clearCancelledPartialOutput();
         }
         if (preparedHitl.cancelled.length > 0) {
           ctx.interactionChannel.adoptCancelled(preparedHitl.cancelled);

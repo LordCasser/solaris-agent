@@ -14,6 +14,7 @@ import { canPersist, clone, isJsonObject } from '../util/json.js';
 import { getBranchMetaView } from './branchMetaView.js';
 import type { Change } from './change.js';
 import type { StoredMessage, StoredToolCallEntry } from './message.js';
+import type { TurnPartialOutput } from './partialOutput.js';
 import {
   isPersistentRuntimeEventKind,
   parseStagedRuntimeEvent,
@@ -149,6 +150,7 @@ export type TurnRecord = {
   readonly outputKind?: 'reply' | 'contract';
   readonly responseRef?: string;
   readonly error?: { readonly code: string; readonly details?: Record<string, unknown> };
+  readonly partialOutput?: TurnPartialOutput;
   readonly startedAt: string;
   readonly finishedAt?: string;
 };

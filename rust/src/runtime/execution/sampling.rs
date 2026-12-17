@@ -18,6 +18,7 @@ use crate::llm::estimate::estimate_input_tokens;
 use crate::llm::transport_diagnostics::public_diagnostics;
 use crate::records::attempt::{attempt_change, request_change};
 use crate::records::conversation::{conversation_change, load_compaction_view, message_change};
+use crate::records::partial_output::PartialOutputBuffer;
 use crate::records::summary::parse_offload_stub;
 use crate::runtime::context::messages::{assemble_system_prompt, build_model_messages_for_model};
 use crate::runtime::context::request::{
@@ -99,7 +100,117 @@ pub(super) enum StepSamplingOutcome {
     },
 }
 
+struct AttemptSettlementCtx<'a> {
+    req_ref: &'a str,
+    attempt_number: u64,
+    turn_id: &'a str,
+    model_key: &'a str,
+    started_at: &'a str,
+    partial_buf: &'a Arc<Mutex<PartialOutputBuffer>>,
+}
+
 impl ConversationTurnDriver {
+    /// Centralize post-stream preemption evaluation and terminal attempt recording under
+    /// strict precedence `cancel / closing > interrupt > turnDurationMs`.
+    ///
+    /// Lock-ordering invariant: ALWAYS evaluates `self.core.is_conversation_closing(&self.cid)`
+    /// (acquiring `SessionCore.state`) strictly BEFORE reading `*self.cancel_rx.borrow()` so a
+    /// cancel armed by `abort_for_cancel()` while waiting on the lock can never fall through
+    /// into `interrupt_rx` (`abort_for_cancel()` raises `cancel_tx` before `interrupt_tx`).
+    ///
+    /// Returns `None` when not preempted while leaving `active_partial_buf` untouched so the
+    /// normal `Ok(Ok(Ok(o)))` path keeps it live across `break 'overflow_retry` until Commit 1
+    /// succeeds (protecting the 300ms forced `abort_for_cancel()` fallback).
+    fn settle_preempted_attempt(
+        &self,
+        ctx: &AttemptSettlementCtx<'_>,
+        usage: Option<&Value>,
+        final_fields: Option<&[String]>,
+        race_err: Option<&Error>,
+        get_turn_duration_ms: impl Fn() -> Option<u64>,
+    ) -> Option<Result<StepSamplingOutcome>> {
+        let is_cancel_or_closing = || {
+            let is_closing = self.core.is_conversation_closing(&self.cid);
+            *self.cancel_rx.borrow() || is_closing
+        };
+        let finish_cancel = || {
+            self.finish_active_partial_buf_for_cancel(ctx.turn_id, ctx.partial_buf);
+            self.record_attempt_terminal(
+                ctx.req_ref,
+                ctx.attempt_number,
+                ctx.turn_id,
+                ctx.model_key,
+                ctx.started_at,
+                "cancelled",
+                "cancelled",
+                None,
+                usage,
+                final_fields,
+            );
+            Some(Ok(StepSamplingOutcome::Cancelled))
+        };
+        let finish_interrupt = || {
+            self.clear_active_and_cancelled_partial_output();
+            self.record_attempt_terminal(
+                ctx.req_ref,
+                ctx.attempt_number,
+                ctx.turn_id,
+                ctx.model_key,
+                ctx.started_at,
+                "cancelled",
+                "interrupted",
+                None,
+                usage,
+                final_fields,
+            );
+            Some(Ok(StepSamplingOutcome::RetryLoop))
+        };
+
+        if is_cancel_or_closing() || race_err.is_some_and(|e| e.code == "cancelled") {
+            return finish_cancel();
+        }
+        if *self.interrupt_rx.borrow() || race_err.is_some_and(|e| e.code == "interrupted") {
+            if is_cancel_or_closing() {
+                return finish_cancel();
+            }
+            return finish_interrupt();
+        }
+        let turn_dur_expired = race_err.is_some_and(|e| e.code == "turn-duration-exceeded")
+            || self
+                .quota_tracker
+                .remaining_duration(get_turn_duration_ms())
+                .is_some_and(|d| d.is_zero());
+        if turn_dur_expired {
+            if is_cancel_or_closing() {
+                return finish_cancel();
+            }
+            if *self.interrupt_rx.borrow() {
+                if is_cancel_or_closing() {
+                    return finish_cancel();
+                }
+                return finish_interrupt();
+            }
+            self.clear_active_and_cancelled_partial_output();
+            let timeout_err = race_err.filter(|e| e.code == "turn-duration-exceeded");
+            self.record_attempt_terminal(
+                ctx.req_ref,
+                ctx.attempt_number,
+                ctx.turn_id,
+                ctx.model_key,
+                ctx.started_at,
+                "failed",
+                "turn-duration-exceeded",
+                timeout_err.and_then(|e| e.details.as_ref()),
+                usage,
+                final_fields,
+            );
+            return Some(Err(timeout_err
+                .cloned()
+                .unwrap_or_else(|| Error::new("turn-duration-exceeded", 408))));
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_sampling_step(
         self: &Arc<Self>,
@@ -110,6 +221,7 @@ impl ConversationTurnDriver {
         scheduling_enabled: bool,
         pinned_core: &Arc<HostSurfaceSnapshot>,
     ) -> Result<StepSamplingOutcome> {
+        self.clear_active_and_cancelled_partial_output();
         let active_binding = conv["activeBinding"].clone();
         let limits = self
             .core
@@ -394,8 +506,15 @@ impl ConversationTurnDriver {
             .to_owned();
 
         let mut overflow_retried = false;
-        let (outcome, succeeded_attempt_number, succeeded_started_at, req_ref, by_name, tool_fingerprints) =
-            'overflow_retry: loop {
+        let (
+            outcome,
+            succeeded_attempt_number,
+            succeeded_started_at,
+            req_ref,
+            by_name,
+            tool_fingerprints,
+            succeeded_partial_buf,
+        ) = 'overflow_retry: loop {
                 let StepPayloadBuilt {
                     payload,
                     est_tokens: _,
@@ -407,6 +526,7 @@ impl ConversationTurnDriver {
                 let req_ref = new_ref();
                 let mut attempt_number: u64 = 1;
                 loop {
+                    self.clear_active_and_cancelled_partial_output();
                     if *self.cancel_rx.borrow() {
                         return Ok(StepSamplingOutcome::Cancelled);
                     }
@@ -519,6 +639,11 @@ impl ConversationTurnDriver {
 
                     let partial_usage = Arc::new(Mutex::new(PartialUsage::default()));
                     let partial_usage_cb = Arc::clone(&partial_usage);
+                    let partial_buf = Arc::new(Mutex::new(PartialOutputBuffer::new(
+                        req_ref.clone(),
+                        attempt_number,
+                    )));
+                    let partial_buf_cb = Arc::clone(&partial_buf);
                     let had_delta_flag = Arc::new(AtomicBool::new(false));
                     let had_delta_cb = Arc::clone(&had_delta_flag);
                     let sess_delta = Arc::clone(&self.core);
@@ -532,7 +657,7 @@ impl ConversationTurnDriver {
                     let secret_clone = secret.clone();
                     let idle_ms = live_limits.stream_idle_timeout_ms;
 
-                    let model_task = tokio::spawn(async move {
+                    let mut model_task = tokio::spawn(async move {
                         let delta_tracker = Mutex::new(DeltaTracker::default());
                         let on_event = move |ev: &Value| {
                             match ev["type"].as_str() {
@@ -558,6 +683,10 @@ impl ConversationTurnDriver {
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .next_delta(kind, explicit_idx);
+                                    partial_buf_cb
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push(kind, block_idx, text);
                                     had_delta_cb.store(true, Ordering::SeqCst);
                                     if sess_delta.has_watch_subscribers_for("delta") {
                                         sess_delta.emit_watch(json!({
@@ -590,6 +719,8 @@ impl ConversationTurnDriver {
                     let abort_handle = model_task.abort_handle();
                     {
                         let mut g = self.state.lock().unwrap();
+                        g.active_partial_buf =
+                            Some((turn_id.to_owned(), Arc::clone(&partial_buf)));
                         if *self.interrupt_rx.borrow()
                             || !g.interrupt_queue.is_empty()
                             || *self.cancel_rx.borrow()
@@ -606,7 +737,7 @@ impl ConversationTurnDriver {
                     let raced = self
                         .quota_tracker
                         .race_with_turn_duration(
-                            model_task,
+                            &mut model_task,
                             move || {
                                 sess_dur
                                     .with_state(|st| {
@@ -628,61 +759,32 @@ impl ConversationTurnDriver {
                     self.state.lock().unwrap().active_model_abort = None;
                     if raced.is_err() {
                         abort_handle.abort();
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(50), &mut model_task).await;
                     }
 
+                    let att_ctx = AttemptSettlementCtx {
+                        req_ref: &req_ref,
+                        attempt_number,
+                        turn_id,
+                        model_key: &model_key,
+                        started_at: &started_at,
+                        partial_buf: &partial_buf,
+                    };
                     match raced {
                         Ok(Ok(Ok(o))) => {
-                            // Enforce strict preemption precedence `cancel > interrupt > turnDurationMs`
-                            // while ALWAYS preserving confirmed usage/finalFields on the attempt record.
-                            if *self.cancel_rx.borrow() {
-                                self.record_attempt_terminal(
-                                    &req_ref,
-                                    attempt_number,
-                                    turn_id,
-                                    &model_key,
-                                    &started_at,
-                                    "cancelled",
-                                    "cancelled",
-                                    None,
-                                    Some(&o.usage),
-                                    Some(&o.final_fields),
-                                );
-                                return Ok(StepSamplingOutcome::Cancelled);
+                            if let Some(res) = self.settle_preempted_attempt(
+                                &att_ctx,
+                                Some(&o.usage),
+                                Some(&o.final_fields),
+                                None,
+                                &get_turn_duration_ms,
+                            ) {
+                                return res;
                             }
-                            if *self.interrupt_rx.borrow() {
-                                self.record_attempt_terminal(
-                                    &req_ref,
-                                    attempt_number,
-                                    turn_id,
-                                    &model_key,
-                                    &started_at,
-                                    "cancelled",
-                                    "interrupted",
-                                    None,
-                                    Some(&o.usage),
-                                    Some(&o.final_fields),
-                                );
-                                return Ok(StepSamplingOutcome::RetryLoop);
-                            }
-                            if self
-                                .quota_tracker
-                                .remaining_duration(get_turn_duration_ms())
-                                .is_some_and(|d| d.is_zero())
-                            {
-                                self.record_attempt_terminal(
-                                    &req_ref,
-                                    attempt_number,
-                                    turn_id,
-                                    &model_key,
-                                    &started_at,
-                                    "failed",
-                                    "turn-duration-exceeded",
-                                    None,
-                                    Some(&o.usage),
-                                    Some(&o.final_fields),
-                                );
-                                return Err(Error::new("turn-duration-exceeded", 408));
-                            }
+                            // Keep `active_partial_buf` live until Commit 1 succeeds so even a
+                            // 300ms forced `abort_for_cancel` timeout while parked on `core.state`
+                            // preserves the bounded draft via `abort_for_cancel`'s fallback.
                             break 'overflow_retry (
                                 o,
                                 attempt_number,
@@ -690,6 +792,7 @@ impl ConversationTurnDriver {
                                 req_ref,
                                 by_name,
                                 tool_fingerprints,
+                                partial_buf,
                             );
                         }
                         Ok(Ok(Err(model_err))) => {
@@ -699,55 +802,18 @@ impl ConversationTurnDriver {
                                 .snapshot();
                             // Preemption precedence BEFORE retry classification:
                             // `cancel > interrupt > turnDurationMs > stream-idle-timeout`.
-                            if *self.cancel_rx.borrow() {
-                                self.record_attempt_terminal(
-                                    &req_ref,
-                                    attempt_number,
-                                    turn_id,
-                                    &model_key,
-                                    &started_at,
-                                    "cancelled",
-                                    "cancelled",
-                                    None,
-                                    p_usage.as_ref(),
-                                    Some(&p_ff),
-                                );
-                                return Ok(StepSamplingOutcome::Cancelled);
+                            if let Some(res) = self.settle_preempted_attempt(
+                                &att_ctx,
+                                p_usage.as_ref(),
+                                Some(&p_ff),
+                                None,
+                                &get_turn_duration_ms,
+                            ) {
+                                return res;
                             }
-                            if *self.interrupt_rx.borrow() {
-                                self.record_attempt_terminal(
-                                    &req_ref,
-                                    attempt_number,
-                                    turn_id,
-                                    &model_key,
-                                    &started_at,
-                                    "cancelled",
-                                    "interrupted",
-                                    None,
-                                    p_usage.as_ref(),
-                                    Some(&p_ff),
-                                );
-                                return Ok(StepSamplingOutcome::RetryLoop);
-                            }
-                            if self
-                                .quota_tracker
-                                .remaining_duration(get_turn_duration_ms())
-                                .is_some_and(|d| d.is_zero())
-                            {
-                                self.record_attempt_terminal(
-                                    &req_ref,
-                                    attempt_number,
-                                    turn_id,
-                                    &model_key,
-                                    &started_at,
-                                    "failed",
-                                    "turn-duration-exceeded",
-                                    None,
-                                    p_usage.as_ref(),
-                                    Some(&p_ff),
-                                );
-                                return Err(Error::new("turn-duration-exceeded", 408));
-                            }
+                            // Attempt failed cleanly (or timed out): discard draft immediately
+                            // so retries and backoff cancellation never leak stale deltas.
+                            self.clear_active_and_cancelled_partial_output();
 
                             let sanitized_details = if model_err.is_model_error {
                                 public_diagnostics(&model_err.code, model_err.details.as_ref())
@@ -1025,12 +1091,16 @@ impl ConversationTurnDriver {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .snapshot();
-                            let err_code =
-                                if *self.interrupt_rx.borrow() && !*self.cancel_rx.borrow() {
-                                    "interrupted"
-                                } else {
-                                    "cancelled"
-                                };
+                            if let Some(res) = self.settle_preempted_attempt(
+                                &att_ctx,
+                                p_usage.as_ref(),
+                                Some(&p_ff),
+                                None,
+                                &get_turn_duration_ms,
+                            ) {
+                                return res;
+                            }
+                            self.clear_active_and_cancelled_partial_output();
                             self.record_attempt_terminal(
                                 &req_ref,
                                 attempt_number,
@@ -1038,17 +1108,11 @@ impl ConversationTurnDriver {
                                 &model_key,
                                 &started_at,
                                 "cancelled",
-                                err_code,
+                                "cancelled",
                                 None,
                                 p_usage.as_ref(),
                                 Some(&p_ff),
                             );
-                            if *self.cancel_rx.borrow() {
-                                return Ok(StepSamplingOutcome::Cancelled);
-                            }
-                            if *self.interrupt_rx.borrow() {
-                                return Ok(StepSamplingOutcome::RetryLoop);
-                            }
                             return Err(Error::new("cancelled", 499));
                         }
                         Err(quota_or_cancel_err) => {
@@ -1056,38 +1120,28 @@ impl ConversationTurnDriver {
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .snapshot();
-                            let is_cancel = *self.cancel_rx.borrow()
-                                || quota_or_cancel_err.code == "cancelled";
-                            let is_int =
-                                !is_cancel && quota_or_cancel_err.code == "interrupted";
-                            let status = if is_cancel || is_int {
-                                "cancelled"
-                            } else {
-                                "failed"
-                            };
-                            let err_code = if is_cancel {
-                                "cancelled"
-                            } else {
-                                &quota_or_cancel_err.code
-                            };
+                            if let Some(res) = self.settle_preempted_attempt(
+                                &att_ctx,
+                                p_usage.as_ref(),
+                                Some(&p_ff),
+                                Some(&quota_or_cancel_err),
+                                &get_turn_duration_ms,
+                            ) {
+                                return res;
+                            }
+                            self.clear_active_and_cancelled_partial_output();
                             self.record_attempt_terminal(
                                 &req_ref,
                                 attempt_number,
                                 turn_id,
                                 &model_key,
                                 &started_at,
-                                status,
-                                err_code,
+                                "failed",
+                                &quota_or_cancel_err.code,
                                 quota_or_cancel_err.details.as_ref(),
                                 p_usage.as_ref(),
                                 Some(&p_ff),
                             );
-                            if is_cancel {
-                                return Ok(StepSamplingOutcome::Cancelled);
-                            }
-                            if is_int {
-                                return Ok(StepSamplingOutcome::RetryLoop);
-                            }
                             return Err(quota_or_cancel_err);
                         }
                     }
@@ -1171,6 +1225,7 @@ impl ConversationTurnDriver {
                     ])?;
                     Ok(())
                 })?;
+                self.clear_active_and_cancelled_partial_output();
                 return Err(limit_err);
             }
             self.quota_tracker.add_tool_calls(batch_entries.len() as u64);
@@ -1181,7 +1236,9 @@ impl ConversationTurnDriver {
             let Some(live_conv) = st.get_conversation(&self.cid) else {
                 return Ok(false);
             };
-            if st.is_conv_record_closed_or_closing(&self.cid, &live_conv) {
+            if st.is_conv_record_closed_or_closing(&self.cid, &live_conv)
+                || *self.cancel_rx.borrow()
+            {
                 return Ok(false);
             }
             let stamp = now();
@@ -1357,8 +1414,27 @@ impl ConversationTurnDriver {
             Ok(true)
         })?;
         if !committed_step {
+            let is_closing = self.core.is_conversation_closing(&self.cid);
+            if *self.cancel_rx.borrow() || is_closing {
+                self.finish_active_partial_buf_for_cancel(turn_id, &succeeded_partial_buf);
+                self.record_attempt_terminal(
+                    &req_ref,
+                    succeeded_attempt_number,
+                    turn_id,
+                    &model_key,
+                    &succeeded_started_at,
+                    "cancelled",
+                    "cancelled",
+                    None,
+                    Some(&outcome.usage),
+                    Some(&outcome.final_fields),
+                );
+            } else {
+                self.clear_active_and_cancelled_partial_output();
+            }
             return Ok(StepSamplingOutcome::Cancelled);
         }
+        self.clear_active_and_cancelled_partial_output();
 
         if !batch_entries.is_empty() {
             Ok(StepSamplingOutcome::ToolBatch {

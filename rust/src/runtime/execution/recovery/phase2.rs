@@ -25,7 +25,7 @@ use crate::runtime::collaboration::settlement::{
     settle_delegations_for_target_turn_locked, settle_delegations_on_pause_locked,
 };
 use crate::runtime::execution::turn_driver::{ExecutionHost, RecoveredPendingCall};
-use crate::runtime::host::{BoundedSettlementPlan, SessionCore, SessionState};
+use crate::runtime::host::{BoundedSettlementPlan, PairedReceiptGroup, SessionCore, SessionState};
 use crate::runtime::tools::records::error_content;
 use crate::util::ids::new_ref;
 
@@ -66,7 +66,7 @@ pub(super) fn run_recovery_phase2_locked(
     let mut ephemeral_closed_cids: HashSet<String> = HashSet::new();
     let mut drifted_paused_cids: HashSet<String> = HashSet::new();
     let mut resumed_turns: HashSet<(String, String)> = HashSet::new();
-    let mut paired_receipt_groups: Vec<(Vec<Value>, Value)> = Vec::new();
+    let mut paired_receipt_groups: Vec<PairedReceiptGroup> = Vec::new();
 
     for (key, val) in records_snap {
         if !key.starts_with(CONVERSATION_PREFIX) || !val.is_object() {
@@ -903,7 +903,7 @@ pub(super) fn run_recovery_phase2_locked(
                     }
                     phase1_seals.push(conversation_change(seal));
                 }
-                paired_receipt_groups.push((msgs, conv_val));
+                paired_receipt_groups.push(PairedReceiptGroup::new(msgs, conv_val));
             } else {
                 other_changes.extend(msgs);
             }

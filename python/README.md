@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`solaris-agent` (import name `solaris_agent`, `1.4.0`) is the native Python asynchronous in-process SDK for the **Solaris Agent** runtime substrate. It targets **Python `>= 3.12`** with **`dependencies = []`** (standard library only in the core package).
+`solaris-agent` (import name `solaris_agent`, `1.5.0`) is the native Python asynchronous in-process SDK for the **Solaris Agent** runtime substrate. It targets **Python `>= 3.12`** with **`dependencies = []`** (standard library only in the core package).
 
 Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through the `solaris_agent` package root, then assemble any agent pattern (single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows) without embedding a web framework or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual (v1.0.0)](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [python/openspec/](openspec/README.md) for Python-specific implementation rules.
 
@@ -119,7 +119,7 @@ asyncio.run(main())
 | --- | --- | --- |
 | **Server & Protocol** | `create_agent_server`, `AgentServer`, `StorageOptions`, `WatchServerOptions`, `DefaultProtocol`, `ProxyConfig`, `SpawnResolution`, `INHERIT_METADATA`, `DEFAULT_BINDING_FALLBACK`, `BindingFallback*`, `DEFAULT_MODEL_ERROR_POLICY`, `DefaultModelErrorDecision`, `ModelErrorDecision`, `ModelErrorSnapshot`, `ModelErrorContext`, `ModelErrorPolicy*`, `ModelProtocol`, `__version__` | Validates/freezes config (including bounded `watch` defaults and synchronous `model_error_policy`), manages dual-scope OS exclusive locks (`.lock`); provides `model_defaults()`, isolated read-only catalog properties, `update_surface`, `list_tools`/`list_skills`, non-blocking `create_session`/`open_session`/`fork_session`/`delete_session`, `list_session_summaries`, and lock-free `inspect_session`. |
 | **Agent Skills** | `SkillLoader`, `create_skill_loader`, `SkillLoaderOptions`, `SkillLoaderWatchOptions`, `SkillSurfaceSink`, `discover_skills`, `parse_skill_dir`, `parse_skill_markdown`, `is_valid_skill_id`, `is_valid_skill_pattern`, `match_skill_pattern` | In-memory `SkillLoader` with zero-dependency debounced watching and singleflight reload, plus standard-library `agentskills.io` parsers. |
-| **Declarations & Constants** | `define_profile`, `define_tool`, `define_mcp_tools`, `McpToolSource`, `resolve_effective_provider`, `resolve_single_tool_output_limit`, `resolve_tool_output_limit`, `REASONING_EFFORTS`, `RESERVED_TOOL_NAMES`, `LAYER7_NOTICE_NAMES`, `RUNTIME_EVENT_KINDS`, `PERSISTENT_RUNTIME_EVENT_KINDS`, `TRANSIENT_RUNTIME_EVENT_KINDS`, `SESSION_SCHEMA_VERSION`, `intersect_group_patterns` | Declares `ProfileDefinition` (including `maxOpenChildren` / `max_open_children`), domain tools, dynamic tool groups, and optional stdio MCP sources. |
+| **Declarations & Constants** | `define_profile`, `define_tool`, `define_mcp_tools`, `McpToolSource`, `resolve_effective_provider`, `resolve_single_tool_output_limit`, `resolve_tool_output_limit`, `REASONING_EFFORTS`, `RESERVED_TOOL_NAMES`, `LAYER7_NOTICE_NAMES`, `RUNTIME_EVENT_KINDS`, `PERSISTENT_RUNTIME_EVENT_KINDS`, `TRANSIENT_RUNTIME_EVENT_KINDS`, `SESSION_SCHEMA_VERSION`, `MAX_PARTIAL_OUTPUT_TEXT_BYTES`, `MAX_PARTIAL_OUTPUT_REASONING_BYTES`, `MAX_PARTIAL_OUTPUT_BLOCKS`, `intersect_group_patterns` | Declares `ProfileDefinition` (including `maxOpenChildren` / `max_open_children`), domain tools, dynamic tool groups, cancelled-turn bounded `partialOutput` constants (`64 KiB` text / `32 KiB` reasoning / `64` blocks), and optional stdio MCP sources. |
 | **Session & Observation** | `Session`, `SessionInspector`, `ConversationHandle`, `ConversationRegistry`, `InteractionChannel`, `SidebandCommit`, `WatchStream`, `WatchOptions`, `WATCH_EVENT_TYPES`, `DEFAULT_WATCH_QUEUE_*` / `MIN_WATCH_QUEUE_*` / `MAX_CONFIGURED_WATCH_QUEUE_*` | Multi-conversation control (5 verbs + `terminate` + `configure` + `post_to_inbox` + `resume`/`resume_all` + `when_idle`), sideband/compaction, durable HITL queue, filtered & coalescing bounded `WatchStream` (`Session.watch` / `ConversationHandle.watch`), and read-only trajectory APIs (`branches`, `turns`, `messages_page`, `message_summaries`, `tool_facts`, `tool_facts_by_refs`, `artifact_source`, `read_artifact`). |
 | **Errors & Clock** | `ServiceError`, `ModelError`, `UpstreamRawError`, `SystemClock`, `clock`, `use_clock` | Structured error contract (including bounded read-only `UpstreamRawError` on `ModelError.raw`) and injectable deterministic UTC clock. |
 
@@ -127,7 +127,7 @@ asyncio.run(main())
 
 ## Six-Layer Acyclic Source Architecture
 
-Source code lives under [src/solaris_agent/](src/solaris_agent/README.md) in a strict 6-layer DAG enforced by automated AST static guards (`136` modules, `0` upward imports, `0` SCCs, `0` disk/network/subprocess I/O in L1):
+Source code lives under [src/solaris_agent/](src/solaris_agent/README.md) in a strict 6-layer DAG enforced by automated AST static guards (`137` modules, `0` upward imports, `0` SCCs, `0` disk/network/subprocess I/O in L1):
 
 | Layer | Modules | Responsibilities |
 | --- | --- | --- |
@@ -148,5 +148,5 @@ Supporting directories:
 
 ## Versioning & License
 
-- **Version**: `1.1.0` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **Version**: `1.5.0` (SemVer `1.x` compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
 - **License**: Apache License 2.0. See [LICENSE](LICENSE).

@@ -28,6 +28,7 @@ import {
   isOpenDelegationStatus,
   loadDelegationsForTurn,
 } from '../../records/delegation.js';
+import { materializeTurnPartialOutput } from '../../records/partialOutput.js';
 import {
   buildCompletionSettleFeedbackEvent,
   buildStrictModeNudgeEvent,
@@ -59,31 +60,55 @@ const STRICT_REMINDER =
 
 function commitTerminalWithOptionalChunking(
   ctx: DriverExecutionContext,
-  primaryGroup: readonly Change[],
-  tailChanges: readonly Change[],
-  finalExtraChanges: readonly Change[],
-  safePointOnFinal: boolean,
+  plan: {
+    readonly singleBatchChanges: readonly Change[];
+    readonly chunkedPrimaryGroups: readonly (readonly Change[])[];
+    readonly chunkedTailChanges: readonly Change[];
+    readonly finalExtraChanges: readonly Change[];
+    readonly safePointOnFinal: boolean;
+  },
 ): void {
-  const combined = [...primaryGroup, ...tailChanges, ...finalExtraChanges];
-  if (estimateChangesBytes(combined) <= CLOSE_CHUNK_BUDGET_BYTES) {
-    ctx.host.commitChanges(combined, safePointOnFinal ? { safePoint: true } : undefined);
+  if (estimateChangesBytes(plan.singleBatchChanges) <= CLOSE_CHUNK_BUDGET_BYTES) {
+    ctx.host.commitChanges(
+      plan.singleBatchChanges,
+      plan.safePointOnFinal ? { safePoint: true } : undefined,
+    );
     return;
   }
   const chunks: Change[][] = [
-    ...packChangeGroupsIntoChunks([primaryGroup]),
-    ...packChangeGroupsIntoChunks(tailChanges.map(ch => [ch])),
+    ...packChangeGroupsIntoChunks(plan.chunkedPrimaryGroups),
+    ...packChangeGroupsIntoChunks(plan.chunkedTailChanges.map(ch => [ch])),
   ];
-  if (finalExtraChanges.length > 0) {
+  if (plan.finalExtraChanges.length > 0) {
     const last = chunks[chunks.length - 1];
-    if (last !== undefined && estimateChangesBytes([...last, ...finalExtraChanges]) <= CLOSE_CHUNK_BUDGET_BYTES) {
-      chunks[chunks.length - 1] = [...last, ...finalExtraChanges];
+    const finalIds = new Set(plan.finalExtraChanges.map(ch => ch.id));
+    if (
+      last !== undefined
+      && !last.some(ch => finalIds.has(ch.id))
+      && estimateChangesBytes([...last, ...plan.finalExtraChanges]) <= CLOSE_CHUNK_BUDGET_BYTES
+    ) {
+      chunks[chunks.length - 1] = [...last, ...plan.finalExtraChanges];
     } else {
-      chunks.push([...finalExtraChanges]);
+      chunks.push(...packChangeGroupsIntoChunks([plan.finalExtraChanges]));
     }
   }
-  for (let i = 0; i < chunks.length; i += 1) {
-    const isFinal = i === chunks.length - 1;
-    ctx.host.commitChanges(chunks[i]!, isFinal && safePointOnFinal ? { safePoint: true } : undefined);
+  const committed: Change[] = [];
+  try {
+    for (let i = 0; i < chunks.length; i += 1) {
+      const isFinal = i === chunks.length - 1;
+      const chunk = chunks[i]!;
+      ctx.host.commitChanges(chunk, isFinal && plan.safePointOnFinal ? { safePoint: true } : undefined);
+      committed.push(...chunk);
+    }
+  } catch (error) {
+    for (const ch of committed) {
+      if (ch.id === 'session:meta') {
+        ctx.host.adoptMeta(ch.value as SessionMetaRecord);
+      } else if (ch.id === `conversation:${ctx.host.conversationId}`) {
+        ctx.host.adoptConversation(ch.value as ConversationRecord);
+      }
+    }
+    throw error;
   }
 }
 
@@ -698,7 +723,13 @@ export async function executeCompletionGate(
     };
     changes.push(conversationChange(nextConv));
 
-    commitTerminalWithOptionalChunking(ctx, changes, tailChanges, [], true);
+    commitTerminalWithOptionalChunking(ctx, {
+      singleBatchChanges: [...changes, ...tailChanges],
+      chunkedPrimaryGroups: [changes],
+      chunkedTailChanges: tailChanges,
+      finalExtraChanges: [],
+      safePointOnFinal: true,
+    });
     ctx.host.waitGraph.removeDelegationEdges([...settledRefs, ...ownedOpenRefs]);
     if (nextMeta !== null) ctx.host.adoptMeta(nextMeta);
     ctx.host.adoptConversation(nextConv);
@@ -706,6 +737,7 @@ export async function executeCompletionGate(
       ctx.host.waitGraph.notify(delegatorId);
     }
     ctx.activeTurnId = null;
+    ctx.clearCancelledPartialOutput();
     ctx.phaseValue = isEphemeral ? 'Closed' : 'Idle';
     if (!isEphemeral) {
       ctx.quotaTracker.reset();
@@ -731,6 +763,9 @@ export async function finalizeCancelledTurn(
       || !isJsonObject(existingTurn)
       || existingTurn.status !== 'running'
     ) {
+      if (!ctx.host.isClosing(cid)) {
+        ctx.clearCancelledPartialOutput();
+      }
       return;
     }
     const stamp = now();
@@ -738,20 +773,20 @@ export async function finalizeCancelledTurn(
     const shouldClose =
       conv.retention === 'ephemeral'
       && cid !== ctx.host.getSessionMeta().rootConversationId;
-    const extraChanges: Change[] = [];
-    let msgCount = conv.messageCount;
-    if (!shouldClose && conv.stagedEvents.length > 0) {
-      const materialized = materializeRuntimeEvents({
-        events: conv.stagedEvents,
-        startIndex: msgCount,
-        turnId,
-        requestId,
-      });
-      for (const msg of materialized) {
-        extraChanges.push(messageChange(cid, msg));
-      }
-      msgCount += materialized.length;
-    }
+    const materialized = !shouldClose && conv.stagedEvents.length > 0
+      ? materializeRuntimeEvents({
+          events: conv.stagedEvents,
+          startIndex: conv.messageCount,
+          turnId,
+          requestId,
+        })
+      : [];
+    const msgCount = conv.messageCount + materialized.length;
+
+    const partialDraft = ctx.peekCancelledPartialOutput(turnId);
+    const partialOutput = partialDraft === undefined
+      ? undefined
+      : materializeTurnPartialOutput(partialDraft, msgCount);
 
     const nextConv: ConversationRecord = {
       ...conv,
@@ -770,6 +805,7 @@ export async function finalizeCancelledTurn(
       branchId: conv.activeBranchId,
       status: 'cancelled',
       error: { code: 'cancelled' },
+      ...(partialOutput === undefined ? {} : { partialOutput }),
       startedAt,
       finishedAt: stamp,
     };
@@ -812,9 +848,6 @@ export async function finalizeCancelledTurn(
       ctx.steerQueue.length = 0;
       ctx.pendingInterrupt = null;
       nextMeta = maybeResetForegroundOnClose(ctx.host.getSessionMeta(), new Set([cid]));
-      if (nextMeta !== null) {
-        closeExtra.push(sessionMetaChange(nextMeta));
-      }
     } else if (reclaimed.reclaimed.length > 0) {
       const reclaimedDels = settleReclaimedDelegationDirectivesChanges(
         ctx.host.records,
@@ -829,19 +862,51 @@ export async function finalizeCancelledTurn(
 
     const ownedOpenRefs = collectDelegatorTurnOpenCallRefs(ctx.host.records, cid, turnId);
     const extra = ctx.pendingCancel?.buildExtraChanges?.(nextConv) ?? [];
-    const primaryChanges: Change[] = [
-      ...extraChanges,
-      ...(nextMeta === null ? [] : [sessionMetaChange(nextMeta)]),
-      turnChange(turnRecord),
-      conversationChange(nextConv),
-    ];
-    const tailChanges: Change[] = [
+    const otherTailChanges: Change[] = [
       ...preparedInteractions.changes,
       ...reclaimed.changes,
       ...delegationChanges,
-      ...closeExtra.filter(ch => ch.id !== 'session:meta'),
+      ...closeExtra,
     ];
-    commitTerminalWithOptionalChunking(ctx, primaryChanges, tailChanges, extra, false);
+    const singleBatchChanges: Change[] = [
+      ...materialized.map(msg => messageChange(cid, msg)),
+      ...(nextMeta === null ? [] : [sessionMetaChange(nextMeta)]),
+      turnChange(turnRecord),
+      conversationChange(nextConv),
+      ...otherTailChanges,
+      ...extra,
+    ];
+    const chunkedPrimaryGroups: Change[][] = [];
+    if (shouldClose) {
+      chunkedPrimaryGroups.push([
+        conversationChange({ ...nextConv, messageCount: conv.messageCount }),
+        ...(nextMeta === null ? [] : [sessionMetaChange(nextMeta)]),
+      ]);
+    } else {
+      for (let i = 0; i < materialized.length; i += 1) {
+        chunkedPrimaryGroups.push([
+          messageChange(cid, materialized[i]!),
+          conversationChange({
+            ...conv,
+            lifecycle: conv.lifecycle,
+            activeTurnId: turnId,
+            messageCount: conv.messageCount + i + 1,
+            stagedEvents: conv.stagedEvents.slice(i + 1),
+          }),
+        ]);
+      }
+    }
+    const chunkedTailChanges: Change[] = [
+      turnChange(turnRecord),
+      ...otherTailChanges,
+    ];
+    commitTerminalWithOptionalChunking(ctx, {
+      singleBatchChanges,
+      chunkedPrimaryGroups,
+      chunkedTailChanges,
+      finalExtraChanges: shouldClose ? extra : [conversationChange(nextConv), ...extra],
+      safePointOnFinal: false,
+    });
     ctx.host.waitGraph.removeDelegationEdges([...settledRefs, ...ownedOpenRefs]);
     if (ctx.pendingCancel !== null) {
       ctx.pendingCancel.extraCommitted = true;
@@ -856,6 +921,7 @@ export async function finalizeCancelledTurn(
       ctx.host.waitGraph.notify(delegatorId);
     }
     ctx.activeTurnId = null;
+    ctx.clearCancelledPartialOutput();
     ctx.phaseValue = shouldClose ? 'Closed' : 'Idle';
     if (!shouldClose) ctx.quotaTracker.reset();
   });
@@ -889,6 +955,9 @@ export async function finalizeFailedTurn(
       || !isJsonObject(existingTurn)
       || existingTurn.status !== 'running'
     ) {
+      if (!ctx.host.isClosing(cid)) {
+        ctx.clearCancelledPartialOutput();
+      }
       return;
     }
     const stamp = now();
@@ -970,7 +1039,13 @@ export async function finalizeFailedTurn(
       finishedAt: stamp,
     };
     primaryChanges.push(turnChange(turnRecord), conversationChange(nextConv));
-    commitTerminalWithOptionalChunking(ctx, primaryChanges, tailChanges, [], false);
+    commitTerminalWithOptionalChunking(ctx, {
+      singleBatchChanges: [...primaryChanges, ...tailChanges],
+      chunkedPrimaryGroups: [primaryChanges],
+      chunkedTailChanges: tailChanges,
+      finalExtraChanges: [],
+      safePointOnFinal: false,
+    });
     ctx.host.waitGraph.removeDelegationEdges([...settledRefs, ...ownedOpenRefs]);
     if (nextMeta !== null) ctx.host.adoptMeta(nextMeta);
     ctx.host.adoptConversation(nextConv);
@@ -978,6 +1053,7 @@ export async function finalizeFailedTurn(
       ctx.host.waitGraph.notify(delegatorId);
     }
     ctx.activeTurnId = null;
+    ctx.clearCancelledPartialOutput();
     ctx.phaseValue = shouldClose ? 'Closed' : 'Idle';
     if (!shouldClose) ctx.quotaTracker.reset();
   });

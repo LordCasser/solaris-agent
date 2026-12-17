@@ -2,6 +2,18 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.zh-CN.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 1.5.0 — 已取消活跃流式轮次的受限展示级部分输出持久化回放（2026-12-17）
+
+本版本为 `1.x` 主版本下的完全后向兼容次版本（零破坏性变更，沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，既有 `1.0.0`–`1.4.0` 会话数据卷零迁移直接兼容），将根规格基线与 TypeScript、Python、Rust、Go（含 `go/mcp`）四语言包同步对齐正式发布至 **`1.5.0`**（对齐标签 `v1.5.0`、`go/v1.5.0`、`go/mcp/v1.5.0`；兼容升级 2 项共同 Schema：**`async-execution-engine@1.2.0`**、**`session-service@1.4.0`**，其余 10 项共同 Schema 维持不变）：
+
+- **ADDED · 有界展示专用 `TurnRecord.partialOutput`（`async-execution-engine@1.2.0`、`session-service@1.4.0`）**：
+  - 当活跃 `Conversation` 的主轮次在 `Sampling` 相位已流式产出至少 1 字节非空可见 `text` 或 `reasoning` 增量，随后被宿主显式 `directive("cancel")` / `cancelConversation()` 或 `conversations.terminate()` / `conversation_terminate` 中止结算为 `status: "cancelled"` 时，四语言运行时在同一取消结算事务中将当前被取消尝试的受限草稿持久化至 `conv:<cid>:turn:<turnId>.partialOutput`：`{ text, blocks, requestRef, attempt, afterMessageIndex, truncated }`。
+  - **严格隔离模型上下文、压缩视图与轻量观察流**：`partialOutput` 绝不写入 `conv:<cid>:msg:*`，绝不投影进后续轮次的 `llm/projection`、`estimateInputTokens`、`CompactionView`、`ContextUnit`、`recall_context` 或 `delegation_settled`；`WatchEvent(turn_cancelled)` 保持轻量，不重复夹带大段正文。
+  - **独立双配额、规范去元与防 `413` 保证**：四语言在 L1 新增零 I/O 纯模块与公开常量（`MAX_PARTIAL_OUTPUT_TEXT_BYTES = 65_536`、`MAX_PARTIAL_OUTPUT_REASONING_BYTES = 32_768`、`MAX_PARTIAL_OUTPUT_BLOCKS = 64`；TS/Rust/Go 同步导出 `PartialOutputBlock` 与 `TurnPartialOutput`），在流式接收阶段即按 `serializedInnerJsonBytes` 对 `text` 与 `reasoning` 分别独立限额（长思考超限绝不挤占正文，单次取消提交最坏体积远低于日志 `512 KiB` 上限，绝不触发 `413 record-too-large`），严格保持按类型前缀单调、UTF-8 码点边界与孤立 UTF-16 代理安全净化，仅保留纯文本 `{ type: "text" | "reasoning", text }` 并彻底剥离 `signature`/`redactedData`/`encryptedContent` 等线层元字段及未闭合工具调用片段。
+  - **精确尝试归属、多步定位与全量排除规则**：每个尝试独立缓冲，`attempt:k` 失败触发 `attempt_retry(hadDelta: true)` 时立即丢弃旧尝试草稿（退避期或 `attempt:(k+1)` 首字前取消零残留）；`interrupt`（含 `interrupt([]) -> Paused -> cancel` 与 `interrupt([message])`）、纯 `tool_call` 参数流、零增量取消、`BlockingCompact`/`sideband`/`probe`/`recall` 旁路与进程崩溃 `recover()` 均严格省略 `partialOutput`；多步工具循环 Step 2 取消时完整保留 Step 1 消息与工具事实，`afterMessageIndex` 在未配对工具回执与 `stagedEvents` 物化后精确锚定对话末条物理 `StoredMessage.index`（消息数为 `0` 时显式序列化 `null`），供 `messagesPage` + `turns()` 原位 O(1) 回放。
+  - **全只读面与分支/分叉一致性**：暖态 `Session.turns()` / `ConversationHandle.turns()`、冷重开 `openSession().turns()` 与无锁 `SessionInspector.turns()`（含显式 `branchId`）均以深拷贝隔离返回一致的 `partialOutput`；`forkSession()` 无损内联继承，`rewind()` 新分支自动排除取消轮次、旧冻结分支仍可只读回看。
+  - 经独立 `software-architect` 多轮零预设跨语言对抗审查与复审（覆盖 Commit-1 取消/终止竞态、Rust `SessionCore.state` 锁前读 `cancel_rx` 倒置、Go `Session.Close()`/`Server.Close()` 流式期间零 `partialOutput` 落盘、TS/Python/Rust/Go 统一 `> 512 KiB` 分块取消 `stagedEvents` 单调前缀裁剪与 `turn:cancelled` + 委派严格先于 `conversation:idle` 落盘的崩溃恢复不变量、流尾与 Commit-1 `terminate()` 确认 `usage` 保真、以及 Go 停机结算去重与 Rust/Python 抢占辅助收口）全部清零获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，归档 [2026-12-17-clarify-cancelled-turn-partial-output-replay](openspec/changes/archive/2026-12-17-clarify-cancelled-turn-partial-output-replay/proposal.md)。
+
 ## 1.4.0 — 统一模型错误处理能力：SSE 协议错误默认识别、上游原始错误直传与可覆盖运行期策略（2026-12-15）
 
 本版本将根规格基线与 TypeScript、Python、Rust、Go（含 `go/mcp`）四语言包同步对齐至 **`1.4.0`**（拟定对齐标签 `v1.4.0`、`go/v1.4.0`、`go/mcp/v1.4.0`；升级 3 项共同 Schema：**`model-catalog@1.2.0`**、**`async-execution-engine@1.1.0`**、**`session-service@1.3.0`**，其余 9 项共同 Schema 维持不变；沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，现有 `1.0.0`–`1.3.0` 会话数据卷零迁移兼容）：

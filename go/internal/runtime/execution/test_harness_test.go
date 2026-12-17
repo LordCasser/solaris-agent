@@ -369,6 +369,17 @@ func (h *testExecutionHost) BuildCollaborationHost() *collaboration.Collaboratio
 				drv.ClearSteerQueueLocked()
 			}
 		},
+		TakeCancelledPartialOutputLocked: func(cid, turnID string) *records.TurnPartialOutputDraft {
+			if drv := h.DriverIfExists(cid); drv != nil {
+				return drv.TakeCancelledPartialOutput(turnID)
+			}
+			return nil
+		},
+		ClearCancelledPartialOutputLocked: func(cid string) {
+			if drv := h.DriverIfExists(cid); drv != nil {
+				drv.ClearCancelledPartialOutput()
+			}
+		},
 	}
 }
 

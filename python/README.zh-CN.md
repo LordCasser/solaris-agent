@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（Python 导入名 `solaris_agent`，`1.4.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
+`solaris-agent`（Python 导入名 `solaris_agent`，`1.5.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
 
 业务应用通过 `solaris_agent` 公开根入口装配声明式 `Profile`、模型目录、领域工具与宿主回调，即可在进程内自由组合单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不内置 Web 框架或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，Python 原生实现约束见 [python/openspec/](openspec/README.md)。
 
@@ -119,7 +119,7 @@ asyncio.run(main())
 | --- | --- | --- |
 | **服务与协议** | `create_agent_server`、`AgentServer`、`StorageOptions`、`WatchServerOptions`、`DefaultProtocol`、`ProxyConfig`、`SpawnResolution`、`INHERIT_METADATA`、`DEFAULT_BINDING_FALLBACK`、`BindingFallback*`、`DEFAULT_MODEL_ERROR_POLICY`、`DefaultModelErrorDecision`、`ModelErrorDecision`、`ModelErrorSnapshot`、`ModelErrorContext`、`ModelErrorPolicy*`、`ModelProtocol`、`__version__` | 校验并冻结配置（含进程级有界 `watch` 默认参数与同步 `model_error_policy`）、管理双粒度 OS 排他锁（`.lock`）；提供 `model_defaults()`、深拷贝隔离只读目录属性、`update_surface`、`list_tools`/`list_skills`、非阻塞 `create_session`/`open_session`/`fork_session`/`delete_session`、容错 `list_session_summaries` 与无锁 `inspect_session`。 |
 | **Agent Skills** | `SkillLoader`、`create_skill_loader`、`SkillLoaderOptions`、`SkillLoaderWatchOptions`、`SkillSurfaceSink`、`discover_skills`、`parse_skill_dir`、`parse_skill_markdown`、`is_valid_skill_id`、`is_valid_skill_pattern`、`match_skill_pattern` | 零依赖防抖监控与合并 singleflight 重载的内存 `SkillLoader`，及纯标准库 `agentskills.io` 解析发现工具。 |
-| **声明与常量** | `define_profile`、`define_tool`、`define_mcp_tools`、`McpToolSource`、`resolve_effective_provider`、`resolve_single_tool_output_limit`、`resolve_tool_output_limit`、`REASONING_EFFORTS`、`RESERVED_TOOL_NAMES`、`LAYER7_NOTICE_NAMES`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`SESSION_SCHEMA_VERSION`、`intersect_group_patterns` | 声明统一 `ProfileDefinition`（含 `maxOpenChildren` / `max_open_children`）、领域工具、动态工具组与按需 stdio MCP 工具源。 |
+| **声明与常量** | `define_profile`、`define_tool`、`define_mcp_tools`、`McpToolSource`、`resolve_effective_provider`、`resolve_single_tool_output_limit`、`resolve_tool_output_limit`、`REASONING_EFFORTS`、`RESERVED_TOOL_NAMES`、`LAYER7_NOTICE_NAMES`、`RUNTIME_EVENT_KINDS`、`PERSISTENT_RUNTIME_EVENT_KINDS`、`TRANSIENT_RUNTIME_EVENT_KINDS`、`SESSION_SCHEMA_VERSION`、`MAX_PARTIAL_OUTPUT_TEXT_BYTES`、`MAX_PARTIAL_OUTPUT_REASONING_BYTES`、`MAX_PARTIAL_OUTPUT_BLOCKS`、`intersect_group_patterns` | 声明统一 `ProfileDefinition`（含 `maxOpenChildren` / `max_open_children`）、领域工具、动态工具组、取消轮次有界 `partialOutput` 限幅常量（`64 KiB` text / `32 KiB` reasoning / `64` 块）与按需 stdio MCP 工具源。 |
 | **会话与观测** | `Session`、`SessionInspector`、`ConversationHandle`、`ConversationRegistry`、`InteractionChannel`、`SidebandCommit`、`WatchStream`、`WatchOptions`、`WATCH_EVENT_TYPES`、`DEFAULT_WATCH_QUEUE_*` / `MIN_WATCH_QUEUE_*` / `MAX_CONFIGURED_WATCH_QUEUE_*` | 多对话控制（5 动词 + `terminate` + `configure` + `post_to_inbox` + `resume`/`resume_all` + `when_idle`）、旁路与压缩、持久化 HITL 队列、支持 19 类过滤与无损 `delta` 合并的有界观察流（`Session.watch` / `ConversationHandle.watch`）及只读轨迹 API（`branches`/`turns`/`messages_page`/`message_summaries`/`tool_facts`/`tool_facts_by_refs`/`artifact_source`/`read_artifact`）。 |
 | **错误与时钟** | `ServiceError`、`ModelError`、`UpstreamRawError`、`SystemClock`、`clock`、`use_clock` | 结构化错误契约（含 `ModelError.raw` 只读有界 `UpstreamRawError`）与可注入确定性 UTC 时钟。 |
 
@@ -127,7 +127,7 @@ asyncio.run(main())
 
 ## 源码 6 层无环架构与目录导航
 
-源码位于 [src/solaris_agent/](src/solaris_agent/README.md)，按严格 6 层单向依赖组织（自动化 AST 静态测试守卫 `136` 模块 `0` 向上依赖、`0` SCC、L1 `0` 磁盘/网络/子进程 I/O）：
+源码位于 [src/solaris_agent/](src/solaris_agent/README.md)，按严格 6 层单向依赖组织（自动化 AST 静态测试守卫 `137` 模块 `0` 向上依赖、`0` SCC、L1 `0` 磁盘/网络/子进程 I/O）：
 
 | 层级 | 模块目录 | 核心职责 |
 | --- | --- | --- |
@@ -148,5 +148,5 @@ asyncio.run(main())
 
 ## 版本与许可证
 
-- **当前版本**：`1.1.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **当前版本**：`1.5.0`（`1.x` 兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
 - **许可证**：Apache License 2.0，详见 [LICENSE](LICENSE)。

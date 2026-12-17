@@ -99,19 +99,20 @@ type CallRecord struct {
 
 // TurnRecord is the durable `conv:<cid>:turn:<turnId>` record.
 type TurnRecord struct {
-	TurnID         string         `json:"turnId"`
-	ConversationID string         `json:"conversationId"`
-	RequestID      string         `json:"requestId"`
-	BranchID       string         `json:"branchId"`
-	Status         string         `json:"status"` // "running" | "completed" | "failed" | "cancelled"
-	Output         any            `json:"output,omitempty"`
-	OutputKind     string         `json:"outputKind,omitempty"` // "reply" | "contract"
-	ResponseRef    string         `json:"responseRef,omitempty"`
-	Error          map[string]any `json:"error,omitempty"`
-	StartedAt      string         `json:"startedAt"`
-	CreatedAt      string         `json:"createdAt,omitempty"`
-	CompletedAt    string         `json:"completedAt,omitempty"`
-	FinishedAt     string         `json:"finishedAt,omitempty"`
+	TurnID         string             `json:"turnId"`
+	ConversationID string             `json:"conversationId"`
+	RequestID      string             `json:"requestId"`
+	BranchID       string             `json:"branchId"`
+	Status         string             `json:"status"` // "running" | "completed" | "failed" | "cancelled"
+	Output         any                `json:"output,omitempty"`
+	OutputKind     string             `json:"outputKind,omitempty"` // "reply" | "contract"
+	ResponseRef    string             `json:"responseRef,omitempty"`
+	Error          map[string]any     `json:"error,omitempty"`
+	PartialOutput  *TurnPartialOutput `json:"partialOutput,omitempty"`
+	StartedAt      string             `json:"startedAt"`
+	CreatedAt      string             `json:"createdAt,omitempty"`
+	CompletedAt    string             `json:"completedAt,omitempty"`
+	FinishedAt     string             `json:"finishedAt,omitempty"`
 }
 
 // MessageSummary is the public read-only summary entry returned by Session.MessageSummaries.

@@ -396,6 +396,7 @@ export function submitDriverInterrupt(
   if (conv.lifecycle === 'closed' || ctx.host.isClosing(ctx.host.conversationId)) {
     throw new ServiceError('conversation-closed', 409, { conversationId: ctx.host.conversationId });
   }
+  ctx.clearCancelledPartialOutput();
 
   const stamp = now();
   const reclaimed = item.reclaimQueuedInputs === true
@@ -870,6 +871,9 @@ export async function submitDriverCancel(
   }
 
   const cancelledInteractions = ctx.lastCancelledInteractions;
+  if (!ctx.host.isClosing(ctx.host.conversationId)) {
+    ctx.clearCancelledPartialOutput();
+  }
   ctx.pendingCancel = null;
   const scheduledDrain = !deferDrain && !reclaimQueuedInputs && trySchedulePreservedDrain(ctx);
   ctx.host.onStateChanged?.();

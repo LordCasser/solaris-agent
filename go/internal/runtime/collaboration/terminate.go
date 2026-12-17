@@ -229,7 +229,7 @@ func ExecuteTerminate(
 			// Phase 1: Batch-1 close seals (target root first + displaced foreground reset + descendants).
 			contribs := make([]*convStopContribution, 0, len(settlementIDs))
 			for _, tid := range settlementIDs {
-				c, err := collectConversationStopSettlementLocked(core, st, tid, true, true, alreadySettledRefs, stamp)
+				c, err := collectConversationStopSettlementLocked(core, st, hostHooks, tid, true, true, alreadySettledRefs, stamp)
 				if err != nil {
 					return err
 				}

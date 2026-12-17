@@ -23,6 +23,7 @@ from ..records.conversation import (
     turn_change,
 )
 from ..records.delegation import build_cancelled_delegation_outcome
+from ..records.partial_output import materialize_turn_partial_output
 from ..records.runtime_event import materialize_staged_events_locked
 from ..runtime.collaboration.inbox import load_queued_inbox
 from ..runtime.collaboration.settlement import (
@@ -62,6 +63,7 @@ def collect_conversation_stop_settlement_locked(
             "phase1_close_change": None,
             "phase2_msg_bundle": None,
             "phase3_settlements": [],
+            "final_idle_conv_change": None,
             "cancelled_hitl": [],
             "had_business_settlement": False,
             "became_closed": False,
@@ -125,13 +127,14 @@ def collect_conversation_stop_settlement_locked(
             if t.get("status") == "running"
         ]
     )
+    running_turns: list[dict[str, Any]] = []
     for rt_id in running_turn_ids:
         t = session._journal.records.get(f"conv:{tid}:turn:{rt_id}")
         if isinstance(t, dict) and t.get("status") == "running":
             active_turn_id = t["turnId"]
             active_req_id = t.get("requestId")
             cancelled_running_tids.append(t["turnId"])
-            phase3.append(turn_change({**t, "status": "cancelled", "finishedAt": stamp}))
+            running_turns.append(t)
             had_business_settlement = True
 
     # Settle orphaned pending attempts ONLY for turn/compaction/recall (never read-only sideband/probe).
@@ -329,7 +332,9 @@ def collect_conversation_stop_settlement_locked(
             drv._inbox_wake_pending = False
 
     phase1_close_change: dict[str, Any] | None = None
-    phase2_msg_bundle: tuple[dict[str, Any], list[dict[str, Any]], int, str] | None = None
+    phase2_msg_bundle: tuple[Any, ...] | None = None
+    final_idle_conv_change: dict[str, Any] | None = None
+    was_closed_conv_cleanup: dict[str, Any] | None = None
 
     if was_closed:
         upd["stagedEvents"] = []
@@ -338,7 +343,7 @@ def collect_conversation_stop_settlement_locked(
         if msg_changes:
             phase2_msg_bundle = (clone(upd), msg_changes, start_cursor, stamp)
         elif had_staged or "activeTurnId" in conv:
-            phase3.append(conversation_change(upd))
+            was_closed_conv_cleanup = conversation_change(upd)
         if had_staged:
             had_business_settlement = True
     else:
@@ -359,7 +364,9 @@ def collect_conversation_stop_settlement_locked(
                 phase2_msg_bundle = (clone(upd), msg_changes, start_cursor, stamp)
         else:
             # Global invariant: lifecycle == "idle" => stagedEvents == [].
+            staged_event_offset: int | None = None
             if staged:
+                staged_event_offset = len(msg_changes)
                 se_ch, cursor = materialize_staged_events_locked(
                     tid,
                     staged,
@@ -368,19 +375,53 @@ def collect_conversation_stop_settlement_locked(
                     request_id=active_req_id or "cancelled",
                 )
                 msg_changes.extend(se_ch)
+                if len(se_ch) != len(staged):
+                    staged_event_offset = None
                 had_business_settlement = True
             upd["stagedEvents"] = []
             upd["lifecycle"] = "idle"
+            upd["messageCount"] = cursor
             upd["updatedAt"] = stamp
             if msg_changes:
-                phase2_msg_bundle = (clone(upd), msg_changes, start_cursor, stamp)
-            else:
-                phase3.append(conversation_change(upd))
+                # Preserve pre-settlement non-idle lifecycle (`active`/`paused`) and
+                # `activeTurnId` across Phase 2 chunks while trimming `stagedEvents`
+                # monotonically so NO intermediate commit violates `idle => stagedEvents == []`
+                # or transitions to `idle` before Phase 3 settles running turns & delegations.
+                p2_conv = clone(conv)
+                p2_conv["messageCount"] = start_cursor
+                p2_conv["updatedAt"] = stamp
+                if conv.get("lifecycle") == "idle":
+                    p2_conv["stagedEvents"] = []
+                    staged_event_offset = None
+                phase2_msg_bundle = (
+                    p2_conv,
+                    msg_changes,
+                    start_cursor,
+                    stamp,
+                    staged_event_offset,
+                )
+            final_idle_conv_change = conversation_change(upd)
+
+    # Materialize cancelled TurnRecord(s) AFTER final ``cursor`` (including unpaired tool
+    # receipts and same-batch materialized ``stagedEvents``) so ``afterMessageIndex`` is exact,
+    # and strictly BEFORE any conversation cleanup or idle transition.
+    for t in running_turns:
+        turn_rec: dict[str, Any] = {**t, "status": "cancelled", "finishedAt": stamp}
+        if drv is not None:
+            draft = drv.take_cancelled_partial_output(t["turnId"])
+            if draft is not None:
+                turn_rec["partialOutput"] = materialize_turn_partial_output(draft, cursor)
+        phase3.append(turn_change(turn_rec))
+    if drv is not None:
+        drv.clear_cancelled_partial_output()
+    if was_closed_conv_cleanup is not None:
+        phase3.append(was_closed_conv_cleanup)
 
     return {
         "phase1_close_change": phase1_close_change,
         "phase2_msg_bundle": phase2_msg_bundle,
         "phase3_settlements": phase3,
+        "final_idle_conv_change": final_idle_conv_change,
         "cancelled_hitl": cancelled_hitl,
         "had_business_settlement": had_business_settlement,
         "became_closed": became_closed,
@@ -411,13 +452,16 @@ def settle_conversation_for_stop_locked(
     if info["phase1_close_change"] is not None:
         changes.append(info["phase1_close_change"])
     if info["phase2_msg_bundle"] is not None:
-        final_conv, msg_chs, start_cursor, b_stamp = info["phase2_msg_bundle"]
+        final_conv, msg_chs, start_cursor, b_stamp = info["phase2_msg_bundle"][:4]
         changes.extend(msg_chs)
-        upd_c = clone(final_conv)
-        upd_c["messageCount"] = start_cursor + len(msg_chs)
-        upd_c["updatedAt"] = b_stamp
-        changes.append(conversation_change(upd_c))
+        if info["final_idle_conv_change"] is None:
+            upd_c = clone(final_conv)
+            upd_c["messageCount"] = start_cursor + len(msg_chs)
+            upd_c["updatedAt"] = b_stamp
+            changes.append(conversation_change(upd_c))
     changes.extend(info["phase3_settlements"])
+    if info["final_idle_conv_change"] is not None:
+        changes.append(info["final_idle_conv_change"])
     return (
         changes,
         info["cancelled_hitl"],
@@ -513,8 +557,9 @@ async def cancel_session_conversation(
             stamp = now()
             phase1_prio: list[dict[str, Any]] = []
             phase1_rest: list[dict[str, Any]] = []
-            phase2_bundles: list[tuple[dict[str, Any], list[dict[str, Any]], int, str]] = []
+            phase2_bundles: list[tuple[Any, ...]] = []
             phase3: list[dict[str, Any]] = []
+            final_idle_conv_changes: list[dict[str, Any]] = []
             final_recs: list[dict[str, Any]] = []
             cancelled_convs: list[str] = []
             closed_ephemeral: set[str] = set()
@@ -540,6 +585,7 @@ async def cancel_session_conversation(
                     info["phase1_close_change"] is not None
                     or info["phase2_msg_bundle"] is not None
                     or info["phase3_settlements"]
+                    or info["final_idle_conv_change"] is not None
                 )
                 if info["phase1_close_change"] is not None:
                     if tid == cid:
@@ -549,6 +595,8 @@ async def cancel_session_conversation(
                 if info["phase2_msg_bundle"] is not None:
                     phase2_bundles.append(info["phase2_msg_bundle"])
                 phase3.extend(info["phase3_settlements"])
+                if info["final_idle_conv_change"] is not None:
+                    final_idle_conv_changes.append(info["final_idle_conv_change"])
                 cancelled_hitl.extend(info["cancelled_hitl"])
                 all_reclaimed_pds.extend(info["reclaimed_pds"])
                 for rt_id in info["cancelled_running_tids"]:
@@ -611,6 +659,12 @@ async def cancel_session_conversation(
                         settled_del_refs.add(dref)
                         phase3.append(ch)
                 wg_remove_refs.extend(r_wg)
+
+            # Transition persistent conversations to `lifecycle: "idle"` strictly AFTER ALL
+            # turn, HITL, pending-directive, and delegation settlements so a crash between
+            # multi-batch chunks can NEVER leave an `idle` conversation with a stranded
+            # `running` turn or unsettled `delegation:*`.
+            phase3.extend(final_idle_conv_changes)
 
             if closed_ephemeral:
                 ephemeral_closed_ids.extend(closed_ephemeral)
@@ -763,7 +817,7 @@ async def terminate_conversation_subtree(
                 stamp = now()
                 phase1_prio: list[dict[str, Any]] = []
                 phase1_rest: list[dict[str, Any]] = []
-                phase2_bundles: list[tuple[dict[str, Any], list[dict[str, Any]], int, str]] = []
+                phase2_bundles: list[tuple[Any, ...]] = []
                 phase3: list[dict[str, Any]] = []
                 had_business_settlement = False
                 closed_count = 0
