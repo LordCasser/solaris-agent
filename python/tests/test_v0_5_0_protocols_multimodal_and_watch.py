@@ -1435,9 +1435,10 @@ def test_context_budget_allow_ask_user_compact_focus_preemption_and_tight_budget
                 if m.get("role") == "event" and m.get("event") == "compacted_context_anchor"
             ]
             assert len(anchor_events) == 1
-            anchor_obj = json.loads(anchor_events[0]["content"])
-            assert anchor_obj["scope"] == "replaced_history_only"
-            assert anchor_obj["summary"] == "Focused summary"
+            anchor_xml = anchor_events[0]["content"]
+            assert '<compacted_context ' in anchor_xml
+            assert 'scope="replaced_history_only"' in anchor_xml
+            assert "<summary>\nFocused summary\n</summary>" in anchor_xml
 
             await sess.close()
         finally:

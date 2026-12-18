@@ -20,4 +20,4 @@
 | [response.ts](response.ts) | 优先走 `BranchMetaView.readRequestResponse` 浅读取（`<= 2` 日志行 + `<= 1` 附件）从固定快照投影单次冻结请求的规范响应视图（`ResponseView`） |
 | [toolEvents.ts](toolEvents.ts) | 从提交变更集提取面向 `WatchStream` 的标准化工具事件（`ToolEvent`：含 `requestId`、`callId?`、`error?`、`errorCode?`、`effectUncertain?`、`argumentsBytes`、仅严格非内部标记且 UTF-8 `<= 4096` 内联时携带的 `rawArguments`［`MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES = 4096`］、`argumentsOversized?` 与 `schedule?`） |
 | [inputs.ts](inputs.ts) | 经 `BranchMetaView` 零全表 `pread` 投影目标分支轮次进度列表（`TurnListEntry`、`TurnsQueryOptions`；省略 `conversationId` 解析目标分支 `foregroundConversationId`，显式缺失报 `404 conversation-not-found`，按物理接纳序排序） |
-| [context.ts](context.ts) | 组合预算快照、深拷贝隔离的当前 `CompactionView` 与派生闭合单元，投影 `ContextView` |
+| [context.ts](context.ts) | 组合预算快照（透传 `spineMaxBytes` 与 `BranchMetaView` 零 `pread` 源）、深拷贝隔离的当前 Schema v8 `CompactionView` 与派生闭合单元，投影 `ContextView` |

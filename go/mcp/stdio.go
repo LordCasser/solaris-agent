@@ -3,7 +3,7 @@
 // github.com/modelcontextprotocol/go-sdk v1.4.0.
 //
 // This module depends ONLY on the public root package
-// github.com/LordCasser/solaris-agent/go, the official Go MCP SDK, and the Go
+// github.com/LordCasser/solaris-agent/go/v2, the official Go MCP SDK, and the Go
 // standard library (zero imports from go/internal/...).
 package solarismcp
 
@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

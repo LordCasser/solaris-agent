@@ -8,15 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 func waitForPendingInteraction(t *testing.T, ch *interaction.InteractionChannel, cid string, kind records.InteractionKind, timeout time.Duration) records.InteractionRecord {

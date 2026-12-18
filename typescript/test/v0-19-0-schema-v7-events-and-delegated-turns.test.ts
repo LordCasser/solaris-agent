@@ -64,9 +64,9 @@ async function waitFor<T>(fn: () => T | undefined | null | false, timeoutMs = 4_
 // ============================================================================
 
 test('v0.19.0 Pillar 1.1: Schema v7 / Index v6, closed 12-kind taxonomy, SidebandCommit.recordEvent whitelist, stagedEvents idle invariant, recall/summary/artifactSource & RESERVED_TOOL_NAMES', async t => {
-  assert.equal(SESSION_SCHEMA_VERSION, 7);
-  assert.equal(INDEX_VERSION, 7);
-  assert.equal(VALIDATION_FAMILY, 'journal-dense-v7');
+  assert.equal(SESSION_SCHEMA_VERSION, 8);
+  assert.equal(INDEX_VERSION, 8);
+  assert.equal(VALIDATION_FAMILY, 'journal-dense-v8');
   assert.equal(RUNTIME_EVENT_KINDS.length, 12);
   assert.equal(PERSISTENT_RUNTIME_EVENT_KINDS.length, 9);
   assert.equal(TRANSIENT_RUNTIME_EVENT_KINDS.length, 3);
@@ -297,7 +297,7 @@ test('v0.19.0 Pillar 1.1: Schema v7 / Index v6, closed 12-kind taxonomy, Sideban
     && e.code === 'session-schema-unsupported'
     && e.status === 409
     && e.details?.found === 6
-    && e.details?.supported === 7;
+    && e.details?.supported === 8;
   await assert.rejects(() => server.openSession('legacy-v6-vol'), checkV6);
   await assert.rejects(() => server.forkSession('legacy-v6-vol'), checkV6);
   await assert.rejects(() => server.inspectSession('legacy-v6-vol'), checkV6);

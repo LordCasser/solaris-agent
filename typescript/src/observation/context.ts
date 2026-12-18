@@ -18,8 +18,14 @@ export function projectContextView(params: {
   readonly budget: ContextBudgetSnapshot;
   readonly rawMessages: readonly StoredMessage[];
   readonly activeCompactionView: CompactionViewRecord | null;
+  readonly spineMaxBytes?: number;
 }): ContextView {
-  const snapshot = deriveContextUnits(params.rawMessages, params.activeCompactionView);
+  const snapshot = deriveContextUnits(
+    params.rawMessages,
+    params.activeCompactionView,
+    undefined,
+    params.spineMaxBytes === undefined ? undefined : { spineMaxBytes: params.spineMaxBytes },
+  );
   return {
     conversationId: params.conversationId,
     commitSeq: params.commitSeq,

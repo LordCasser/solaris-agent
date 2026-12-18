@@ -3,8 +3,8 @@ package wire
 import (
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // UsageFieldOrder defines the canonical 5-field usage dimension order across all protocols.

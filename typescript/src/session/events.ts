@@ -344,7 +344,6 @@ const VALID_USAGE_PURPOSES: ReadonlySet<RequestPurpose> = new Set([
   'sideband',
   'probe',
   'compaction',
-  'recall',
 ]);
 
 function extractUsageEvents(

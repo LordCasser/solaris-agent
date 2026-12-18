@@ -1,6 +1,6 @@
 # session-service Specification
 
-共同 Schema：`session-service@1.4.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
+共同 Schema：`session-service@2.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
 
 ## Purpose
 为调用方提供具有稳定身份、可持久接纳和可重新查询的服务入口，使业务处理独立于原网络连接，并在取消、配置热更新及进程重启时保持明确的结果和恢复边界。
@@ -280,7 +280,7 @@ SDK SHALL 通过统一的 `Session` 入口区分 `createSession`、`openSession`
 3. 持久边界提交时推送轮次事件（`turn_started`、`turn_completed`、`turn_failed`［三语言统一在顶层透出经白名单净化的可选 `details` 且缺省时省略非 `null`，Python/Rust 同时保留 `error.details`］、`turn_cancelled`）、对话状态与 11 相位跃迁（`conversation_state`）、**第 18 类事件对话绑定变更（`conversation_binding`）**、工具状态变更（`tool`）、步级模型用量事件（`usage`）、人工交互单变更（`interaction`）以及对话任务黑板变更（`task_board`，携带 `{ type: "task_board", conversationId, commitSeq, rev, activeHeadline, summary, items }`）：
    - **第 18 类事件 `conversation_binding`（实时绑定变更）**：凡持久提交实际改变了已存在对话（非新创建对话）的有效绑定三元组 `(effectiveModel, effectiveEffort, effectiveMaxOutputTokens)`（覆盖 `conversations.configure()` 立即生效、`BoundaryCommit` 吸收排队配置、`directive()` 改绑定、`followUp` 纯配置排空，以及由 `bindingFallback` 触发的自动回落写回［`directive`/`configure`/`BoundaryCommit`/`drainNextFollowUp`/`rewind`/`rebind`］），MUST 派生推送 1 条 `{ type: "conversation_binding", commitSeq, conversationId, model, effort?, maxOutputTokens?, changedFields, fallbackReason? }`（`changedFields` 为按 ASCII 升序排列的非空子集 `["effort" | "maxOutputTokens" | "model"]`；`effort` 与 `maxOutputTokens` 为 `null` 或未设置时省略；仅当本次变更由 `bindingFallback` 触发时附带可选 `fallbackReason: "effort-unsupported" | "model-unavailable"`，非回落变更省略该键；不复用 `conversation_state`）；
    - **`tool` 事件有界完整契约**：统一包含 `type: "tool"`、`commitSeq`、`conversationId`、`turnId`、`requestId`、`callRef`、可选 `callId`、`name`、`status`（`'running' | 'succeeded' | 'failed' | 'not-executed' | 'backgrounded'`）、`dispatchStarted`，以及按需附带的 `interactionId`、`errorCode`、`error`、`effectUncertain`、`argumentsBytes`、`argumentsOversized`、`rawArguments`（仅当原始参数内联且非内部外置/超限标记且 UTF-8 字节长度 `<= 4,096` 时附带）与 `schedule`；
-   - **第 16 类事件 `usage`（步级实时 Token / Cache 用量）**：凡任意 `attempt:<requestRef>:<number>`（覆盖 `turn | sideband | probe | compaction | recall` 全用途，含不推进时间线游标的会计提交路径，且须为状态首次进入终态 `prevStatus !== newStatus`）提交至终态（三语言统一封闭三终态 `'succeeded' | 'failed' | 'cancelled'`）且五维计量字段经非负安全整数过滤后至少存在 1 项合法值（接受 `0`，排除 `null`/布尔值）时，MUST 在日志追加成功且会话未关闭后零磁盘重读地派生 `{ type: "usage", commitSeq, conversationId, turnId?, requestRef, attempt, purpose, model, status, usage, finalFields? }`；若与 `turn_completed`/`turn_failed`/`turn_cancelled` 处于同一提交批次，MUST 排在终态 `turn_*` 事件之前交付；
+   - **第 16 类事件 `usage`（步级实时 Token / Cache 用量）**：凡任意 `attempt:<requestRef>:<number>`（覆盖 `turn | sideband | probe | compaction` 全 4 类用途，含不推进时间线游标的会计提交路径，且须为状态首次进入终态 `prevStatus !== newStatus`）提交至终态（四语言统一封闭三终态 `'succeeded' | 'failed' | 'cancelled'`）且五维计量字段经非负安全整数过滤后至少存在 1 项合法值（接受 `0`，排除 `null`/布尔值）时，MUST 在日志追加成功且会话未关闭后零磁盘重读地派生 `{ type: "usage", commitSeq, conversationId, turnId?, requestRef, attempt, purpose, model, status, usage, finalFields? }`；若与 `turn_completed`/`turn_failed`/`turn_cancelled` 处于同一提交批次，MUST 排在终态 `turn_*` 事件之前交付；
 4. 领域工具调用 `report_progress` 时推送有界瞬态进度 `tool_progress`，成对推送 `compaction_started` 与 `compaction_settled`（统一封闭 `status` 与 `reason` 词表，包含 `'compaction-input-too-large'`），以及第 17 类瞬态重试通知 **`attempt_retry`**；
 5. 对话有效工具池因 `server.updateSurface` 或 `session.setOverrides` 发生实质变化时，按对话推送有界瞬态事件 `tools_changed`；
 6. 对话有效可见技能集（`liveCatalog ∩ profileAllowed`）因 `server.updateSurface` 或 `SkillLoader` 重载发生规范描述符变化时，按受影响未关闭对话推送有界瞬态事件 **`skills_changed`**；
@@ -571,13 +571,13 @@ recover SHALL 固定本次扫描的原session对象；扫描/加载与创建初�
 ### Requirement: 模型错误策略装配校验、运行态隔离与诊断诚实性
 `AgentServerOptions.modelErrorPolicy` SHALL 作为纯运行态策略参与服务装配与错误诊断投影，并严格遵守以下可观察契约：
 - **装配期零副作用校验**：`createAgentServer` MUST 在触碰磁盘、创建数据目录、获取卷/会话排他锁、连接可选 MCP 工具源或绑定 `SkillLoader` 之前同步校验 `modelErrorPolicy`；传入非法配置（非法模式、非函数、Python 异步协程函数、Go `Default` 混传 `CustomFn` 或 `Custom` 缺 `CustomFn` 等）MUST 以 **`400 invalid-server-config`**（`details: { field: "modelErrorPolicy" }`）拒绝；
-- **持久化与指纹零漂移**：`modelErrorPolicy` 不写入 `SessionJournal`，不改变 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，且不随 `server.updateSurface` 热更新；服务冷重启更换 `modelErrorPolicy` SHALL NOT 触发 `409 implementation-incompatible`；
+- **持久化与指纹零漂移**：`modelErrorPolicy` 不写入 `SessionJournal`，不改变 `SESSION_SCHEMA_VERSION = 8` 与 `implementationHash` v8，且不随 `server.updateSurface` 热更新；服务冷重启更换 `modelErrorPolicy` SHALL NOT 触发 `409 implementation-incompatible`；
 - **观察流与持久化诊断诚实性**：当自定义 `modelErrorPolicy` 对非默认重试码（如 `model-error`、`invalid-stream`、`invalid-request`）决定 `retry` 时，持久化的 `attempt:<ref>:<k>.error`、`WatchStream` 发射的 `attempt_retry` 事件以及最终失败时的 `turn_failed` / `turns()` MUST 统一保留真实原始 `ModelError.code` 与经 `publicDiagnostics(code, details)` 净化的有界详情（绝不伪造 `transport` 或丢弃 `details.upstream`）；默认 `'default'` 策略下 `attempt_retry.code` 运行期取值仍严格落于 4 个 `RETRYABLE_MODEL_CODES` 内；
 - **封闭枚举与读时 `retryable` 投影不变**：`RETRYABLE_MODEL_CODES`（4 项）、`NonRetryableModelCodes`（11 项）、`TRANSPORT_SOURCES`（7 项）、`INVALID_STREAM_REASONS`（16 项）及 `turns()` 基于 15 码表的读时 `retryable` 派生保持严格不变；因自定义策略回调异常或非法返回触发的 `400 invalid-model-error-policy` 属于非模型 `ServiceError`，在 `turns()` 中 MUST 省略 `retryable` 键并保留受控结构化 `details: { reason }`。
 
 #### Scenario: 非法 modelErrorPolicy 在装配期零磁盘零锁副作用被拒，合法切换跨重启保持指纹兼容
 - **WHEN** 用例 A：宿主传入非法 `modelErrorPolicy` 调用 `createAgentServer`（附带未创建目录与 `SkillLoader`）；用例 B：会话在默认策略下完成一轮后关闭服务，重启时更换为自定义 `modelErrorPolicy` 并调用 `openSession`
-- **THEN** 用例 A 立即以 `400 invalid-server-config`（`details.field === 'modelErrorPolicy'`）拒绝，未创建任何目录/锁文件且未绑定 `SkillLoader`；用例 B 中 `openSession` 返回 `compatible: true`（`implementationHash` v7 逐字节不变，零 `409`）
+- **THEN** 用例 A 立即以 `400 invalid-server-config`（`details.field === 'modelErrorPolicy'`）拒绝，未创建任何目录/锁文件且未绑定 `SkillLoader`；用例 B 中 `openSession` 返回 `compatible: true`（`implementationHash` v8 逐字节不变，零 `409`）
 
 #### Scenario: 自定义策略重试非默认错误码与回调异常时的公开投影保持诚实与枚举零漂移
 - **WHEN** 用例 A：自定义 `modelErrorPolicy` 对 `model-error`（带 `upstream.type = 'gateway_reset'`）重试至耗尽 `maxAttempts: 2`；用例 B：自定义回调抛出异常触发 `400 invalid-model-error-policy`
@@ -587,7 +587,7 @@ recover SHALL 固定本次扫描的原session对象；扫描/加载与创建初�
 `Session.turns()`、`ConversationHandle.turns()` 与无锁只读 `SessionInspector.turns()`（含显式 `branchId` 分支查询）SHALL 在 `status === "cancelled"` 的轮次条目上统一透传可选的 `partialOutput`（深拷贝隔离，不存在时省略），并与时间线分支、分叉、压缩和实时观察流保持以下不变量：
 - **分支与分叉一致性**：`partialOutput` 随 `conv:<cid>:turn:<turnId>` 存储于 `SessionJournal`（零外部产物文件依赖）；`rewind(pointId)` 回退至取消轮次之前的安全点时，新分支 `turns()` MUST 自动不包含该取消轮次及其 `partialOutput`，而冻结旧分支经 `turns({ branchId })` 仍可只读回看；`forkSession()` MUST 无损继承活动分支（或指定安全点前缀）上已提交的 `partialOutput`；
 - **分页 O(1) 原位回放契约**：宿主结合 `messagesPage`（任意 `latest`/`before`/`after`/`around` 模式）与 `turns()` 时，可通过 `partialOutput.afterMessageIndex` 直接匹配 `MessageView.index`（或 `null` 时置于对话首部）在单页内 O(1) 精准安放已取消流式草稿，无需额外联表扫描或自建客户端影子历史；
-- **存储与实时流兼容零漂移**：新增可选 `partialOutput` 不改变 `SESSION_SCHEMA_VERSION = 7`、`implementationHash` v7、既有 `MessageRole`（5 项）、`RUNTIME_EVENT_KINDS`（12 项）或 `WatchEvent(turn_cancelled)` 轻量事件形态（不向 `WatchStream` 的 `turn_cancelled` 帧重复塞入大段部分正文），既有 `1.0.0`–`1.4.0` 会话数据卷无需迁移即可直接打开查询。
+- **存储与实时流兼容零漂移**：`partialOutput` 在 Schema v8 与 `implementationHash` v8 下保持既有 `MessageRole`（5 项）、`RUNTIME_EVENT_KINDS`（12 项）与 `WatchEvent(turn_cancelled)` 轻量事件形态（不向 `WatchStream` 的 `turn_cancelled` 帧重复塞入大段部分正文）。
 
 #### Scenario: 已取消部分输出在冷重开、无锁 inspectSession、forkSession 与 rewind 分支切换间保持确定性一致
 - **WHEN** 对话在第 1 轮正常完成后，第 2 轮流式输出 `reasoning` + `text` 中途被 `cancel`；宿主依次执行：① `session.turns()` 与冷重开后 `openSession().turns()` 及无锁 `inspectSession().turns()` 校验；② `forkSession()` 后在新会话查询 `turns()`；③ 回退 `rewind()` 到第 1 轮安全点并分别查询活动分支与旧分支 `turns({ branchId })`

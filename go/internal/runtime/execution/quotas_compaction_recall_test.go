@@ -8,13 +8,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 func TestQuotas_Tier1TurnQuotaTrackerAndHitlClockFreeze(t *testing.T) {
@@ -446,23 +447,47 @@ func TestCompactor_ManualValidationPreemptionSingleflightAndErrors(t *testing.T)
 	})
 }
 
-func TestRecallContext_VerbatimSynthesizedOverBudgetFallbackAndOffload(t *testing.T) {
-	// Subtest 1: Verbatim fast path (0 LLM calls) preserving native role:"event" + event fields,
-	// plus inverted range rejection (400 invalid-arguments).
-	t.Run("VerbatimPreservesNativeEventAndRejectsInvertedRange", func(t *testing.T) {
+func TestRecallContext_RangePreservesEventsTightBudgetFoldsWithoutLLMOrP1(t *testing.T) {
+	// Subtest 1: Pure local Range mode (0 LLM calls) preserving native role:"event" + event fields
+	// on compacted units, plus inverted range rejection (400 invalid-arguments).
+	t.Run("RangePreservesNativeEventAndRejectsInvertedRange", func(t *testing.T) {
 		h := newTestHarness(t, testHarnessOpts{})
 		stamp := util.NowISO()
 		if err := h.core.WithState(t.Context(), func(st *host.SessionState) error {
 			conv := st.GetConversation("main")
 			conv["messageCount"] = uint64(3)
+			conv["activeCompactionViewId"] = "cv_1"
 			conv["updatedAt"] = stamp
 			m0 := map[string]any{"index": uint64(0), "role": "user", "content": "first question", "createdAt": stamp}
 			m1 := map[string]any{"index": uint64(1), "role": "event", "event": records.EventRouteHandoff, "content": "switched model", "createdAt": stamp}
 			m2 := map[string]any{"index": uint64(2), "role": "assistant", "content": "first answer", "createdAt": stamp}
+			view := records.CompactionViewRecord{
+				ViewID:                 "cv_1",
+				ConversationID:         "main",
+				CoveredThroughMsgIndex: 2,
+				Entries: []records.CompactionViewEntry{
+					{
+						Kind:          "compact",
+						SummaryID:     "c_1",
+						StartUnitID:   "u_1",
+						EndUnitID:     "u_3",
+						StartMsgIndex: 0,
+						EndMsgIndex:   2,
+						Summary:       "compacted",
+						UnitRanges: []records.CompactionUnitRange{
+							{UnitID: "u_1", StartMsgIndex: 0, EndMsgIndex: 0},
+							{UnitID: "u_2", StartMsgIndex: 1, EndMsgIndex: 1},
+							{UnitID: "u_3", StartMsgIndex: 2, EndMsgIndex: 2},
+						},
+					},
+				},
+				CreatedAt: stamp,
+			}
 			_, err := h.core.CommitWithTimelineLocked(st, []storage.Change{
 				messageChange("main", m0),
 				messageChange("main", m1),
 				messageChange("main", m2),
+				{ID: records.CompactionViewKey("main", "cv_1"), Value: view},
 				conversationChange(conv),
 			}, host.CommitOptions{})
 			return err
@@ -470,52 +495,88 @@ func TestRecallContext_VerbatimSynthesizedOverBudgetFallbackAndOffload(t *testin
 			t.Fatalf("seed messages: %v", err)
 		}
 
+		budgetIn := rtcontext.RecallBudgetInput{
+			EffectiveToolLimit:   16_000,
+			BatchSize:            1,
+			RecallBatchCount:     1,
+			RemainingInputTokens: 64_000,
+		}
+
 		// Inverted range u_3..u_1 -> 400 invalid-arguments.
-		_, _, invErr := ExecuteRecallContext(t.Context(), h.core, "main", "call-inv", RecallArgs{
+		_, invErr := ExecuteRecallContext(t.Context(), h.core, "main", "call-inv", RecallArgs{
+			Mode:        rtcontext.RecallModeRange,
 			StartUnitID: "u_3",
 			EndUnitID:   "u_1",
-		}, 16_000)
+			Detail:      rtcontext.RecallDetailCompact,
+		}, budgetIn)
 		if !errors.IsCode(invErr, "invalid-arguments") {
 			t.Fatalf("expected invalid-arguments for inverted range, got %v", invErr)
 		}
 
-		// Valid range u_1..u_3 -> verbatim with 0 LLM calls preserving role:"event" & event field!
-		rec, reqRef, err := ExecuteRecallContext(t.Context(), h.core, "main", "call-ok", RecallArgs{
+		// Valid range u_1..u_3 -> pure local with 0 LLM calls preserving role:"event" & event field!
+		rec, err := ExecuteRecallContext(t.Context(), h.core, "main", "call-ok", RecallArgs{
+			Mode:        rtcontext.RecallModeRange,
 			StartUnitID: "u_1",
 			EndUnitID:   "u_3",
-		}, 16_000)
+			Detail:      rtcontext.RecallDetailCompact,
+		}, budgetIn)
 		if err != nil {
 			t.Fatalf("ExecuteRecallContext: %v", err)
 		}
-		if reqRef != "" || h.proto.RequestCount() != 0 {
-			t.Fatalf("expected 0 LLM calls on verbatim fast path, reqRef=%q calls=%d", reqRef, h.proto.RequestCount())
+		if h.proto.RequestCount() != 0 {
+			t.Fatalf("expected 0 LLM calls on pure local recall, calls=%d", h.proto.RequestCount())
 		}
 		if !strings.Contains(rec.Content, `"role":"event"`) || !strings.Contains(rec.Content, records.EventRouteHandoff) {
-			t.Fatalf("expected verbatim receipt to preserve native role:event + event field, got: %s", rec.Content)
+			t.Fatalf("expected range receipt to preserve native role:event + event field, got: %s", rec.Content)
 		}
 	})
 
-	// Subtest 2: Synthesized recall over >12,000 chars + graceful verbatim fallback on OverBudget + p1.<sha256> offload!
-	t.Run("SynthesizedAndOverBudgetFallbackWithCASOffload", func(t *testing.T) {
-		boolTrue := true
+	// Subtest 2: Tight terminal budget (2 KiB) folds huge archived message in Range mode with 0 LLM calls
+	// and ZERO secondary p1. wrapping, while MessageSlice reads losslessly within budget.
+	t.Run("TightBudgetFoldsCleanlyWithoutP1OrLLM", func(t *testing.T) {
+		maxPage := 4_096
 		h := newTestHarness(t, testHarnessOpts{
 			contextTokens:   2_200,
-			maxOutputTokens: 1_900, // Deliberately tiny input budget so RunSideband(AbortIfOverBudget: true) triggers OverBudget!
+			maxOutputTokens: 1_900,
 			rootProfileOpts: func(o *definitions.ProfileOptions) {
 				o.Context = &definitions.ContextOptions{
-					RecallSynthesis: &boolTrue,
+					Recall: &definitions.RecallConfig{
+						MaxPageBytes: &maxPage,
+					},
 				}
 			},
 		})
 		stamp := util.NowISO()
-		bigContent := strings.Repeat("archived-log-entry-0123456789 ", 600) // ~18,000 chars (> 12,000 InlineRecallMaxChars)
+		bigContent := strings.Repeat("archived-log-entry-0123456789 ", 600) // ~18,000 bytes
 		if err := h.core.WithState(t.Context(), func(st *host.SessionState) error {
 			conv := st.GetConversation("main")
 			conv["messageCount"] = uint64(1)
+			conv["activeCompactionViewId"] = "cv_1"
 			conv["updatedAt"] = stamp
 			m0 := map[string]any{"index": uint64(0), "role": "user", "content": bigContent, "createdAt": stamp}
+			view := records.CompactionViewRecord{
+				ViewID:                 "cv_1",
+				ConversationID:         "main",
+				CoveredThroughMsgIndex: 0,
+				Entries: []records.CompactionViewEntry{
+					{
+						Kind:          "compact",
+						SummaryID:     "c_1",
+						StartUnitID:   "u_1",
+						EndUnitID:     "u_1",
+						StartMsgIndex: 0,
+						EndMsgIndex:   0,
+						Summary:       "compacted huge message",
+						UnitRanges: []records.CompactionUnitRange{
+							{UnitID: "u_1", StartMsgIndex: 0, EndMsgIndex: 0},
+						},
+					},
+				},
+				CreatedAt: stamp,
+			}
 			_, err := h.core.CommitWithTimelineLocked(st, []storage.Change{
 				messageChange("main", m0),
+				{ID: records.CompactionViewKey("main", "cv_1"), Value: view},
 				conversationChange(conv),
 			}, host.CommitOptions{})
 			return err
@@ -523,20 +584,29 @@ func TestRecallContext_VerbatimSynthesizedOverBudgetFallbackAndOffload(t *testin
 			t.Fatalf("seed big message: %v", err)
 		}
 
-		// With small effectiveLimit (1024) and tiny contextTokens -> OverBudget falls back to verbatim (0 LLM calls) AND offloads to p1.<sha256>!
-		rec, reqRef, err := ExecuteRecallContext(t.Context(), h.core, "main", "call-fallback", RecallArgs{
+		// Tight remainingInputTokens=0 clamps effectiveRecallBudget to floorBytes (2048 B).
+		rec, err := ExecuteRecallContext(t.Context(), h.core, "main", "call-tight", RecallArgs{
+			Mode:        rtcontext.RecallModeRange,
 			StartUnitID: "u_1",
 			EndUnitID:   "u_1",
-			Question:    "What happened?",
-		}, 1024)
+			Detail:      rtcontext.RecallDetailCompact,
+		}, rtcontext.RecallBudgetInput{
+			EffectiveToolLimit:   8_192,
+			BatchSize:            1,
+			RecallBatchCount:     1,
+			RemainingInputTokens: 0,
+		})
 		if err != nil {
-			t.Fatalf("ExecuteRecallContext fallback: %v", err)
+			t.Fatalf("ExecuteRecallContext tight budget: %v", err)
 		}
-		if reqRef != "" || h.proto.RequestCount() != 0 {
-			t.Fatalf("expected 0 LLM calls on OverBudget fallback, reqRef=%q calls=%d", reqRef, h.proto.RequestCount())
+		if h.proto.RequestCount() != 0 {
+			t.Fatalf("expected 0 LLM calls, got %d", h.proto.RequestCount())
 		}
-		if rec.Continuation == nil || !strings.HasPrefix(rec.Continuation.P1, "p1.") {
-			t.Fatalf("expected CAS offload p1.<sha256> continuation, got %+v (receipt=%s)", rec.Continuation, rec.Content)
+		if util.SerializedInnerJSONBytes(rec.Content) > definitions.MinRecallMaxPageBytes {
+			t.Fatalf("recall receipt exceeded floor budget 2048: got %d", util.SerializedInnerJSONBytes(rec.Content))
+		}
+		if strings.Contains(rec.Content, `"artifactRef":"p1.`) {
+			t.Fatalf("v2.0.0 recall_context MUST NOT emit secondary p1. wrapping: %s", rec.Content)
 		}
 	})
 }

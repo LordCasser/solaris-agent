@@ -83,8 +83,8 @@ export async function cancelConversationSubtree(
   return { cancelledIds: subtree, cancelledInteractions: totalInteractions };
 }
 
-const CLOSE_SETTLED_ATTEMPT_PURPOSES: ReadonlySet<string> = new Set(['turn', 'compaction', 'recall']);
-const CLOSE_SETTLED_SIDEBAND_PURPOSES: ReadonlySet<string> = new Set(['compaction', 'recall']);
+const CLOSE_SETTLED_ATTEMPT_PURPOSES: ReadonlySet<string> = new Set(['turn', 'compaction']);
+const CLOSE_SETTLED_SIDEBAND_PURPOSES: ReadonlySet<string> = new Set(['compaction']);
 
 export type TerminateSubtreeContext = {
   readonly commitMutex: CommitMutex;
@@ -243,7 +243,7 @@ export async function terminateConversationSubtree(
           hasBusinessSettlement = true;
         }
 
-        // 2. Orphan pending `attempt:*` ONLY for `purpose ∈ {'turn', 'compaction', 'recall'}` (NEVER `sideband`/`probe`!)
+        // 2. Orphan pending `attempt:*` ONLY for `purpose ∈ {'turn', 'compaction'}` (NEVER `sideband`/`probe`!)
         const attemptChanges = cancelledAttemptChangesForConversations(
           branchRecords,
           settlementSet,
@@ -254,7 +254,7 @@ export async function terminateConversationSubtree(
           hasBusinessSettlement = true;
         }
 
-        // 3. Orphan running `sideband:*` ONLY for `compaction` / `recall` (NEVER concurrent read-only `ask`/`probe`!)
+        // 3. Orphan running `sideband:*` ONLY for `compaction` (NEVER concurrent read-only `ask`/`probe`!)
         const shouldSettleSideband = (run: SidebandRunRecord): boolean => {
           if (run.status !== 'running' || !settlementSet.has(run.conversationId)) return false;
           if (metaView !== undefined) {

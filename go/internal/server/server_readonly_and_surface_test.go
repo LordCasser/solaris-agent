@@ -11,13 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/observation"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/session"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/observation"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/session"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
 )
 
 // ==================== Lock-Free ListSessionSummaries & InspectSession Tests ====================
@@ -98,10 +99,10 @@ func TestListSessionSummariesManifestTamperTailAndMixedHealth(t *testing.T) {
 			}
 			// Tamper manifest with wrong frontier offset & valid-looking JSON to exercise tail/fallback recovery.
 			badManifest := map[string]any{
-				"indexVersion": 9,
+				"indexVersion": 10,
 				"session": map[string]any{
 					"sessionId":                  "s-tampered-manifest",
-					"schemaVersion":              7,
+					"schemaVersion":              records.SessionSchemaVersion,
 					"initializationCommitDigest": "0000000000000000000000000000000000000000000000000000000000000000",
 				},
 				"frontier": map[string]any{
@@ -116,7 +117,7 @@ func TestListSessionSummariesManifestTamperTailAndMixedHealth(t *testing.T) {
 					"bytes":      1,
 				},
 				"verification": map[string]any{
-					"family":      "journal-v9",
+					"family":      "journal-v10",
 					"stateDigest": "0000000000000000000000000000000000000000000000000000000000000000",
 				},
 				"summary": map[string]any{
@@ -245,7 +246,7 @@ func TestInspectSessionLockFreeWithPartialTrailingLine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("inspector.View: %v", err)
 	}
-	if view.SessionID != "live-inspect" || view.SchemaVersion != 7 || view.Metadata["k"] != "v" {
+	if view.SessionID != "live-inspect" || view.SchemaVersion != records.SessionSchemaVersion || view.Metadata["k"] != "v" {
 		t.Fatalf("unexpected inspector view: %+v", view)
 	}
 	viewMap := view.ToMap()

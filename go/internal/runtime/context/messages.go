@@ -8,13 +8,13 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/prompts"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/prompts"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 const (
@@ -50,6 +50,13 @@ Native runtime events (` + "`conversation_consulted`" + `, ` + "`conversation_in
 	deferredToolsGuidance    = "Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names. Only exact names auto-admit; call active tools directly."
 	deferredToolsFooter      = "\n" + deferredToolsGuidance + "\n</deferred_tools>"
 	deferredToolsPrompt      = "<deferred_tools>" + deferredToolsFooter
+
+	recallContextPrompt = `<recall_context>
+Compacted history anchors include a ` + "`<unit_spine>`" + ` index of replaced units (` + "`u_<N>`" + `). To inspect exact archived details without guessing:
+1. Search compacted units by keywords/identifiers: ` + "`recall_context({ query, cursor?, limit? })`" + ` (returns matching ` + "`unitId`" + `s, ` + "`±1`" + ` neighbors, and ` + "`hitOffset`" + ` byte coordinates).
+2. Read closed units in order: ` + "`recall_context({ startUnitId, endUnitId?, detail?, limit? })`" + ` (` + "`detail: \"compact\"`" + ` folds large tool payloads with ` + "`resumeOffset`" + `; follow ` + "`nextStartUnitId`" + ` when ` + "`hasMore`" + ` is true).
+3. Read any folded message or tool-call arguments losslessly by UTF-8 byte slice: ` + "`recall_context({ messageIndex, callId?, offset?, limit? })`" + `.
+</recall_context>`
 )
 
 // SystemPromptInput supplies all deterministic inputs for 8-layer system prompt assembly.
@@ -71,6 +78,7 @@ type SystemPromptInput struct {
 	CanManageChildren     bool
 	CanComm               bool
 	HasSubmitOutput       bool
+	HasRecallContext      bool
 	HasAskUser            bool
 	HasSearchTools        bool
 	EffectiveDeferredPool []*definitions.ToolDefinition
@@ -205,6 +213,9 @@ func AssembleSystemPrompt(input SystemPromptInput) string {
 	// Layer 4a: Built-in runtime guidance — strictly mounted ONLY when enabled!
 	if input.HasSubmitOutput {
 		parts = append(parts, prompts.SubmitOutput())
+	}
+	if input.HasRecallContext {
+		parts = append(parts, recallContextPrompt)
 	}
 	switch {
 	case input.CanSpawn:

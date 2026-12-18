@@ -388,16 +388,14 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
             r#"{"spans":[{"action":"compact","startUnitId":"u_1","endUnitId":"u_4","summary":"Short summary of turn 1.","preservedRefs":null},{"action":"keep","startUnitId":"u_5","endUnitId":"u_8","summary":null,"preservedRefs":null}]}"#,
             None,
         ),
-        // 8. Turn 4 on `router/gpt-resp` (overridden openai-responses): invokes `recall_context` with `question`
+        // 8. Turn 4 on `router/gpt-resp` (overridden openai-responses): invokes pure-local `recall_context`
         responses_sse_tool_call(
             "call_rec_1",
             "recall_context",
-            r#"{"startUnitId":"c_1","endUnitId":"c_1","question":"what happened?"}"#,
+            r#"{"startUnitId":"c_1","endUnitId":"c_1"}"#,
             None,
         ),
-        // 9. `recall` synthesis (runs on conversation active overridden model `router/gpt-resp`)
-        responses_sse_text("synthesized recall answer", None),
-        // 10. Turn 4 step 2 final reply on `router/gpt-resp`
+        // 9. Turn 4 step 2 final reply on `router/gpt-resp` (0 extra LLM calls for recall_context!)
         responses_sse_text("turn 4 done after recall", None),
     ])));
 
@@ -448,7 +446,6 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
             tools_mode: None,
             ..Default::default()
         }),
-        recall_synthesis: Some(true),
         ..Default::default()
     });
 
@@ -545,12 +542,12 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
     let comp_res = sess.compact(None, Some(CompactOptions::new())).await.unwrap();
     assert!(comp_res.is_some());
 
-    // Purpose 5: `recall` synthesis triggered on overridden `router/gpt-resp` (`openai-responses` + `cred-openai`).
+    // Pure-local `recall_context` inside Turn 4 (`router/gpt-resp` -> 0 extra LLM calls).
     sess.submit("please recall c_1", None, None).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
 
     let reqs = captured.lock().unwrap().clone();
-    assert_eq!(reqs.len(), 10, "expected 10 live HTTP requests across all 5 purposes");
+    assert_eq!(reqs.len(), 9, "expected 9 live HTTP requests across all 4 purposes (0 LLM calls for recall_context)");
 
     // Req 0: Turn 1 step 1 -> openai-responses (`router/gpt-resp`)
     assert_eq!(reqs[0].path, "/openai/v1/responses?api=responses");
@@ -624,8 +621,8 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
     assert_eq!(reqs[6].path, "/anthropic/custom/messages?gw=default");
     assert_eq!(reqs[6].header("x-anthropic-custom"), Some("sk-anthropic-live"));
 
-    // Req 7, 8, 9: Turn 4 (`router/gpt-resp`) -> `recall` synthesis (`router/gpt-resp`) -> final reply
-    for i in [7, 8, 9] {
+    // Req 7, 8: Turn 4 step 1 (`router/gpt-resp`) -> pure-local recall -> final reply (`router/gpt-resp`)
+    for i in [7, 8] {
         assert_eq!(reqs[i].path, "/openai/v1/responses?api=responses");
         assert_eq!(reqs[i].header("authorization"), Some("Bearer sk-openai-live"));
         assert_eq!(reqs[i].header("x-model-route"), Some("resp"));
@@ -644,11 +641,10 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
             "cred-anth",
             "cred-openai",
             "cred-openai",
-            "cred-openai",
         ]
     );
 
-    // Verify usage accounting tracks canonical `<provider>/<slug>` keys AND all 5 sampling purposes!
+    // Verify usage accounting tracks canonical `<provider>/<slug>` keys AND all 4 sampling purposes (zero `recall`)!
     let usage = sess.usage(None, None).unwrap();
     let by_model: Vec<&str> = usage["byModel"]
         .as_array()
@@ -666,9 +662,10 @@ async fn live_multi_protocol_router_steer_reasoning_isolation_and_all_five_purpo
         .iter()
         .filter_map(|item| item["purpose"].as_str())
         .collect();
-    for p in ["turn", "sideband", "probe", "compaction", "recall"] {
+    for p in ["turn", "sideband", "probe", "compaction"] {
         assert!(by_purpose.contains(&p), "missing usage purpose {p}: {by_purpose:?}");
     }
+    assert!(!by_purpose.contains(&"recall"), "v2.0.0 must never record recall purpose: {by_purpose:?}");
 
     sess.close().await;
     srv.close().await;

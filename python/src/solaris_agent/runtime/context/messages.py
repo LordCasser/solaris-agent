@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from ...definitions.profile import DEFAULT_RECALL_SPINE_MAX_BYTES
 from ...llm.projection import is_same_origin_model, merge_event_text
 from ...records.media import format_omitted_image_placeholder
 from ..tools.image_artifact import project_parts_for_model
@@ -47,6 +48,15 @@ _CONFIGURE_GUIDANCE_LINE = (
     "(applies immediately on `idle`/`paused` without waking; queues safely for the next boundary on `active`).\n"
 )
 
+_RECALL_CONTEXT_PROMPT = (
+    "<recall_context>\n"
+    "Compacted history anchors include a `<unit_spine>` index of replaced units (`u_<N>`). To inspect exact archived details without guessing:\n"
+    "1. Search compacted units by keywords/identifiers: `recall_context({ query, cursor?, limit? })` (returns matching `unitId`s, `±1` neighbors, and `hitOffset` byte coordinates).\n"
+    "2. Read closed units in order: `recall_context({ startUnitId, endUnitId?, detail?, limit? })` (`detail: \"compact\"` folds large tool payloads with `resumeOffset`; follow `nextStartUnitId` when `hasMore` is true).\n"
+    "3. Read any folded message or tool-call arguments losslessly by UTF-8 byte slice: `recall_context({ messageIndex, callId?, offset?, limit? })`.\n"
+    "</recall_context>"
+)
+
 
 def _with_configure_guidance(block: str, can_configure: bool) -> str:
     if not can_configure:
@@ -73,6 +83,7 @@ def assemble_system_prompt(
     has_submit_output: bool = False,
     has_ask_user: bool = False,
     has_task_board: bool = False,
+    has_recall_context: bool = False,
     deferred_catalog_text: str | None = None,
     scheduling_limit: int | None = None,
 ) -> str:
@@ -126,6 +137,8 @@ def assemble_system_prompt(
         parts.append(ask_user_prompt())
     if has_task_board:
         parts.append(task_board_prompt())
+    if has_recall_context:
+        parts.append(_RECALL_CONTEXT_PROMPT)
     if deferred_catalog_text:
         parts.append(deferred_catalog_text)
     # P0-5: Inject schedulingGuidance ONCE and ONLY when toolScheduling is active AND tools exist!
@@ -302,9 +315,15 @@ def build_model_messages(
     hydrate_artifacts: bool = True,
     target_model_key: str | None = None,
     target_model_binding_hash: str | None = None,
+    spine_max_bytes: int = DEFAULT_RECALL_SPINE_MAX_BYTES,
 ) -> list[dict[str, Any]]:
     """Assemble full wire message list ``[system, ...effective_history, ...scheduling_deliveries]``."""
-    projected = project_effective_messages(raw_messages, compaction_view, staged_events)
+    projected = project_effective_messages(
+        raw_messages,
+        compaction_view,
+        staged_events,
+        spine_max_bytes=spine_max_bytes,
+    )
     wire = [{"role": "system", "content": system_prompt}]
     wire.extend(
         provider_tool_receipt_messages(

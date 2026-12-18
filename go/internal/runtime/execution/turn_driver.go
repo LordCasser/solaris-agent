@@ -9,15 +9,15 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/scheduler"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ConversationTurnDriver executes the complete 11-phase ReActLoop for a single conversation
@@ -765,6 +765,7 @@ func (d *ConversationTurnDriver) runTurnBody(ctx context.Context, turnID, reques
 				curRequestID,
 				sOut.reqRef,
 				sOut.batchEntries,
+				sOut.remainingInputTokens,
 				schedulingEnabled,
 				bRes.Profile,
 				schedTurn,

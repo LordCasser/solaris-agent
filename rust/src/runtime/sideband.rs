@@ -192,9 +192,6 @@ pub struct SidebandOptions {
     pub on_complete: Option<SidebandCompleteFn>,
     pub(crate) directive_builder: Option<DirectiveBuilderFn>,
     pub(crate) cancel: Option<tokio::sync::watch::Receiver<bool>>,
-    /// When `true`, returns `Ok(None)` with zero journal writes / model calls if the estimated
-    /// outbound wire payload exceeds the target model's `available_input_tokens`.
-    pub(crate) abort_if_over_budget: bool,
 }
 
 impl SidebandOptions {
@@ -210,7 +207,6 @@ impl SidebandOptions {
             on_complete: None,
             directive_builder: None,
             cancel: None,
-            abort_if_over_budget: false,
         }
     }
 
@@ -493,12 +489,16 @@ pub(crate) async fn run_sideband(
             };
 
         let budget = resolve_context_budget(profile, &entry, resolved_max_out);
+        let spine_max_bytes = profile.effective_recall_spine_max_bytes();
         let ws = st.journal.working_set();
         let comp_view = load_compaction_view(ws, conversation_id);
         let closed_end = st.journal.closed_boundary_index(conversation_id);
-        let raw_msgs = st
-            .journal
-            .load_conversation_active_window_messages(conversation_id, comp_view.as_ref())?;
+        let raw_msgs = if comp_view.is_some() && spine_max_bytes > 0 {
+            st.journal.load_conversation_messages(conversation_id)?
+        } else {
+            st.journal
+                .load_conversation_active_window_messages(conversation_id, comp_view.as_ref())?
+        };
         let closed_msgs: Vec<Value> = raw_msgs
             .into_iter()
             .filter(|m| m["index"].as_u64().unwrap_or(u64::MAX) < closed_end)
@@ -532,9 +532,10 @@ pub(crate) async fn run_sideband(
             Some(profile),
             eff_surface.skills(),
         );
-        // A tools-disabled sideband has no discovery entry points.
+        // A tools-disabled sideband has no discovery or recall entry points.
         let catalog_text = if opts.tools_mode == SidebandToolsMode::Disabled {
             assembled.has_search_tools = false;
+            assembled.has_recall_context = false;
             None
         } else {
             evaluate_skill_disclosure(Some(profile), &loaded_skill_ids, eff_surface.skills())
@@ -643,18 +644,15 @@ pub(crate) async fn run_sideband(
         let payload = match projected_override {
             Some(ref proj) => build_candidate_payload(proj, &prompt_text)?,
             None => {
-                let full_projected =
-                    project_effective_messages(&closed_msgs, comp_view.as_ref(), &staged);
+                let full_projected = project_effective_messages(
+                    &closed_msgs,
+                    comp_view.as_ref(),
+                    &staged,
+                    spine_max_bytes,
+                );
                 build_candidate_payload(&full_projected, &prompt_text)?
             }
         };
-
-        if opts.abort_if_over_budget
-            && (estimate_input_tokens(&payload, provider["type"].as_str()) as u64)
-                > budget.available_input_tokens
-        {
-            return Ok(None);
-        }
 
         let branch_id = st
             .journal

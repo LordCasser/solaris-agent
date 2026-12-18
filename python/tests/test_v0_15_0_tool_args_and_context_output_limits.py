@@ -351,9 +351,9 @@ def _chat_sse(*, text: str = "", tool_calls: list[dict[str, Any]] | None = None)
 
 
 def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "1.5.0"
-    assert SESSION_SCHEMA_VERSION == 7
-    assert INDEX_VERSION == 9
+    assert __version__ == "2.0.0"
+    assert SESSION_SCHEMA_VERSION == 8
+    assert INDEX_VERSION == 10
 
     assert TOOL_OUTPUT_BYTES_PER_TOKEN == DEF_BPT == 4
     assert DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO == DEF_RATIO == 0.10
@@ -386,7 +386,7 @@ def test_v0_15_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.5.0"' in pyproject
+    assert 'version = "2.0.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward imports, 0 SCCs)
@@ -1619,7 +1619,7 @@ def test_v0_15_0_load_skill_32k_vs_200k_and_recall_context_large_verbatim_overfl
         finally:
             await srv200.close()
 
-        # 8c. recall_context large verbatim overflow: store_evidence + p1. + exact-schema preview + reconstruction!
+        # 8c. recall_context large range -> terminal self-capping (zero p1. overflow!) + lossless MessageSlice reconstruction!
         p_rec = define_profile(
             id="prec",
             instructions="Recall test",
@@ -1627,8 +1627,8 @@ def test_v0_15_0_load_skill_32k_vs_200k_and_recall_context_large_verbatim_overfl
             context={"compaction": {"backgroundTriggerRatio": 0.75, "blockingLimitRatio": 0.95}},
             limits={"maxTurnSteps": 20},
         )
-        recall_chunks: list[str] = []
-        rec_state: dict[str, Any] = {"step": 0, "ref": None}
+        slice_chunks: dict[int, list[str]] = {0: [], 1: []}
+        rec_state: dict[str, Any] = {"step": 0, "target_idx": 0}
         big_user_hist_1 = "HIST_MSG_1_" + ("H" * 16_000)
         big_asst_hist_1 = "ASST_MSG_1_" + ("A" * 16_000)
 
@@ -1662,38 +1662,32 @@ def test_v0_15_0_load_skill_32k_vs_200k_and_recall_context_large_verbatim_overfl
                 raw_rc = tmsgs[-1]["content"]
                 assert serialized_inner_json_bytes(raw_rc) <= 13_107
                 parsed_rc = json.loads(raw_rc)
-                assert set(parsed_rc.keys()) == {
-                    "mode",
-                    "startUnitId",
-                    "endUnitId",
-                    "startMsgIndex",
-                    "endMsgIndex",
-                    "truncated",
-                    "artifactRef",
-                    "totalBytes",
-                    "nextOffset",
-                    "preview",
-                    "hint",
-                }
-                assert parsed_rc["mode"] == "verbatim"
-                assert parsed_rc["truncated"] is True
-                assert parsed_rc["artifactRef"].startswith("p1.")
-                assert '"limit":13107' in parsed_rc["hint"]
-                recall_chunks.append(parsed_rc["preview"])
-                rec_state["ref"] = parsed_rc["artifactRef"]
+                assert parsed_rc["mode"] == "range"
+                assert "artifactRef" not in parsed_rc  # terminal self-capping: zero p1. overflow!
+                assert len(parsed_rc["units"]) >= 1
+                # Reconstruct both messages losslessly via MessageSlice mode!
                 rec_state["step"] = 4
+                rec_state["target_idx"] = 0
                 return {
                     "stop": "tools",
-                    "toolCalls": [{"id": "ra_rc_1", "name": "read_artifact", "arguments": json.dumps({"artifactRef": rec_state["ref"], "offset": parsed_rc["nextOffset"]})}],
+                    "toolCalls": [{"id": "rs_0_0", "name": "recall_context", "arguments": json.dumps({"messageIndex": 0, "offset": 0})}],
                 }
             raw_pg = tmsgs[-1]["content"]
             assert serialized_inner_json_bytes(raw_pg) <= 13_107
             pg = json.loads(raw_pg)
-            recall_chunks.append(pg["text"])
+            assert pg["mode"] == "message_slice"
+            tidx = rec_state["target_idx"]
+            slice_chunks[tidx].append(pg["text"])
             if not pg["done"]:
                 return {
                     "stop": "tools",
-                    "toolCalls": [{"id": f"ra_rc_{len(tmsgs)}", "name": "read_artifact", "arguments": json.dumps({"artifactRef": rec_state["ref"], "offset": pg["nextOffset"]})}],
+                    "toolCalls": [{"id": f"rs_{tidx}_{len(tmsgs)}", "name": "recall_context", "arguments": json.dumps({"messageIndex": tidx, "offset": pg["nextOffset"]})}],
+                }
+            if tidx == 0:
+                rec_state["target_idx"] = 1
+                return {
+                    "stop": "tools",
+                    "toolCalls": [{"id": "rs_1_0", "name": "recall_context", "arguments": json.dumps({"messageIndex": 1, "offset": 0})}],
                 }
             return {"text": "recalled-all", "stop": "stop"}
 
@@ -1714,16 +1708,12 @@ def test_v0_15_0_load_skill_32k_vs_200k_and_recall_context_large_verbatim_overfl
             await srec.when_idle(timeout_s=10.0)
             assert srec.turns("main")[-1]["output"] == "recalled-all"
 
-            # Verify full JSON reconstructed byte-for-byte AND evidence offloaded via store_evidence!
-            reconstructed_recall = json.loads("".join(recall_chunks))
-            assert reconstructed_recall["mode"] == "verbatim"
-            assert reconstructed_recall["messages"][0]["content"] == big_user_hist_1
-            assert reconstructed_recall["messages"][1]["content"] == big_asst_hist_1
-            rc_fact = next(f for f in srec.tool_facts("main") if f["name"] == "recall_context")
-            assert isinstance(rc_fact.get("continuation"), dict)
-            rc_call_rec = srec._journal.records.get(f"call:{rc_fact['callRef']}")
-            assert isinstance(rc_call_rec["evidence"].get("artifactRef"), str)
-            assert "value" not in rc_call_rec["evidence"]
+            # Verify both messages reconstructed byte-for-byte via MessageSlice with zero p1. overflow continuation!
+            assert "".join(slice_chunks[0]) == big_user_hist_1
+            assert "".join(slice_chunks[1]) == big_asst_hist_1
+            rc_facts = [f for f in srec.tool_facts("main") if f["name"] == "recall_context"]
+            assert len(rc_facts) >= 3
+            assert all(f.get("continuation") is None for f in rc_facts)
             _assert_all_journal_rows_under_1mib(_session_paths(tmp_path / "recall_srv", "s-rec").journal_path)
             await srec.close()
         finally:

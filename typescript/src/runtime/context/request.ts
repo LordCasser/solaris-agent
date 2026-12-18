@@ -17,7 +17,7 @@ import { providerToolReceiptMessages, type LogicalModelMessage } from './message
 import { schedulingMessages, type ScheduleHistoryEntry, type ScheduleProjection } from '../scheduler/scheduleProjection.js';
 import { resolveModelMessagesModalities } from '../tools/imageArtifact.js';
 
-export type RequestPurpose = 'turn' | 'sideband' | 'probe' | 'compaction' | 'recall';
+export type RequestPurpose = 'turn' | 'sideband' | 'probe' | 'compaction';
 
 export type Layer7NoticeName = 'task_board_notice' | 'tool_changes_notice';
 

@@ -4,11 +4,11 @@ import (
 	"context"
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/observation"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/observation"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
 )
 
 // WatchOptions configures Session.Watch and ConversationHandle.Watch.

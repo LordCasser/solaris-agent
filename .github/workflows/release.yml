@@ -242,9 +242,9 @@ jobs:
             echo "## Solaris Agent ${RELEASE_TAG}"
             echo ""
             if [[ "$SCOPE" == "all" ]]; then
-              echo "Aligned release covering TypeScript, Python, Rust, and Go SDKs (\`Apache-2.0\`, \`SESSION_SCHEMA_VERSION = 7\`)."
+              echo "Aligned release covering TypeScript, Python, Rust, and Go SDKs (\`Apache-2.0\`, \`SESSION_SCHEMA_VERSION = 8\`)."
             else
-              echo "\`${SCOPE}\` SDK release \`${RELEASE_VERSION}\` aligned to the shared root spec baseline (\`Apache-2.0\`, \`SESSION_SCHEMA_VERSION = 7\`)."
+              echo "\`${SCOPE}\` SDK release \`${RELEASE_VERSION}\` aligned to the shared root spec baseline (\`Apache-2.0\`, \`SESSION_SCHEMA_VERSION = 8\`)."
             fi
             echo ""
             echo "See [CHANGELOG.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/CHANGELOG.md) and [docs/release.md](https://github.com/LordCasser/solaris-agent/blob/${RELEASE_TAG}/docs/release.md) for full details."
@@ -282,12 +282,20 @@ jobs:
           EOF
             fi
             if [[ "$SCOPE" == "all" || "$SCOPE" == "go" ]]; then
+              GO_MAJOR="${RELEASE_VERSION%%.*}"
+              if (( GO_MAJOR >= 2 )); then
+                GO_CORE_MOD="github.com/LordCasser/solaris-agent/go/v${GO_MAJOR}"
+                GO_MCP_MOD="github.com/LordCasser/solaris-agent/go/mcp/v${GO_MAJOR}"
+              else
+                GO_CORE_MOD="github.com/LordCasser/solaris-agent/go"
+                GO_MCP_MOD="github.com/LordCasser/solaris-agent/go/mcp"
+              fi
               cat <<EOF
           #### Go (Go Module Proxy)
           \`\`\`sh
-          go get github.com/LordCasser/solaris-agent/go@v${RELEASE_VERSION}
+          go get ${GO_CORE_MOD}@v${RELEASE_VERSION}
           # Optional stdio MCP sub-module:
-          go get github.com/LordCasser/solaris-agent/go/mcp@v${RELEASE_VERSION}
+          go get ${GO_MCP_MOD}@v${RELEASE_VERSION}
           \`\`\`
 
           EOF

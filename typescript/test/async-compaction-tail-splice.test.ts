@@ -76,7 +76,6 @@ test('background compaction runs detached at soft watermark, splices concurrent 
         backgroundTriggerRatio: 0.40,
         blockingLimitRatio: 0.95,
       },
-      recall: { synthesis: true },
     },
   });
 

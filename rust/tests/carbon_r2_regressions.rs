@@ -622,7 +622,6 @@ async fn r2_p1_5_blocking_compaction_second_pass_never_joins_stale_completed_ent
     let mut p = ProfileOptions::new("main", "Compaction race test", "prov/ctx");
     p.context = Some(ContextOptions {
         headroom_tokens: None,
-        recall_synthesis: Some(false),
         compaction: Some(CompactionOptions {
             model: None,
             background_trigger_ratio: Some(0.30),

@@ -76,7 +76,9 @@ def test_p0_10_p0_b_p2_1_two_generation_compaction_zero_system_and_exact_recall(
             assert v1["generation"] == 1
             assert v1["entries"][0]["kind"] == "compact"
             assert v1["entries"][0]["summaryId"] == "c_1"
-            assert "u_1" in v1["entries"][0]["unitRanges"]
+            assert isinstance(v1["entries"][0]["unitRanges"], list)
+            assert any(r["unitId"] == "u_1" for r in v1["entries"][0]["unitRanges"])
+            assert "summaryRanges" not in v1["entries"][0]
             assert v1["afterTokens"] < v1["beforeTokens"]
 
             # Add more turns and run Generation 2 progressive compaction!
@@ -90,8 +92,9 @@ def test_p0_10_p0_b_p2_1_two_generation_compaction_zero_system_and_exact_recall(
             assert v2["generation"] == 2
             # P0-B: Separate monotonic c_<N> namespace -> c_2, NEVER collides with u_<N>!
             assert v2["entries"][0]["summaryId"] == "c_2"
-            assert "c_1" in v2["entries"][0]["unitRanges"]
-            assert "u_1" in v2["entries"][0]["unitRanges"]
+            assert any(r["unitId"] == "c_1" for r in v2["entries"][0].get("summaryRanges", []))
+            assert any(r["unitId"] == "u_1" for r in v2["entries"][0]["unitRanges"])
+            assert all(r["unitId"].startswith("u_") for r in v2["entries"][0]["unitRanges"])
 
             # P2-1: Next model call MUST contain ZERO mid-history role: 'system' messages!
             reqs_before_recall = len(proto.requests)
@@ -103,16 +106,16 @@ def test_p0_10_p0_b_p2_1_two_generation_compaction_zero_system_and_exact_recall(
             assert any(
                 m.get("role") == "event"
                 and m.get("event") == "compacted_context_anchor"
-                and "c_2" in m.get("content", "")
+                and '<compacted_context unit="c_2"' in m.get("content", "")
                 for m in sent_msgs
             )
 
-            # P0-B: recall_context(u_1..u_2) resolves exact sub-unit range with 0 extra LLM calls (verbatim fast path)!
+            # P0-B: recall_context(u_1..u_2) resolves exact sub-unit range with 0 extra LLM calls (pure local Range mode)!
             rc_fact = next(f for f in sess.tool_facts("main") if f["name"] == "recall_context")
             assert rc_fact["status"] == "succeeded"
             rc_val = sess.tool_value(rc_fact["callRef"])
-            assert rc_val["synthesized"] is False
-            assert "ALPHA_FACT_111" in json.dumps(rc_val["messages"])
+            assert rc_val["mode"] == "range"
+            assert "ALPHA_FACT_111" in json.dumps(rc_val["units"])
 
             # Cross-namespace physical-order recall (c_1 .. u_5) works cleanly without numeric-suffix rejection!
             await sess.submit("recall:c_1:u_5")

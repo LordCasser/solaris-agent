@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { deriveContextUnits, projectEffectiveMessages } from '../src/runtime/context/units.js';
 import { validateAndMaterializePlan } from '../src/runtime/context/compactionPlan.js';
-import { readCompactedUnitRange } from '../src/runtime/context/recall.js';
+import { executeRecallContext, parseRecallArguments } from '../src/runtime/context/recall.js';
 import type { StoredMessage } from '../src/records/conversation.js';
 
 function makeRawHistory(): StoredMessage[] {
@@ -171,25 +171,33 @@ test('validateAndMaterializePlan enforces exact contiguous partition, >=1 compac
   assert.equal(projected[3]!.content, 'Concurrent tail user msg');
 
   // Exact coordinate recall (`u_1..u_3`) and sub-unit recall (`u_2..u_2`) restore exact underlying verbatim messages without any model call
-  const recalled = readCompactedUnitRange({
+  const recalledRes = executeRecallContext({
+    conversationId: 'main',
     rawMessages: extended,
     activeView: valid.view,
-    startUnitId: 'u_1',
-    endUnitId: 'u_3',
-    maxJsonBytes: 16384,
-  });
-  assert.equal(recalled.messages.length, 5);
-  assert.ok(recalled.messages.some(m => m.index === 2 && m.content.startsWith('R1:')));
-  assert.ok(recalled.messages.some(m => m.index === 3 && m.content.startsWith('R2:')));
+    args: parseRecallArguments({ startUnitId: 'u_1', endUnitId: 'u_3', detail: 'full' }),
+    effectiveRecallBudget: 16384,
+  }).result;
+  assert.equal(recalledRes.mode, 'range');
+  if (recalledRes.mode === 'range') {
+    const recalledMsgs = recalledRes.units.flatMap(u => u.status === 'compacted' ? u.messages : []);
+    assert.equal(recalledMsgs.length, 5);
+    assert.ok(recalledMsgs.some(m => m.index === 2 && m.content.startsWith('R1:')));
+    assert.ok(recalledMsgs.some(m => m.index === 3 && m.content.startsWith('R2:')));
+  }
 
-  const subRecalled = readCompactedUnitRange({
+  const subRecalledRes = executeRecallContext({
+    conversationId: 'main',
     rawMessages: extended,
     activeView: valid.view,
-    startUnitId: 'u_2',
-    endUnitId: 'u_2',
-    maxJsonBytes: 16384,
-  });
-  assert.deepEqual(subRecalled.messages.map(m => m.index), [1, 2, 3]);
+    args: parseRecallArguments({ startUnitId: 'u_2', endUnitId: 'u_2', detail: 'full' }),
+    effectiveRecallBudget: 16384,
+  }).result;
+  assert.equal(subRecalledRes.mode, 'range');
+  if (subRecalledRes.mode === 'range') {
+    const subMsgs = subRecalledRes.units.flatMap(u => u.status === 'compacted' ? u.messages : []);
+    assert.deepEqual(subMsgs.map(m => m.index), [1, 2, 3]);
+  }
 
   // Second-generation unit derivation separates compacted summary anchors (`c_1`) from atomic monotonic IDs (`u_4, u_5, u_6`):
   const gen2 = deriveContextUnits(extended, valid.view, i => i + 10);
@@ -222,18 +230,21 @@ test('validateAndMaterializePlan enforces exact contiguous partition, >=1 compac
   });
   assert.equal(gen2KeepSummary.ok, true);
   if (gen2KeepSummary.ok) {
-    const tailRecall = readCompactedUnitRange({
+    const tailRecall = executeRecallContext({
+      conversationId: 'main',
       rawMessages: extended,
       activeView: gen2KeepSummary.view,
-      allViews: [valid.view],
-      startUnitId: 'u_4',
-      endUnitId: 'u_6',
-      maxJsonBytes: 16384,
-    });
-    assert.deepEqual(tailRecall.messages.map(m => m.index), [5, 6, 7], 'MUST NOT bleed c_1 (msgs 0..4) into u_4..u_6');
+      args: parseRecallArguments({ startUnitId: 'u_4', endUnitId: 'u_6', detail: 'full' }),
+      effectiveRecallBudget: 16384,
+    }).result;
+    assert.equal(tailRecall.mode, 'range');
+    if (tailRecall.mode === 'range') {
+      const tailMsgs = tailRecall.units.flatMap(u => u.status === 'compacted' ? u.messages : []);
+      assert.deepEqual(tailMsgs.map(m => m.index), [5, 6, 7], 'MUST NOT bleed c_1 (msgs 0..4) into u_4..u_6');
+    }
   }
 
-  // P0-B Counterexample 2: Gen 2 compacts `[c_1, u_4, u_5]` (fromUnitId: 'c_1', toUnitId: 'u_5') and keeps `u_6`.
+  // P0-B Counterexample 2: Gen 2 compacts `[c_1, u_4, u_5]` (startUnitId: 'c_1', endUnitId: 'u_5') and keeps `u_6`.
   // Calling recall_context with the self-printed `{ startUnitId: "c_1", endUnitId: "u_5" }` MUST succeed and return msgs 0..6!
   const gen2FoldSummary = validateAndMaterializePlan({
     conversationId: 'main',
@@ -253,33 +264,38 @@ test('validateAndMaterializePlan enforces exact contiguous partition, >=1 compac
   });
   assert.equal(gen2FoldSummary.ok, true);
   if (gen2FoldSummary.ok) {
-    const foldedRecall = readCompactedUnitRange({
+    const foldedRecall = executeRecallContext({
+      conversationId: 'main',
       rawMessages: extended,
       activeView: gen2FoldSummary.view,
-      allViews: [valid.view],
-      startUnitId: 'c_1',
-      endUnitId: 'u_5',
-      maxJsonBytes: 16384,
-    });
-    assert.deepEqual(foldedRecall.messages.map(m => m.index), [0, 1, 2, 3, 4, 5, 6]);
+      args: parseRecallArguments({ startUnitId: 'c_1', endUnitId: 'u_5', detail: 'full' }),
+      effectiveRecallBudget: 16384,
+    }).result;
+    assert.equal(foldedRecall.mode, 'range');
+    if (foldedRecall.mode === 'range') {
+      const foldedMsgs = foldedRecall.units.flatMap(u => u.status === 'compacted' ? u.messages : []);
+      assert.deepEqual(foldedMsgs.map(m => m.index), [0, 1, 2, 3, 4, 5, 6]);
+    }
     // Inverted physical order (`u_5` -> `c_1`) MUST throw 400 invalid-arguments!
-    assert.throws(() => readCompactedUnitRange({
+    assert.throws(() => executeRecallContext({
+      conversationId: 'main',
       rawMessages: extended,
       activeView: gen2FoldSummary.view,
-      allViews: [valid.view],
-      startUnitId: 'u_5',
-      endUnitId: 'c_1',
-      maxJsonBytes: 16384,
+      args: parseRecallArguments({ startUnitId: 'u_5', endUnitId: 'c_1' }),
+      effectiveRecallBudget: 16384,
     }));
     // Nested atomic Gen 1 sub-unit (`u_2..u_2`) remains directly recallable even after folding `c_1` into `c_2`!
-    const nestedGen1 = readCompactedUnitRange({
+    const nestedGen1 = executeRecallContext({
+      conversationId: 'main',
       rawMessages: extended,
       activeView: gen2FoldSummary.view,
-      allViews: [valid.view],
-      startUnitId: 'u_2',
-      endUnitId: 'u_2',
-      maxJsonBytes: 16384,
-    });
-    assert.deepEqual(nestedGen1.messages.map(m => m.index), [1, 2, 3]);
+      args: parseRecallArguments({ startUnitId: 'u_2', endUnitId: 'u_2', detail: 'full' }),
+      effectiveRecallBudget: 16384,
+    }).result;
+    assert.equal(nestedGen1.mode, 'range');
+    if (nestedGen1.mode === 'range') {
+      const nestedMsgs = nestedGen1.units.flatMap(u => u.status === 'compacted' ? u.messages : []);
+      assert.deepEqual(nestedMsgs.map(m => m.index), [1, 2, 3]);
+    }
   }
 });

@@ -191,6 +191,15 @@ const COMMUNICATION_ONLY_PROMPT = [
   '</conversation_collaboration>',
 ].join('\n');
 
+export const RECALL_CONTEXT_GUIDANCE = [
+  '<recall_context>',
+  'Compacted history anchors include a `<unit_spine>` index of replaced units (`u_<N>`). To inspect exact archived details without guessing:',
+  '1. Search compacted units by keywords/identifiers: `recall_context({ query, cursor?, limit? })` (returns matching `unitId`s, `±1` neighbors, and `hitOffset` byte coordinates).',
+  '2. Read closed units in order: `recall_context({ startUnitId, endUnitId?, detail?, limit? })` (`detail: "compact"` folds large tool payloads with `resumeOffset`; follow `nextStartUnitId` when `hasMore` is true).',
+  '3. Read any folded message or tool-call arguments losslessly by UTF-8 byte slice: `recall_context({ messageIndex, callId?, offset?, limit? })`.',
+  '</recall_context>',
+].join('\n');
+
 export type AssembledCapabilities = {
   /** Exact active ToolDefinitions in 4-segment deterministic order:
    *  [1: eager static core] -> [2: built-in system] -> [3: eager dynamic groups] -> [4: admitted deferred]. */
@@ -389,6 +398,9 @@ export function assembleConversationCapabilities(inputs: AssemblyInputs): Assemb
     || hasOwnPersistedArtifacts;
   if (hasCompactedHistory) {
     systemTools.push(RECALL_CONTEXT_TOOL);
+    if (includeDeferredToolCatalog) {
+      layer4aSections.push(RECALL_CONTEXT_GUIDANCE);
+    }
   }
   if (shouldMountReadArtifact) {
     systemTools.push(READ_ARTIFACT_TOOL);

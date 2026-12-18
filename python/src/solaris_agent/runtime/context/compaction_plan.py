@@ -1,12 +1,13 @@
-"""CompactionPlanSchema and strict partition + net-token-reduction validator."""
+"""CompactionPlanSchema and strict partition + net-token-reduction validator (Schema v8)."""
 
 import json
 import math
 from typing import Any
 
-from ..prompts import selective_compaction_prompt
+from ...definitions.profile import DEFAULT_RECALL_SPINE_MAX_BYTES
 from ...records.media import estimate_image_tokens
 from ...records.runtime_event import build_compaction_anchor_event
+from ..prompts import selective_compaction_prompt
 from .units import build_logical_units
 
 COMPACTION_PLAN_SCHEMA: dict[str, Any] = {
@@ -59,36 +60,31 @@ def slice_compaction_view_for_prefix(
         elif s_idx > prefix_end_idx:
             suffix_entries.append(entry)
         elif entry.get("kind") == "keep":
-            unit_ids = list(entry.get("unitIds") or ())
-            unit_ranges = dict(entry.get("unitRanges") or {})
-            left_ids: list[str] = []
-            left_ranges: dict[str, dict[str, int]] = {}
-            right_ids: list[str] = []
-            right_ranges: dict[str, dict[str, int]] = {}
-            for uid in unit_ids:
-                r = unit_ranges.get(uid)
-                if not isinstance(r, dict):
+            left_ranges: list[dict[str, Any]] = []
+            right_ranges: list[dict[str, Any]] = []
+            for ur in entry.get("unitRanges") or ():
+                if not isinstance(ur, dict):
                     continue
-                if int(r["endMsgIndex"]) <= prefix_end_idx:
-                    left_ids.append(uid)
-                    left_ranges[uid] = dict(r)
+                if int(ur["endMsgIndex"]) <= prefix_end_idx:
+                    left_ranges.append(dict(ur))
                 else:
-                    right_ids.append(uid)
-                    right_ranges[uid] = dict(r)
-            if left_ids:
+                    right_ranges.append(dict(ur))
+            if left_ranges:
                 prefix_entries.append({
                     "kind": "keep",
-                    "unitIds": left_ids,
-                    "startMsgIndex": left_ranges[left_ids[0]]["startMsgIndex"],
-                    "endMsgIndex": left_ranges[left_ids[-1]]["endMsgIndex"],
+                    "startUnitId": left_ranges[0]["unitId"],
+                    "endUnitId": left_ranges[-1]["unitId"],
+                    "startMsgIndex": left_ranges[0]["startMsgIndex"],
+                    "endMsgIndex": left_ranges[-1]["endMsgIndex"],
                     "unitRanges": left_ranges,
                 })
-            if right_ids:
+            if right_ranges:
                 suffix_entries.append({
                     "kind": "keep",
-                    "unitIds": right_ids,
-                    "startMsgIndex": right_ranges[right_ids[0]]["startMsgIndex"],
-                    "endMsgIndex": right_ranges[right_ids[-1]]["endMsgIndex"],
+                    "startUnitId": right_ranges[0]["unitId"],
+                    "endUnitId": right_ranges[-1]["unitId"],
+                    "startMsgIndex": right_ranges[0]["startMsgIndex"],
+                    "endMsgIndex": right_ranges[-1]["endMsgIndex"],
                     "unitRanges": right_ranges,
                 })
         else:
@@ -180,11 +176,18 @@ def validate_and_materialize_compaction_plan(
     covered_through_seq: int | None = None,
     preserved_suffix_entries: list[dict[str, Any]] | None = None,
     original_existing_view: dict[str, Any] | None = None,
+    spine_max_bytes: int = DEFAULT_RECALL_SPINE_MAX_BYTES,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Validate partition completeness & net token reduction, returning ``(CompactionView, None)`` or ``(None, reason)``."""
-    units, next_u, next_c = build_logical_units(messages, existing_view)
+    units, next_u, next_c = build_logical_units(
+        messages,
+        existing_view,
+        spine_max_bytes=spine_max_bytes,
+    )
     if not units:
         return None, "no-units"
+
+    msg_by_index = {m["index"]: m for m in messages if isinstance(m, dict) and "index" in m}
 
     base_view = original_existing_view if isinstance(original_existing_view, dict) else existing_view
     if isinstance(base_view, dict):
@@ -228,50 +231,49 @@ def validate_and_materialize_compaction_plan(
                 isinstance(keep_preserved, list) and all(isinstance(r, str) for r in keep_preserved)
             ):
                 return None, "invalid-spans"
-            unit_ids: list[str] = []
-            unit_ranges: dict[str, dict[str, int]] = {}
+
+            keep_ranges: list[dict[str, Any]] = []
+
+            def _flush_keep_run() -> None:
+                nonlocal keep_ranges
+                if keep_ranges:
+                    entries.append({
+                        "kind": "keep",
+                        "startUnitId": keep_ranges[0]["unitId"],
+                        "endUnitId": keep_ranges[-1]["unitId"],
+                        "startMsgIndex": keep_ranges[0]["startMsgIndex"],
+                        "endMsgIndex": keep_ranges[-1]["endMsgIndex"],
+                        "unitRanges": keep_ranges,
+                    })
+                    keep_ranges = []
+
             for u in slice_units:
                 if u["kind"] == "compact":
                     # Preserve prior compact entry verbatim without flattening its summary.
-                    if unit_ids:
-                        entries.append({
-                            "kind": "keep",
-                            "unitIds": unit_ids,
-                            "startMsgIndex": unit_ranges[unit_ids[0]]["startMsgIndex"],
-                            "endMsgIndex": unit_ranges[unit_ids[-1]]["endMsgIndex"],
-                            "unitRanges": unit_ranges,
-                        })
-                        unit_ids = []
-                        unit_ranges = {}
-                    entries.append({
+                    _flush_keep_run()
+                    kept_compact: dict[str, Any] = {
                         "kind": "compact",
                         "summaryId": u["summaryId"],
                         "startUnitId": u["startUnitId"],
                         "endUnitId": u["endUnitId"],
                         "startMsgIndex": u["startMsgIndex"],
                         "endMsgIndex": u["endMsgIndex"],
-                        "coveredUnitIds": list(u["coveredUnitIds"]),
-                        "unitRanges": dict(u["unitRanges"]),
                         "summary": u["summary"],
                         "preservedRefs": list(u["preservedRefs"]),
-                    })
+                        "unitRanges": [dict(r) for r in (u.get("unitRanges") or ())],
+                    }
+                    if u.get("summaryRanges"):
+                        kept_compact["summaryRanges"] = [dict(r) for r in u["summaryRanges"]]
+                    entries.append(kept_compact)
                     projected_messages.extend(u["messages"])
                 else:
-                    uid = u["unitId"]
-                    unit_ids.append(uid)
-                    unit_ranges[uid] = {
-                        "startMsgIndex": u["startMsgIndex"],
-                        "endMsgIndex": u["endMsgIndex"],
-                    }
+                    keep_ranges.append({
+                        "unitId": u["unitId"],
+                        "startMsgIndex": int(u["startMsgIndex"]),
+                        "endMsgIndex": int(u["endMsgIndex"]),
+                    })
                     projected_messages.extend(u["messages"])
-            if unit_ids:
-                entries.append({
-                    "kind": "keep",
-                    "unitIds": unit_ids,
-                    "startMsgIndex": unit_ranges[unit_ids[0]]["startMsgIndex"],
-                    "endMsgIndex": unit_ranges[unit_ids[-1]]["endMsgIndex"],
-                    "unitRanges": unit_ranges,
-                })
+            _flush_keep_run()
         else:
             has_compact = True
             summary = span.get("summary")
@@ -287,39 +289,68 @@ def validate_and_materialize_compaction_plan(
 
             summary_id = f"c_{next_c}"
             next_c += 1
-            covered_ids: list[str] = []
-            merged_ranges: dict[str, dict[str, int]] = {}
+
+            leaf_ranges: list[dict[str, Any]] = []
+            seen_leaf: set[str] = set()
+            summary_ranges: list[dict[str, Any]] = []
+            seen_sum: set[str] = set()
+
             for u in slice_units:
-                covered_ids.append(u["unitId"])
-                for rid, rval in (u.get("unitRanges") or {}).items():
-                    merged_ranges[rid] = dict(rval)
-                merged_ranges[u["unitId"]] = {
-                    "startMsgIndex": u["startMsgIndex"],
-                    "endMsgIndex": u["endMsgIndex"],
-                }
-            merged_ranges[summary_id] = {
-                "startMsgIndex": s_msg,
-                "endMsgIndex": e_msg,
-            }
-            entries.append({
+                for ur in u.get("unitRanges") or ():
+                    if not isinstance(ur, dict):
+                        continue
+                    uid = str(ur["unitId"])
+                    if uid not in seen_leaf:
+                        seen_leaf.add(uid)
+                        leaf_ranges.append({
+                            "unitId": uid,
+                            "startMsgIndex": int(ur["startMsgIndex"]),
+                            "endMsgIndex": int(ur["endMsgIndex"]),
+                        })
+                if u["kind"] == "compact":
+                    for sr in u.get("summaryRanges") or ():
+                        if not isinstance(sr, dict):
+                            continue
+                        suid = str(sr["unitId"])
+                        if suid not in seen_sum:
+                            seen_sum.add(suid)
+                            summary_ranges.append({
+                                "unitId": suid,
+                                "startMsgIndex": int(sr["startMsgIndex"]),
+                                "endMsgIndex": int(sr["endMsgIndex"]),
+                            })
+                    suid = str(u["summaryId"])
+                    if suid not in seen_sum:
+                        seen_sum.add(suid)
+                        summary_ranges.append({
+                            "unitId": suid,
+                            "startMsgIndex": int(u["startMsgIndex"]),
+                            "endMsgIndex": int(u["endMsgIndex"]),
+                        })
+
+            leaf_ranges.sort(key=lambda r: (r["startMsgIndex"], r["unitId"]))
+            summary_ranges.sort(key=lambda r: (r["startMsgIndex"], r["unitId"]))
+
+            compact_entry: dict[str, Any] = {
                 "kind": "compact",
                 "summaryId": summary_id,
-                "startUnitId": slice_units[0]["unitId"],
-                "endUnitId": slice_units[-1]["unitId"],
+                "startUnitId": leaf_ranges[0]["unitId"] if leaf_ranges else slice_units[0]["unitId"],
+                "endUnitId": leaf_ranges[-1]["unitId"] if leaf_ranges else slice_units[-1]["unitId"],
                 "startMsgIndex": s_msg,
                 "endMsgIndex": e_msg,
-                "coveredUnitIds": covered_ids,
-                "unitRanges": merged_ranges,
                 "summary": summary.strip(),
                 "preservedRefs": preserved_list,
-            })
+                "unitRanges": leaf_ranges,
+            }
+            if summary_ranges:
+                compact_entry["summaryRanges"] = summary_ranges
+            entries.append(compact_entry)
+
+            # Use the exact same anchor + proportionally capped <unit_spine> formatter as live projection!
             anchor_msg = build_compaction_anchor_event(
-                summary_id=summary_id,
-                start_unit_id=slice_units[0]["unitId"],
-                end_unit_id=slice_units[-1]["unitId"],
-                summary=summary.strip(),
-                preserved_refs=preserved_list,
-                covered_unit_ids=covered_ids,
+                compact_entry,
+                msg_by_index,
+                spine_max_bytes=spine_max_bytes,
             )
             projected_messages.append(anchor_msg)
 

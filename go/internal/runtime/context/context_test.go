@@ -8,21 +8,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/estimate"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/prompts"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/estimate"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/prompts"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 func testSurfaceAndProfiles(t *testing.T) (*surface.HostSurfaceSnapshot, *definitions.ProfileDefinition, *definitions.ProfileDefinition) {
@@ -639,7 +638,16 @@ func TestFormatToolChangesNoticeBoundsEscapingAndWholeGroups(t *testing.T) {
 }
 
 func TestPartitionContextUnitsAllFiveKindsAndClosedExchanges(t *testing.T) {
-	anchor := rtcontext.BuildCompactedContextAnchorEvent("c_1", "u_1", "u_2", "prior summary", []string{"ref1"}, []string{"u_1", "u_2"})
+	anchor := rtcontext.BuildCompactedContextAnchorEvent(records.CompactionViewEntry{
+		Kind:          "compact",
+		SummaryID:     "c_1",
+		StartUnitID:   "u_1",
+		EndUnitID:     "u_2",
+		StartMsgIndex: 0,
+		EndMsgIndex:   0,
+		Summary:       "prior summary",
+		PreservedRefs: []string{"ref1"},
+	}, nil, definitions.DefaultRecallSpineMaxBytes)
 	msgs := []rtcontext.IndexedMessage{
 		{Index: 0, CommitSeq: 2, Message: anchor},
 		{Index: 1, CommitSeq: 3, Message: map[string]any{"index": 1, "role": "user", "content": "hi"}},
@@ -988,139 +996,125 @@ func TestSelectBoundedLateSettledAndMaterialize(t *testing.T) {
 }
 
 func TestRecallSearchReadAndReceiptFormatting(t *testing.T) {
-	units := []rtcontext.ContextUnit{
-		{
-			UnitID:        "c_1",
-			Kind:          rtcontext.UnitKindCompaction,
-			StartMsgIndex: 0,
-			EndMsgIndex:   3,
-			Summary:       "Investigated database deadlock in checkout service",
-			PreservedRefs: []string{"call_db_42"},
-			UnitRanges: map[string][2]uint64{
-				"u_1": {0, 1},
-				"u_2": {2, 3},
-				"c_1": {0, 3},
+	rawMsgs := []map[string]any{
+		{"index": uint64(0), "role": "user", "content": "Investigate database deadlock in checkout service"},
+		{"index": uint64(1), "role": "assistant", "content": "Found row lock contention in checkout service"},
+		{"index": uint64(2), "role": "user", "content": "Check payment timeout logs"},
+		{"index": uint64(3), "role": "assistant", "content": strings.Repeat("archived verbatim database trace line 0123456789\n", 500)},
+		{"index": uint64(4), "role": "event", "event": records.EventDelegationSettled, "content": "payment timeout resolved"},
+	}
+	indexed := make([]rtcontext.IndexedMessage, len(rawMsgs))
+	for i, m := range rawMsgs {
+		indexed[i] = rtcontext.IndexedMessage{Index: uint64(i), CommitSeq: uint64(i + 2), Message: m}
+	}
+	compView := &records.CompactionViewRecord{
+		ViewID:                 "cv_1",
+		ConversationID:         "main",
+		CoveredThroughSeq:      5,
+		CoveredThroughMsgIndex: 3,
+		Entries: []records.CompactionViewEntry{
+			{
+				Kind:          "compact",
+				SummaryID:     "c_1",
+				StartUnitID:   "u_1",
+				EndUnitID:     "u_4",
+				StartMsgIndex: 0,
+				EndMsgIndex:   3,
+				Summary:       "Investigated database deadlock in checkout service",
+				PreservedRefs: []string{"call_db_42"},
+				UnitRanges: []records.CompactionUnitRange{
+					{UnitID: "u_1", StartMsgIndex: 0, EndMsgIndex: 0},
+					{UnitID: "u_2", StartMsgIndex: 1, EndMsgIndex: 1},
+					{UnitID: "u_3", StartMsgIndex: 2, EndMsgIndex: 2},
+					{UnitID: "u_4", StartMsgIndex: 3, EndMsgIndex: 3},
+				},
 			},
 		},
-		{
-			UnitID:        "u_3",
-			Kind:          rtcontext.UnitKindEvent,
-			StartMsgIndex: 4,
-			EndMsgIndex:   4,
-			Messages: []rtcontext.IndexedMessage{
-				{Index: 4, Message: map[string]any{"role": "event", "event": records.EventDelegationSettled, "content": "payment timeout resolved"}},
-			},
-			UnitRanges: map[string][2]uint64{"u_3": {4, 4}},
-		},
 	}
 
-	hits := rtcontext.SearchCompactedUnits(units, "deadlock checkout", 5)
-	if len(hits) != 1 || hits[0].UnitID != "c_1" {
-		t.Fatalf("unexpected search hits: %+v", hits)
-	}
-	allHits := rtcontext.SearchCompactedUnits(units, "*", 1)
-	if len(allHits) != 1 {
-		t.Fatalf("expected maxHits=1 cap, got %d", len(allHits))
-	}
-
-	// ReadCompactedUnitsByID matches nested compacted u_2 inside c_1 and deduplicates!
-	read := rtcontext.ReadCompactedUnitsByID(units, []string{"u_3", "u_2", "c_1"})
-	if len(read) != 2 || read[0].UnitID != "c_1" || read[1].UnitID != "u_3" {
-		t.Fatalf("unexpected ReadCompactedUnitsByID result: %+v", read)
+	env := rtcontext.RecallExecutionEnv{
+		ConversationID: "main",
+		ArtifactsDir:   filepath.Join(t.TempDir(), "artifacts"),
+		RawMessages:    rawMsgs,
+		Indexed:        indexed,
+		CompactionView: compView,
+		BudgetBytes:    2_048,
 	}
 
-	// Pre-send budget preflight check.
-	if !rtcontext.ShouldFallbackToVerbatim(50_000, 40_000) {
-		t.Fatalf("expected fallback when synthesis estimate > availableInputBudget")
-	}
-	if rtcontext.ShouldFallbackToVerbatim(30_000, 40_000) {
-		t.Fatalf("expected no fallback when synthesis estimate <= availableInputBudget")
-	}
-
-	// FormatRecallReceipt: large (> 16 KiB) result offloads evidence AND produces bounded p1. preview!
-	artifactsDir := filepath.Join(t.TempDir(), "artifacts")
-	largePayload := strings.Repeat("archived verbatim database trace line 0123456789\n", 500)
-	res := rtcontext.RecallResult{
-		Mode:          "verbatim",
-		StartUnitID:   "u_1",
-		EndUnitID:     "u_2",
-		StartMsgIndex: 0,
-		EndMsgIndex:   3,
-		Messages: []map[string]any{
-			{"index": 0, "role": "user", "content": largePayload},
-		},
-		Synthesized: false,
-	}
-
-	detailed, err := rtcontext.FormatRecallReceiptDetailed(artifactsDir, "sess_1", "call_recall_1", res, 2_048)
+	// 1. Search mode finds deadlock checkout with BM25F and fits strictly inside 2048 B budget.
+	sPayload, sEncoded, err := rtcontext.ExecuteRecall(env, rtcontext.RecallArgs{
+		Mode:  rtcontext.RecallModeSearch,
+		Query: "deadlock checkout",
+	})
 	if err != nil {
-		t.Fatalf("FormatRecallReceiptDetailed failed: %v", err)
+		t.Fatalf("ExecuteRecall(search): %v", err)
 	}
-	if detailed.Evidence.ArtifactRef == "" {
-		t.Fatalf("expected > 16 KiB recall evidence offloaded to CAS artifact")
+	if util.SerializedInnerJSONBytes(sEncoded) > 2_048 {
+		t.Fatalf("search receipt exceeded budget 2048: got %d", util.SerializedInnerJSONBytes(sEncoded))
 	}
-	if detailed.Continuation == nil || !strings.HasPrefix(detailed.Continuation.P1, "p1.") {
-		t.Fatalf("expected p1. continuation on overflow, got %+v", detailed.Continuation)
-	}
-	if util.SerializedInnerJSONBytes(detailed.Content) > 2_048 {
-		t.Fatalf("recall preview receipt exceeded effectiveLimit 2048: got %d", util.SerializedInnerJSONBytes(detailed.Content))
+	hits, _ := sPayload["hits"].([]map[string]any)
+	if len(hits) == 0 || hits[0]["unitId"] != "u_1" {
+		t.Fatalf("expected top search hit u_1, got %#v", sPayload["hits"])
 	}
 
-	var parsed map[string]any
-	if err := json.Unmarshal([]byte(detailed.Content), &parsed); err != nil {
-		t.Fatalf("recall receipt is not valid JSON: %v", err)
-	}
-	if parsed["truncated"] != true || parsed["artifactRef"] != detailed.Continuation.P1 {
-		t.Fatalf("unexpected overflow envelope: %+v", parsed)
-	}
-	if !strings.Contains(parsed["hint"].(string), "read_artifact") {
-		t.Fatalf("expected read_artifact hint, got %q", parsed["hint"])
-	}
-	// Backing artifact file exists on disk!
-	if _, err := os.Stat(filepath.Join(artifactsDir, detailed.Continuation.Digest+".json")); err != nil {
-		t.Fatalf("expected continuation backing artifact on disk: %v", err)
-	}
-
-	// Wrapper FormatRecallReceipt returns identical content.
-	plain, err := rtcontext.FormatRecallReceipt(artifactsDir, "sess_1", "call_recall_1", res, 2_048)
-	if err != nil || plain != detailed.Content {
-		t.Fatalf("FormatRecallReceipt wrapper mismatch: err=%v", err)
-	}
-
-	// SynthesisStatus is preserved when set ("unavailable") and omitted when empty.
-	degraded := rtcontext.RecallResult{
-		Mode:            "verbatim",
-		StartUnitID:     "u_1",
-		EndUnitID:       "u_1",
-		StartMsgIndex:   0,
-		EndMsgIndex:     0,
-		Messages:        []map[string]any{{"index": 0, "role": "user", "content": "small"}},
-		Synthesized:     false,
-		SynthesisStatus: "unavailable",
-	}
-	degOut, err := rtcontext.FormatRecallReceiptDetailed(artifactsDir, "sess_1", "call_recall_deg", degraded, 4_096)
+	// Wildcard "*" honors limit=1 and issues watermark cursor rc1.*.
+	lim1 := 1
+	wPayload, wEncoded, err := rtcontext.ExecuteRecall(env, rtcontext.RecallArgs{
+		Mode:  rtcontext.RecallModeSearch,
+		Query: "*",
+		Limit: &lim1,
+	})
 	if err != nil {
-		t.Fatalf("FormatRecallReceiptDetailed degraded failed: %v", err)
+		t.Fatalf("ExecuteRecall(wildcard): %v", err)
 	}
-	var degMap map[string]any
-	if err := json.Unmarshal([]byte(degOut.Content), &degMap); err != nil {
-		t.Fatalf("unmarshal degraded recall receipt: %v", err)
+	if util.SerializedInnerJSONBytes(wEncoded) > 2_048 {
+		t.Fatalf("wildcard receipt exceeded budget 2048: got %d", util.SerializedInnerJSONBytes(wEncoded))
 	}
-	if degMap["synthesisStatus"] != "unavailable" {
-		t.Fatalf("expected synthesisStatus=unavailable, got %#v", degMap)
+	wHits, _ := wPayload["hits"].([]map[string]any)
+	if len(wHits) != 1 || wPayload["hasMore"] != true {
+		t.Fatalf("expected 1 wildcard hit with hasMore=true, got %#v", wPayload)
 	}
-	normal := degraded
-	normal.SynthesisStatus = ""
-	normOut, err := rtcontext.FormatRecallReceiptDetailed(artifactsDir, "sess_1", "call_recall_norm", normal, 4_096)
+	nextCur, _ := wPayload["nextCursor"].(string)
+	if !strings.HasPrefix(nextCur, "rc1.") {
+		t.Fatalf("expected rc1.* nextCursor, got %q", nextCur)
+	}
+
+	// 2. Range mode folds huge message u_4 cleanly inside 2048 B with zero p1. wrapping.
+	rPayload, rEncoded, err := rtcontext.ExecuteRecall(env, rtcontext.RecallArgs{
+		Mode:        rtcontext.RecallModeRange,
+		StartUnitID: "c_1",
+		EndUnitID:   "c_1",
+		Detail:      rtcontext.RecallDetailCompact,
+	})
 	if err != nil {
-		t.Fatalf("FormatRecallReceiptDetailed normal failed: %v", err)
+		t.Fatalf("ExecuteRecall(range): %v", err)
 	}
-	var normMap map[string]any
-	if err := json.Unmarshal([]byte(normOut.Content), &normMap); err != nil {
-		t.Fatalf("unmarshal normal recall receipt: %v", err)
+	if util.SerializedInnerJSONBytes(rEncoded) > 2_048 {
+		t.Fatalf("range receipt exceeded budget 2048: got %d", util.SerializedInnerJSONBytes(rEncoded))
 	}
-	if _, exists := normMap["synthesisStatus"]; exists {
-		t.Fatalf("expected empty synthesisStatus omitted, got %#v", normMap)
+	if _, hasTrunc := rPayload["truncated"]; hasTrunc {
+		t.Fatalf("v2.0.0 recall_context MUST NOT emit legacy truncated/p1. overflow envelope: %#v", rPayload)
+	}
+	if _, hasArt := rPayload["artifactRef"]; hasArt {
+		t.Fatalf("v2.0.0 recall_context MUST NOT emit secondary p1. artifactRef: %#v", rPayload)
+	}
+
+	// 3. MessageSlice mode slices huge archived message #3 losslessly within budget.
+	idx3 := uint64(3)
+	off0 := 0
+	mPayload, mEncoded, err := rtcontext.ExecuteRecall(env, rtcontext.RecallArgs{
+		Mode:         rtcontext.RecallModeSlice,
+		MessageIndex: &idx3,
+		Offset:       &off0,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRecall(messageSlice): %v", err)
+	}
+	if util.SerializedInnerJSONBytes(mEncoded) > 2_048 {
+		t.Fatalf("messageSlice receipt exceeded budget 2048: got %d", util.SerializedInnerJSONBytes(mEncoded))
+	}
+	if mPayload["done"] != false {
+		t.Fatalf("expected done=false slicing huge message under 2048 B budget, got %#v", mPayload)
 	}
 }
 
@@ -1284,8 +1278,8 @@ func TestMultiGenCompactionPlanErrorsAndBuildLayer7Notices(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gen2 compaction failed: %v", err)
 	}
-	if mat2.View.Entries[0].SummaryUnitID != "c_2" {
-		t.Fatalf("expected monotonic summaryUnitId c_2, got %q", mat2.View.Entries[0].SummaryUnitID)
+	if mat2.View.Entries[0].SummaryID != "c_2" || mat2.View.Entries[0].Kind != "compact" {
+		t.Fatalf("expected monotonic summaryId c_2, got %+v", mat2.View.Entries[0])
 	}
 	// ResolveUnitPhysicalRange resolves historical nested u_1 through gen 2 view!
 	sIdx, eIdx, ok := rtcontext.ResolveUnitPhysicalRange("u_1", msgsGen2, &mat2.View)
@@ -1310,7 +1304,7 @@ func TestMultiGenCompactionPlanErrorsAndBuildLayer7Notices(t *testing.T) {
 	profTB.TaskBoard = &tbCfg
 
 	_, err = j.Append([]storage.Change{
-		{ID: records.SessionMetaKey, Value: map[string]any{"sessionId": "sess_l7", "schemaVersion": 7, "rootConversationId": "main", "foregroundConversationId": "main", "createdAt": "2026-01-01T00:00:00.000Z"}},
+		{ID: records.SessionMetaKey, Value: map[string]any{"sessionId": "sess_l7", "schemaVersion": records.SessionSchemaVersion, "rootConversationId": "main", "foregroundConversationId": "main", "createdAt": "2026-01-01T00:00:00.000Z"}},
 		{ID: records.TaskBoardKey("main"), Value: map[string]any{
 			"conversationId":       "main",
 			"rev":                  1,
@@ -1725,32 +1719,38 @@ func TestB_P1_31_ImageTokenEstimationAndUnlockedHydration(t *testing.T) {
 }
 
 func TestB_P1_32_RecallArgumentsValidationAndBuildVerbatimExcerpt(t *testing.T) {
-	// 1. ParseRecallArguments accepts { startUnitId, endUnitId, question? } and rejects unknown/invalid fields.
-	s, e, q, err := rtcontext.ParseRecallArguments(map[string]any{
+	// 1. ParseRecallArguments accepts flat 3-mode args and strictly rejects conflicts, removed fields, and unknown keys.
+	parsedRange, err := rtcontext.ParseRecallArguments(map[string]any{
 		"startUnitId": "u_1",
 		"endUnitId":   "u_3",
 	})
-	if err != nil || s != "u_1" || e != "u_3" || q != "" {
-		t.Fatalf("unexpected parse result: (%q, %q, %q, %v)", s, e, q, err)
+	if err != nil || parsedRange.Mode != rtcontext.RecallModeRange || parsedRange.StartUnitID != "u_1" || parsedRange.EndUnitID != "u_3" || parsedRange.Detail != rtcontext.RecallDetailCompact {
+		t.Fatalf("unexpected range parse result: %+v err=%v", parsedRange, err)
 	}
 
-	s, e, q, err = rtcontext.ParseRecallArguments(map[string]any{
+	parsedSingle, err := rtcontext.ParseRecallArguments(map[string]any{
 		"startUnitId": "c_1",
-		"endUnitId":   "u_4",
-		"question":    "  exact patch diff?  ",
+		"detail":      "full",
 	})
-	if err != nil || s != "c_1" || e != "u_4" || q != "exact patch diff?" {
-		t.Fatalf("unexpected parse with question: (%q, %q, %q, %v)", s, e, q, err)
+	if err != nil || parsedSingle.Mode != rtcontext.RecallModeRange || parsedSingle.StartUnitID != "c_1" || parsedSingle.EndUnitID != "c_1" || parsedSingle.Detail != rtcontext.RecallDetailFull {
+		t.Fatalf("unexpected single-unit range parse: %+v err=%v", parsedSingle, err)
 	}
 
-	// Whitespace-only question normalizes to "" (pure coordinate mode).
-	_, _, q, err = rtcontext.ParseRecallArguments(map[string]any{
-		"startUnitId": "u_1",
-		"endUnitId":   "u_2",
-		"question":    "   \t\n ",
+	parsedSearch, err := rtcontext.ParseRecallArguments(map[string]any{
+		"query": "  deadlock  ",
 	})
-	if err != nil || q != "" {
-		t.Fatalf("expected whitespace-only question normalized to empty, got q=%q err=%v", q, err)
+	if err != nil || parsedSearch.Mode != rtcontext.RecallModeSearch || parsedSearch.Query != "deadlock" {
+		t.Fatalf("unexpected search parse: %+v err=%v", parsedSearch, err)
+	}
+
+	parsedSlice, err := rtcontext.ParseRecallArguments(map[string]any{
+		"messageIndex": 2,
+		"callId":       "call_1",
+		"offset":       0,
+		"limit":        1024,
+	})
+	if err != nil || parsedSlice.Mode != rtcontext.RecallModeSlice || parsedSlice.MessageIndex == nil || *parsedSlice.MessageIndex != 2 || parsedSlice.CallID != "call_1" {
+		t.Fatalf("unexpected messageSlice parse: %+v err=%v", parsedSlice, err)
 	}
 
 	for _, bad := range []struct {
@@ -1758,28 +1758,35 @@ func TestB_P1_32_RecallArgumentsValidationAndBuildVerbatimExcerpt(t *testing.T) 
 		raw  map[string]any
 	}{
 		{"nil", nil},
-		{"missing_end", map[string]any{"startUnitId": "u_1"}},
+		{"empty", map[string]any{}},
 		{"blank_start", map[string]any{"startUnitId": "   ", "endUnitId": "u_2"}},
 		{"blank_end", map[string]any{"startUnitId": "u_1", "endUnitId": ""}},
-		{"non_string_question", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "question": 123}},
-		{"unknown_legacy_query", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "query": "foo"}},
+		{"removed_question", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "question": "what?"}},
+		{"conflict_query_and_range", map[string]any{"startUnitId": "u_1", "query": "foo"}},
+		{"conflict_query_and_slice", map[string]any{"query": "foo", "messageIndex": 0}},
 		{"unknown_summaryId", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "summaryId": "c_1"}},
 		{"unknown_extra_key", map[string]any{"startUnitId": "u_1", "endUnitId": "u_2", "extra": true}},
 	} {
 		t.Run("Reject_"+bad.name, func(t *testing.T) {
-			if _, _, _, err := rtcontext.ParseRecallArguments(bad.raw); !errors.IsCode(err, "invalid-arguments") {
+			if _, err := rtcontext.ParseRecallArguments(bad.raw); !errors.IsCode(err, "invalid-arguments") {
 				t.Fatalf("%s: expected 400 invalid-arguments, got %v", bad.name, err)
 			}
 		})
 	}
 
-	// 2. BuildVerbatimRecallExcerpt extracts deterministic verbatim excerpts across u_* and c_* coordinates
+	// 2. Range mode extracts deterministic verbatim excerpts across u_* and c_* coordinates
 	//    with ZERO model sampling, preserving native role:"event" + event and toolCalls.
+	rawMsgs := []map[string]any{
+		{"index": uint64(0), "role": "user", "content": "first prompt"},
+		{"index": uint64(1), "role": "assistant", "content": "first answer"},
+		{"index": uint64(2), "role": "event", "event": records.EventDelegationSettled, "content": `{"ok":true}`},
+		{"index": uint64(3), "role": "user", "content": "second prompt"},
+	}
 	indexed := []rtcontext.IndexedMessage{
-		{Index: 2, CommitSeq: 4, Message: map[string]any{"index": uint64(2), "role": "event", "event": records.EventDelegationSettled, "content": `{"ok":true}`}},
-		{Index: 0, CommitSeq: 2, Message: map[string]any{"index": uint64(0), "role": "user", "content": "first prompt"}},
-		{Index: 1, CommitSeq: 3, Message: map[string]any{"index": uint64(1), "role": "assistant", "content": "first answer"}},
-		{Index: 3, CommitSeq: 5, Message: map[string]any{"index": uint64(3), "role": "user", "content": "second prompt"}},
+		{Index: 2, CommitSeq: 4, Message: rawMsgs[2]},
+		{Index: 0, CommitSeq: 2, Message: rawMsgs[0]},
+		{Index: 1, CommitSeq: 3, Message: rawMsgs[1]},
+		{Index: 3, CommitSeq: 5, Message: rawMsgs[3]},
 	}
 	compView := &records.CompactionViewRecord{
 		ViewID:                 "cv_1",
@@ -1787,10 +1794,10 @@ func TestB_P1_32_RecallArgumentsValidationAndBuildVerbatimExcerpt(t *testing.T) 
 		CoveredThroughMsgIndex: 2,
 		Entries: []records.CompactionViewEntry{
 			{
-				Action:        "compact",
-				FromUnitID:    "u_1",
-				ToUnitID:      "u_3",
-				SummaryUnitID: "c_1",
+				Kind:          "compact",
+				StartUnitID:   "u_1",
+				EndUnitID:     "u_3",
+				SummaryID:     "c_1",
 				StartMsgIndex: 0,
 				EndMsgIndex:   2,
 				Summary:       "folded u_1..u_3",
@@ -1798,46 +1805,58 @@ func TestB_P1_32_RecallArgumentsValidationAndBuildVerbatimExcerpt(t *testing.T) 
 					{UnitID: "u_1", StartMsgIndex: 0, EndMsgIndex: 0},
 					{UnitID: "u_2", StartMsgIndex: 1, EndMsgIndex: 1},
 					{UnitID: "u_3", StartMsgIndex: 2, EndMsgIndex: 2},
-					{UnitID: "c_1", StartMsgIndex: 0, EndMsgIndex: 2},
 				},
 			},
 		},
 	}
 
-	res, serialized, err := rtcontext.BuildVerbatimRecallExcerpt("u_1", "u_3", indexed, compView)
-	if err != nil {
-		t.Fatalf("BuildVerbatimRecallExcerpt(u_1..u_3): %v", err)
-	}
-	if res.Mode != "verbatim" || res.Synthesized || res.StartMsgIndex != 0 || res.EndMsgIndex != 2 {
-		t.Fatalf("unexpected verbatim result metadata: %+v", res)
-	}
-	if len(res.Messages) != 3 {
-		t.Fatalf("expected 3 messages in ascending index order, got %d", len(res.Messages))
-	}
-	if res.Messages[0]["index"] != uint64(0) || res.Messages[1]["index"] != uint64(1) || res.Messages[2]["index"] != uint64(2) {
-		t.Fatalf("messages not sorted by ascending physical index: %+v", res.Messages)
-	}
-	if res.Messages[2]["role"] != "event" || res.Messages[2]["event"] != records.EventDelegationSettled {
-		t.Fatalf("native role:event metadata lost in verbatim excerpt: %+v", res.Messages[2])
-	}
-	if serialized == "" || !strings.Contains(serialized, "delegation_settled") {
-		t.Fatalf("unexpected serialized verbatim excerpt: %q", serialized)
+	env := rtcontext.RecallExecutionEnv{
+		ConversationID: "main",
+		RawMessages:    rawMsgs,
+		Indexed:        indexed,
+		CompactionView: compView,
+		BudgetBytes:    definitions.DefaultRecallMaxPageBytes,
 	}
 
-	// Exact coordinate read with omitted question MUST remain verbatim even with synthesis=true & huge size!
-	if !rtcontext.ShouldUseVerbatimRecall(true, "", rtcontext.InlineRecallMaxChars*5, 100, 100_000) {
-		t.Fatal("pure coordinate read with empty question MUST always stay verbatim (zero model sampling)")
+	res, serialized, err := rtcontext.ExecuteRecall(env, rtcontext.RecallArgs{
+		Mode:        rtcontext.RecallModeRange,
+		StartUnitID: "u_1",
+		EndUnitID:   "u_3",
+		Detail:      rtcontext.RecallDetailCompact,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteRecall(u_1..u_3): %v", err)
+	}
+	if res["mode"] != "range" || res["detail"] != "compact" || res["remainingUnits"] != 0 {
+		t.Fatalf("unexpected range result metadata: %+v", res)
+	}
+	unitsSlice, _ := res["units"].([]map[string]any)
+	if len(unitsSlice) != 3 {
+		t.Fatalf("expected 3 units in ascending order, got %d: %#v", len(unitsSlice), res["units"])
+	}
+	if serialized == "" || !strings.Contains(serialized, "delegation_settled") {
+		t.Fatalf("unexpected serialized range excerpt: %q", serialized)
 	}
 
 	// Inverted physical range rejected with 400 invalid-arguments (inverted-unit-range).
-	_, _, err = rtcontext.BuildVerbatimRecallExcerpt("u_3", "u_1", indexed, compView)
+	_, _, err = rtcontext.ExecuteRecall(env, rtcontext.RecallArgs{
+		Mode:        rtcontext.RecallModeRange,
+		StartUnitID: "u_3",
+		EndUnitID:   "u_1",
+		Detail:      rtcontext.RecallDetailCompact,
+	})
 	se, ok := errors.AsServiceError(err)
 	if !ok || se.Code != "invalid-arguments" || se.Details["reason"] != "inverted-unit-range" {
 		t.Fatalf("expected 400 invalid-arguments(inverted-unit-range), got %v", err)
 	}
 
 	// Unknown unit ID rejected with 404 recall-not-found.
-	if _, _, err := rtcontext.BuildVerbatimRecallExcerpt("u_1", "u_99", indexed, compView); !errors.IsCode(err, "recall-not-found") {
+	if _, _, err := rtcontext.ExecuteRecall(env, rtcontext.RecallArgs{
+		Mode:        rtcontext.RecallModeRange,
+		StartUnitID: "u_1",
+		EndUnitID:   "u_99",
+		Detail:      rtcontext.RecallDetailCompact,
+	}); !errors.IsCode(err, "recall-not-found") {
 		t.Fatalf("expected 404 recall-not-found, got %v", err)
 	}
 }

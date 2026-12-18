@@ -9,16 +9,16 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // PausedUnpairedHitlPlan holds the atomic journal mutations and surviving HITL calls produced

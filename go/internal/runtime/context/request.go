@@ -4,17 +4,17 @@ import (
 	"cmp"
 	"math"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/estimate"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/taskboard"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/estimate"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/taskboard"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // Layer7Notice represents one transient trailing Layer 7 runtime event notice
@@ -382,6 +382,7 @@ func AssembleModelRequest(input AssembleRequestInput) (wire.ModelRequest, Contex
 		sysInput.CanManageChildren = input.ToolEval.CanManageChildren
 		sysInput.CanComm = input.ToolEval.CanComm
 		sysInput.HasSubmitOutput = input.ToolEval.HasSubmitOutput
+		sysInput.HasRecallContext = (input.ToolEval.HasRecallContext || HasCompactEntry(input.CompactionView)) && input.ToolsMode != definitions.SidebandToolsDisabled
 		sysInput.HasAskUser = input.ToolEval.HasAskUser
 		sysInput.HasSearchTools = input.ToolEval.HasSearchTools && input.ToolsMode != definitions.SidebandToolsDisabled
 		sysInput.EffectiveDeferredPool = input.ToolEval.EffectiveDeferredPool
@@ -391,9 +392,12 @@ func AssembleModelRequest(input AssembleRequestInput) (wire.ModelRequest, Contex
 		sysInput.HasTaskBoard = input.Profile.TaskBoard != nil
 		sysInput.HasSubmitOutput = input.Profile.Completion.Mode == definitions.CompletionModeStrict ||
 			input.Profile.Completion.Mode == definitions.CompletionModeCollaborative
+		sysInput.HasRecallContext = HasCompactEntry(input.CompactionView) && input.ToolsMode != definitions.SidebandToolsDisabled
 		if convBinding != nil {
 			sysInput.HasAskUser = convBinding.AllowAskUser
 		}
+	} else {
+		sysInput.HasRecallContext = HasCompactEntry(input.CompactionView) && input.ToolsMode != definitions.SidebandToolsDisabled
 	}
 
 	sysPrompt := AssembleSystemPrompt(sysInput)
@@ -418,7 +422,11 @@ func AssembleModelRequest(input AssembleRequestInput) (wire.ModelRequest, Contex
 		}
 	}
 
-	projected := ProjectEffectiveMessages(input.RawMessages, input.CompactionView, stagedEvents)
+	spineMaxBytes := definitions.DefaultRecallSpineMaxBytes
+	if input.Profile != nil {
+		spineMaxBytes = input.Profile.Context.EffectiveRecallSpineMaxBytes()
+	}
+	projected := ProjectEffectiveMessagesWithSpine(input.RawMessages, input.CompactionView, stagedEvents, spineMaxBytes)
 	supportsImage := tools.ModelSupportsImage(entry)
 	projOpts := ProjectOptions{
 		ArtifactsDir:           input.ArtifactsDir,

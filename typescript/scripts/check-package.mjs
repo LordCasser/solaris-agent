@@ -43,6 +43,8 @@ import {
   DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
   DEFAULT_MODEL_ERROR_POLICY,
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
+  DEFAULT_RECALL_MAX_PAGE_BYTES,
+  DEFAULT_RECALL_SPINE_MAX_BYTES,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
   DEFAULT_WATCH_QUEUE_BYTES,
   DEFAULT_WATCH_QUEUE_ITEMS,
@@ -54,11 +56,14 @@ import {
   MAX_PARTIAL_OUTPUT_BLOCKS,
   MAX_PARTIAL_OUTPUT_REASONING_BYTES,
   MAX_PARTIAL_OUTPUT_TEXT_BYTES,
+  MAX_RECALL_MAX_PAGE_BYTES,
+  MAX_RECALL_SPINE_MAX_BYTES,
   MAX_TOOL_OUTPUT_BYTES,
   MAX_TOOL_OUTPUT_CONTEXT_RATIO,
   MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
   MIN_BATCH_PER_CALL_OUTPUT_BYTES,
   MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
+  MIN_RECALL_MAX_PAGE_BYTES,
   MIN_TOOL_OUTPUT_BYTES,
   MIN_WATCH_QUEUE_BYTES,
   MIN_WATCH_QUEUE_ITEMS,
@@ -86,7 +91,12 @@ import {
   validateProvider,
 } from 'solaris-agent';
 
-assert.equal(SESSION_SCHEMA_VERSION, 7);
+assert.equal(SESSION_SCHEMA_VERSION, 8);
+assert.equal(DEFAULT_RECALL_MAX_PAGE_BYTES, 16_384);
+assert.equal(MIN_RECALL_MAX_PAGE_BYTES, 2_048);
+assert.equal(MAX_RECALL_MAX_PAGE_BYTES, 65_536);
+assert.equal(DEFAULT_RECALL_SPINE_MAX_BYTES, 2_048);
+assert.equal(MAX_RECALL_SPINE_MAX_BYTES, 8_192);
 assert.equal(DEFAULT_MODEL_ERROR_POLICY, 'default');
 assert.equal(DEFAULT_MODEL_RETRY_MAX_ATTEMPTS, 4);
 assert.equal(RETRYABLE_MODEL_CODES.has('stream-idle-timeout'), true);
@@ -540,7 +550,7 @@ assert.ok(session.toolFacts({ branchId: branches[0].branchId, includeValues: fal
 const inspector = await server.inspectSession(session.sessionId);
 const inspView = inspector.view();
 assert.equal(inspView.sessionId, session.sessionId);
-assert.equal(inspView.schemaVersion, 7);
+assert.equal(inspView.schemaVersion, 8);
 assert.deepEqual(inspView.metadata, { title: 'Pkg Smoke', nested: { keepNull: null } });
 assert.equal(inspector.branches().length, 2);
 assert.equal(inspector.turns({ branchId: branches[0].branchId }).length, 1);
@@ -602,6 +612,8 @@ const CONSUMER_TS = `import {
   DEFAULT_MODEL_RETRY_MAX_ATTEMPTS,
   DEFAULT_MODEL_RETRY_MAX_DELAY_MS,
   DEFAULT_MODEL_RETRY_ON_MID_STREAM,
+  DEFAULT_RECALL_MAX_PAGE_BYTES,
+  DEFAULT_RECALL_SPINE_MAX_BYTES,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
   ERROR_CONTENT_MAX_BYTES,
   INVALID_STREAM_REASONS,
@@ -609,11 +621,14 @@ const CONSUMER_TS = `import {
   MAX_MODEL_RETRY_ATTEMPTS,
   MAX_MODEL_RETRY_INITIAL_DELAY_MS,
   MAX_MODEL_RETRY_MAX_DELAY_MS,
+  MAX_RECALL_MAX_PAGE_BYTES,
+  MAX_RECALL_SPINE_MAX_BYTES,
   MAX_TOOL_OUTPUT_BYTES,
   MAX_TOOL_OUTPUT_CONTEXT_RATIO,
   MAX_WATCH_TOOL_RAW_ARGUMENTS_BYTES,
   MIN_BATCH_PER_CALL_OUTPUT_BYTES,
   MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
+  MIN_RECALL_MAX_PAGE_BYTES,
   MIN_TOOL_OUTPUT_BYTES,
   ModelError,
   RETRYABLE_MODEL_CODES,
@@ -719,6 +734,7 @@ const CONSUMER_TS = `import {
   type ProviderModel,
   type ProxyConfig,
   type ReadArtifactOptions,
+  type RecallOptions,
   type RequestPurpose,
   type ResolveBindingFallback,
   type ResolveModelErrorPolicy,
@@ -908,6 +924,22 @@ export async function typeCheck(server: AgentServer): Promise<void> {
     // @ts-expect-error DelegationOptions.maxActiveChildren was renamed to maxOpenChildren with zero alias
     delegation: { maxActiveChildren: 2 },
   });
+  const recallOpts: RecallOptions = {
+    maxPageBytes: DEFAULT_RECALL_MAX_PAGE_BYTES,
+    spineMaxBytes: DEFAULT_RECALL_SPINE_MAX_BYTES,
+  };
+  void recallOpts;
+  void MIN_RECALL_MAX_PAGE_BYTES;
+  void MAX_RECALL_MAX_PAGE_BYTES;
+  void MAX_RECALL_SPINE_MAX_BYTES;
+  const _badRecallOpts: RecallOptions = {
+    // @ts-expect-error RecallOptions.synthesis was removed in v2.0.0 with zero alias
+    synthesis: true,
+  };
+  void _badRecallOpts;
+  // @ts-expect-error 'recall' purpose was removed from RequestPurpose in v2.0.0
+  const _badPurpose: RequestPurpose = 'recall';
+  void _badPurpose;
   const cfgPatch: ConfigureConversationPatch = { model: 'prov/fast', effort: null, maxOutputTokens: null };
   const configuredRec: Promise<ConfigureConversationResult> = session.conversations.configure('main', cfgPatch);
   const configuredViaHandle: Promise<ConfigureConversationResult> = handle.configure(cfgPatch);

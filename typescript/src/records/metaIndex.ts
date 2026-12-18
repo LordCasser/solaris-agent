@@ -165,11 +165,18 @@ function parseSidebandKey(key: string): { readonly conversationId: string; reado
 }
 
 const ARGUMENTS_INLINE_BYTES = 64 * 1024;
+const ARGUMENTS_MAX_BYTES = 1024 * 1024;
 
-function extractRawArgsArtifactRef(value: Record<string, unknown>): string | undefined {
-  if (typeof value.rawArguments === 'string' && value.rawArguments.startsWith('{') && value.rawArguments.endsWith('}')) {
+function extractRawArgsMeta(value: Record<string, unknown>): {
+  readonly argsArtifactRef?: string;
+  readonly argumentsBytes?: number;
+  readonly argumentsOversized?: true;
+} {
+  if (typeof value.rawArguments !== 'string') return {};
+  const raw = value.rawArguments;
+  if (raw.startsWith('{') && raw.endsWith('}')) {
     try {
-      const parsed: unknown = JSON.parse(value.rawArguments);
+      const parsed: unknown = JSON.parse(raw);
       if (isJsonObject(parsed)) {
         const keys = Object.keys(parsed);
         if (
@@ -182,14 +189,23 @@ function extractRawArgsArtifactRef(value: Record<string, unknown>): string | und
           && Number.isSafeInteger(parsed.bytes)
           && parsed.bytes > ARGUMENTS_INLINE_BYTES
         ) {
-          return parsed.argumentsRef;
+          return { argsArtifactRef: parsed.argumentsRef, argumentsBytes: parsed.bytes };
+        }
+        if (
+          keys.length === 1
+          && Object.hasOwn(parsed, '_oversizedBytes')
+          && typeof parsed._oversizedBytes === 'number'
+          && Number.isSafeInteger(parsed._oversizedBytes)
+          && parsed._oversizedBytes > ARGUMENTS_MAX_BYTES
+        ) {
+          return { argumentsOversized: true as const, argumentsBytes: parsed._oversizedBytes };
         }
       }
     } catch {
       // Ignore non-marker arguments text.
     }
   }
-  return undefined;
+  return { argumentsBytes: Buffer.byteLength(raw, 'utf8') };
 }
 
 function extractPreparedArtifactRef(value: Record<string, unknown>): string | undefined {
@@ -478,11 +494,17 @@ export function extractRowMeta(
 
       const cont = isJsonObject(val.continuation) ? val.continuation : null;
       const p1 = cont !== null && typeof cont.p1 === 'string' ? cont.p1 : undefined;
+      const continuationKind = cont !== null && (cont.kind === 'evidence' || cont.kind === 'projection')
+        ? cont.kind
+        : undefined;
+      const continuationBytes = cont !== null && typeof cont.bytes === 'number' && Number.isSafeInteger(cont.bytes) && cont.bytes >= 0
+        ? cont.bytes
+        : undefined;
       const continuationDigest = cont !== null && typeof cont.digest === 'string' ? cont.digest : undefined;
       const evidenceArtifactRef = isJsonObject(val.evidence) && typeof val.evidence.artifactRef === 'string'
         ? val.evidence.artifactRef
         : undefined;
-      const argsArtifactRef = extractRawArgsArtifactRef(val);
+      const { argsArtifactRef, argumentsBytes, argumentsOversized } = extractRawArgsMeta(val);
       const preparedArtifactRef = extractPreparedArtifactRef(val);
 
       const receiptImageRefs: string[] = [];
@@ -517,9 +539,13 @@ export function extractRowMeta(
         changeIndex,
         ...(admittedToolNames === undefined ? {} : { isAdmittedSearchTools: true as const, admittedToolNames }),
         ...(p1 === undefined ? {} : { p1 }),
+        ...(continuationKind === undefined ? {} : { continuationKind }),
+        ...(continuationBytes === undefined ? {} : { continuationBytes }),
         ...(continuationDigest === undefined ? {} : { continuationDigest }),
         ...(evidenceArtifactRef === undefined ? {} : { evidenceArtifactRef }),
         ...(argsArtifactRef === undefined ? {} : { argsArtifactRef }),
+        ...(argumentsBytes === undefined ? {} : { argumentsBytes }),
+        ...(argumentsOversized === undefined ? {} : { argumentsOversized }),
         ...(preparedArtifactRef === undefined ? {} : { preparedArtifactRef }),
         ...(receiptImageRefs.length === 0 ? {} : { receiptImageRefs }),
         ...(isOwnArtifact ? { isOwnArtifact: true as const } : {}),

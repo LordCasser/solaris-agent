@@ -556,6 +556,7 @@ pub(crate) fn evaluate_conversation_tools(
         pool_group_enabled,
         session_entries,
         has_submit_output,
+        has_recall_context: has_compaction_view,
         has_search_tools,
         can_spawn,
         can_configure,

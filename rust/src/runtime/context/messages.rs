@@ -39,6 +39,13 @@ Native runtime events (`conversation_consulted`, `conversation_inbox_delivery`, 
 
 const DISCOVERY_GUIDANCE: &str = "Use search_tools({ query, group?, limit? }) to discover deferred tools, or search_tools({ names }) to admit exact canonical names. Only exact names auto-admit; call active tools directly.";
 
+const RECALL_CONTEXT_PROMPT: &str = "<recall_context>\n\
+Compacted history anchors include a `<unit_spine>` index of replaced units (`u_<N>`). To inspect exact archived details without guessing:\n\
+1. Search compacted units by keywords/identifiers: `recall_context({ query, cursor?, limit? })` (returns matching `unitId`s, `±1` neighbors, and `hitOffset` byte coordinates).\n\
+2. Read closed units in order: `recall_context({ startUnitId, endUnitId?, detail?, limit? })` (`detail: \"compact\"` folds large tool payloads with `resumeOffset`; follow `nextStartUnitId` when `hasMore` is true).\n\
+3. Read any folded message or tool-call arguments losslessly by UTF-8 byte slice: `recall_context({ messageIndex, callId?, offset?, limit? })`.\n\
+</recall_context>";
+
 fn single_line_summary_256(text: &str) -> String {
     let normalized = text.replace("\r\n", " ").replace(['\r', '\n'], " ");
     crate::records::delegation::truncate_utf8_bytes(&normalized, 256)
@@ -206,6 +213,9 @@ pub(crate) fn assemble_system_prompt(
     }
     if assembled.has_search_tools {
         parts.push(deferred_tools_prompt(profile, &assembled.effective_deferred_pool));
+    }
+    if assembled.has_recall_context {
+        parts.push(RECALL_CONTEXT_PROMPT.to_owned());
     }
     if let Some(limit) = assembled.scheduling_limit
         && !active_tool_defs.is_empty()
@@ -454,8 +464,10 @@ pub(crate) fn build_model_messages_for_model(
     supports_image: bool,
     active_model_key: Option<&str>,
     active_model_binding_hash: Option<&str>,
+    spine_max_bytes: usize,
 ) -> Result<Vec<Value>> {
-    let projected = project_effective_messages(raw_messages, compaction_view, staged_events);
+    let projected =
+        project_effective_messages(raw_messages, compaction_view, staged_events, spine_max_bytes);
     let mut wire = vec![json!({"role": "system", "content": system_prompt})];
     wire.extend(provider_tool_receipt_messages_for_model(
         &projected,

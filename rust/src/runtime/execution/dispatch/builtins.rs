@@ -19,7 +19,7 @@ use crate::records::task_board::{
     apply_task_board_update, empty_task_board_summary, load_task_board, task_board_change,
 };
 use crate::runtime::execution::recall::{
-    format_recall_receipt, parse_recall_arguments, run_recall_context,
+    compute_effective_recall_budget, parse_recall_arguments, run_recall_context,
 };
 use crate::runtime::interaction::{
     ask_user_fail_timeout_receipt, ask_user_timeout_receipt, parse_ask_user_arguments,
@@ -353,6 +353,8 @@ impl ConversationTurnDriver {
         let pinned_core_b = Arc::clone(&ctx.pinned_core);
         let effective_limit_b = ctx.effective_limit;
         let batch_size_b = ctx.batch_size;
+        let recall_batch_count_b = ctx.recall_batch_count;
+        let remaining_input_tokens_b = ctx.remaining_input_tokens;
 
         let start_fn = Box::new(move |call_cancel: watch::Receiver<bool>| {
             Box::pin(async move {
@@ -388,6 +390,8 @@ impl ConversationTurnDriver {
                         &pinned_core_b,
                         effective_limit_b,
                         batch_size_b,
+                        recall_batch_count_b,
+                        remaining_input_tokens_b,
                         &call_cancel,
                         &babort_s,
                     )
@@ -482,6 +486,8 @@ impl ConversationTurnDriver {
         pinned_core: &Arc<HostSurfaceSnapshot>,
         effective_limit: usize,
         batch_size: usize,
+        recall_batch_count: usize,
+        remaining_input_tokens: i64,
         call_cancel: &watch::Receiver<bool>,
         batch_abort: &watch::Receiver<bool>,
     ) -> Result<(String, Value, Option<Value>)> {
@@ -533,16 +539,23 @@ impl ConversationTurnDriver {
             }
             "recall" => {
                 let parsed = parse_recall_arguments(raw_parsed)?;
-                let res =
-                    run_recall_context(&self.core, &self.cid, &parsed, Some(call_cancel.clone()))
-                        .await?;
-                format_recall_receipt(
-                    &res,
-                    self.core.session_id(),
-                    call_ref,
-                    self.core.artifacts_dir(),
+                let effective_recall_budget = compute_effective_recall_budget(
+                    profile.effective_recall_max_page_bytes(),
                     effective_limit,
-                )
+                    batch_size,
+                    recall_batch_count,
+                    remaining_input_tokens,
+                );
+                let res = run_recall_context(
+                    &self.core,
+                    &self.cid,
+                    &parsed,
+                    effective_recall_budget,
+                )?;
+                let encoded = res.to_string();
+                let ev = store_evidence(&res, self.core.artifacts_dir())?;
+                // Terminal paging primitive: NEVER re-truncated, NEVER creates secondary `p1.` artifact.
+                Ok((encoded, ev, None))
             }
             "search-tools" => {
                 let pool = self.core.with_state(|st| {

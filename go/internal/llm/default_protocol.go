@@ -9,14 +9,14 @@ import (
 	"net/http"
 	"sync"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/anthropic"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/chat"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/estimate"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/responses"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/anthropic"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/chat"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/estimate"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/responses"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
 )
 
 // EstimateInputTokens delegates to estimate.EstimateInputTokens for convenient L2 root access.

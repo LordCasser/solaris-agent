@@ -855,8 +855,11 @@ pub(crate) struct CallMeta {
     pub admitted_tool_names: Vec<String>,
     pub p1: Option<String>,
     pub continuation_digest: Option<String>,
+    pub continuation_bytes: Option<u64>,
     pub evidence_artifact_ref: Option<String>,
     pub args_artifact_ref: Option<String>,
+    pub arguments_bytes: Option<u64>,
+    pub arguments_oversized: bool,
     pub prepared_artifact_ref: Option<String>,
     pub receipt_image_refs: Vec<String>,
     pub is_own_artifact: bool,
@@ -899,26 +902,41 @@ impl CallMeta {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let continuation_bytes = val.pointer("/continuation/bytes").and_then(Value::as_u64);
         let evidence_artifact_ref = val
             .pointer("/evidence/artifactRef")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let args_artifact_ref = val
-            .get("rawArguments")
-            .and_then(parse_offload_stub)
-            .map(|(aref, _)| aref.to_owned())
-            .or_else(|| {
-                val.get("argumentsRef")
-                    .and_then(Value::as_str)
-                    .filter(|s| is_lower_hex_64(s))
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                val.get("argumentsRef")
-                    .and_then(parse_offload_stub)
-                    .map(|(aref, _)| aref.to_owned())
-            });
+        let arguments_oversized =
+            val.get("argumentsOversized").and_then(Value::as_bool) == Some(true);
+        let (args_artifact_ref, arguments_bytes) = if arguments_oversized {
+            (None, val.get("argumentsBytes").and_then(Value::as_u64))
+        } else if let Some(s) = val.get("rawArguments").and_then(Value::as_str) {
+            (None, Some(s.len() as u64))
+        } else if let Some((aref, bytes)) = val.get("rawArguments").and_then(parse_offload_stub) {
+            (Some(aref.to_owned()), Some(bytes))
+        } else {
+            let legacy_ref = val
+                .get("argumentsRef")
+                .and_then(Value::as_str)
+                .filter(|s| is_lower_hex_64(s))
+                .map(str::to_owned)
+                .or_else(|| {
+                    val.get("argumentsRef")
+                        .and_then(parse_offload_stub)
+                        .map(|(aref, _)| aref.to_owned())
+                });
+            let legacy_bytes = val
+                .get("argumentsBytes")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    val.get("argumentsRef")
+                        .and_then(parse_offload_stub)
+                        .map(|(_, b)| b)
+                });
+            (legacy_ref, legacy_bytes)
+        };
         let prepared_artifact_ref = val
             .get("prepared")
             .and_then(parse_offload_stub)
@@ -947,8 +965,11 @@ impl CallMeta {
             admitted_tool_names,
             p1,
             continuation_digest,
+            continuation_bytes,
             evidence_artifact_ref,
             args_artifact_ref,
+            arguments_bytes,
+            arguments_oversized,
             prepared_artifact_ref,
             receipt_image_refs,
             is_own_artifact,
@@ -976,11 +997,20 @@ impl CallMeta {
         if let Some(ref cd) = self.continuation_digest {
             obj.insert("continuationDigest".into(), json!(cd));
         }
+        if let Some(cb) = self.continuation_bytes {
+            obj.insert("continuationBytes".into(), json!(cb));
+        }
         if let Some(ref er) = self.evidence_artifact_ref {
             obj.insert("evidenceArtifactRef".into(), json!(er));
         }
         if let Some(ref ar) = self.args_artifact_ref {
             obj.insert("argsArtifactRef".into(), json!(ar));
+        }
+        if let Some(ab) = self.arguments_bytes {
+            obj.insert("argumentsBytes".into(), json!(ab));
+        }
+        if self.arguments_oversized {
+            obj.insert("argumentsOversized".into(), json!(true));
         }
         if let Some(ref pr) = self.prepared_artifact_ref {
             obj.insert("preparedArtifactRef".into(), json!(pr));
@@ -1016,8 +1046,20 @@ impl CallMeta {
         let admitted_tool_names = opt_str_vec_field(obj, "admittedToolNames")?;
         let p1 = opt_str_field(obj, "p1")?;
         let continuation_digest = opt_str_field(obj, "continuationDigest")?;
+        let continuation_bytes = match obj.get("continuationBytes") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64()?),
+        };
         let evidence_artifact_ref = opt_str_field(obj, "evidenceArtifactRef")?;
         let args_artifact_ref = opt_str_field(obj, "argsArtifactRef")?;
+        let arguments_bytes = match obj.get("argumentsBytes") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64()?),
+        };
+        let arguments_oversized = obj
+            .get("argumentsOversized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let prepared_artifact_ref = opt_str_field(obj, "preparedArtifactRef")?;
         let receipt_image_refs = opt_str_vec_field(obj, "receiptImageRefs")?;
         let is_own_artifact = obj
@@ -1044,8 +1086,11 @@ impl CallMeta {
             admitted_tool_names,
             p1,
             continuation_digest,
+            continuation_bytes,
             evidence_artifact_ref,
             args_artifact_ref,
+            arguments_bytes,
+            arguments_oversized,
             prepared_artifact_ref,
             receipt_image_refs,
             is_own_artifact,

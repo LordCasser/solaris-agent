@@ -65,8 +65,8 @@ function writeSse(res: ServerResponse, events: readonly { event?: string; data: 
   res.end();
 }
 
-test('v0.11.1 reasoning block allowlist in storage/response and llm/attempt (SESSION_SCHEMA_VERSION = 7)', t => {
-  assert.equal(SESSION_SCHEMA_VERSION, 7);
+test('v0.11.1 reasoning block allowlist in storage/response and llm/attempt (SESSION_SCHEMA_VERSION = 8)', t => {
+  assert.equal(SESSION_SCHEMA_VERSION, 8);
   const dir = tempDataDir(t, 'solaris-v0111-allowlist-');
   const journalPath = join(dir, 's1', 'journal.jsonl');
   const artifactsDir = join(dir, 's1', 'artifacts');

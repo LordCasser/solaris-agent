@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Out-of-tree Go module consumer verification for Solaris Agent Go SDK.
 
-Verifies that `github.com/LordCasser/solaris-agent/go` (and optionally
-`github.com/LordCasser/solaris-agent/go/mcp` with `--mcp`) can be consumed
+Verifies that `github.com/LordCasser/solaris-agent/go/v2` (and optionally
+`github.com/LordCasser/solaris-agent/go/mcp/v2` with `--mcp`) can be consumed
 from standalone temporary Go modules completely outside the repository tree
 with `GOWORK=off` and `GOTOOLCHAIN=local`.
 
@@ -31,8 +31,8 @@ from pathlib import Path
 
 GO_ROOT = Path(__file__).resolve().parent.parent
 MCP_ROOT = GO_ROOT / "mcp"
-CORE_MODULE = "github.com/LordCasser/solaris-agent/go"
-MCP_MODULE = "github.com/LordCasser/solaris-agent/go/mcp"
+CORE_MODULE = "github.com/LordCasser/solaris-agent/go/v2"
+MCP_MODULE = "github.com/LordCasser/solaris-agent/go/mcp/v2"
 MCP_SDK_MODULE = "github.com/modelcontextprotocol/go-sdk"
 TIMEOUT_SECONDS = 300
 
@@ -51,7 +51,7 @@ def _detect_module_version() -> str:
         )
         if match:
             return match.group(1)
-    return "v1.3.0"
+    return "v2.0.0"
 
 
 def _isolated_go_env() -> dict[str, str]:
@@ -120,7 +120,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
 )
 
 type staticStream struct {
@@ -234,7 +234,13 @@ func buildServer(ctx context.Context, dataDir string, proto solarisagent.Protoco
 
 func main() {
 	ctx := context.Background()
-	check(solarisagent.SessionSchemaVersion == 7, "SessionSchemaVersion must equal 7")
+	check(solarisagent.SessionSchemaVersion == 8, "SessionSchemaVersion must equal 8")
+	check(solarisagent.ImplementationDescriptorVersion == 8, "ImplementationDescriptorVersion must equal 8")
+	check(solarisagent.DefaultRecallMaxPageBytes == 16_384, "DefaultRecallMaxPageBytes must equal 16384")
+	check(solarisagent.MinRecallMaxPageBytes == 2_048, "MinRecallMaxPageBytes must equal 2048")
+	check(solarisagent.MaxRecallMaxPageBytes == 65_536, "MaxRecallMaxPageBytes must equal 65536")
+	check(solarisagent.DefaultRecallSpineMaxBytes == 2_048, "DefaultRecallSpineMaxBytes must equal 2048")
+	check(solarisagent.MaxRecallSpineMaxBytes == 8_192, "MaxRecallSpineMaxBytes must equal 8192")
 	check(solarisagent.NewDefaultProtocol().ProxyConfig().Mode == solarisagent.ProxyNone, "default proxy must be none")
 	check(solarisagent.DefaultWatchQueueItems == 128, "DefaultWatchQueueItems must equal 128")
 	check(solarisagent.MinWatchQueueItems == 1, "MinWatchQueueItems must equal 1")
@@ -386,8 +392,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
-	solarismcp "github.com/LordCasser/solaris-agent/go/mcp"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
+	solarismcp "github.com/LordCasser/solaris-agent/go/mcp/v2"
 )
 
 // runMCPStub serves a minimal pure-stdlib stdio JSON-RPC 2.0 MCP server exposing one `ping` tool
@@ -698,6 +704,14 @@ NEGATIVE_CHECKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         ),
         ("undefined: solarisagent.MaxActiveChildren",),
     ),
+    (
+        "legacy_model_error_purpose_recall",
+        (
+            f'package neg\n\nimport solarisagent "{CORE_MODULE}"\n\n'
+            "var _ = solarisagent.ModelErrorPurposeRecall\n"
+        ),
+        ("undefined: solarisagent.ModelErrorPurposeRecall",),
+    ),
 )
 
 
@@ -808,7 +822,7 @@ def _check_core_consumer(
                 f"(expected {expected_tokens!r}):\n{combined}"
             )
     results.append(
-        f"[PASS] Compile-time encapsulation & zero-legacy negative checks ({len(NEGATIVE_CHECKS)}/6 rejected)"
+        f"[PASS] Compile-time encapsulation & zero-legacy negative checks ({len(NEGATIVE_CHECKS)}/{len(NEGATIVE_CHECKS)} rejected)"
     )
 
 
@@ -868,7 +882,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--mcp",
         action="store_true",
-        help="also verify optional github.com/LordCasser/solaris-agent/go/mcp consumption",
+        help="also verify optional github.com/LordCasser/solaris-agent/go/mcp/v2 consumption",
     )
     args = parser.parse_args(argv)
 

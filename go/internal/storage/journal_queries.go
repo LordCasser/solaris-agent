@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // BranchCallMeta pairs a branch-visible call record key and commit seq with its CallMeta.
@@ -429,8 +429,7 @@ func (j *Journal) LoadConversationActiveWindowMessages(cid string, compView map[
 				continue
 			}
 			kind, _ := eObj["kind"].(string)
-			action, _ := eObj["action"].(string)
-			if kind != "keep" && action != "keep" {
+			if kind != "keep" {
 				continue
 			}
 			if s, okS := util.ParseSafeNonNegInt(eObj["startMsgIndex"]); okS {

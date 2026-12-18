@@ -16,12 +16,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ==================== Test Media Fixtures ====================
@@ -1608,25 +1608,35 @@ func TestEvaluateTurnOutputCancellationAndConciseAcceptedReceipt(t *testing.T) {
 func TestRecallContextCanonicalSchema(t *testing.T) {
 	rc := BuildRecallContextTool()
 	params := rc.Parameters
-	req, _ := params["required"].([]any)
-	if len(req) != 2 || req[0] != "startUnitId" || req[1] != "endUnitId" {
-		t.Fatalf("expected required=[startUnitId, endUnitId], got %#v", req)
+	if _, hasReq := params["required"]; hasReq {
+		t.Fatalf("v2.0.0 flat recall_context schema MUST omit top-level required, got %#v", params["required"])
+	}
+	if _, hasOneOf := params["oneOf"]; hasOneOf {
+		t.Fatalf("v2.0.0 flat recall_context schema MUST omit oneOf")
+	}
+	if _, hasAnyOf := params["anyOf"]; hasAnyOf {
+		t.Fatalf("v2.0.0 flat recall_context schema MUST omit anyOf")
+	}
+	if ap, ok := params["additionalProperties"].(bool); !ok || ap {
+		t.Fatalf("recall_context schema MUST set additionalProperties: false, got %#v", params["additionalProperties"])
 	}
 	props, _ := params["properties"].(map[string]any)
-	wantKeys := []string{"endUnitId", "question", "startUnitId"}
+	wantKeys := []string{"callId", "cursor", "detail", "endUnitId", "limit", "messageIndex", "offset", "query", "startUnitId"}
 	gotKeys := slices.Sorted(maps.Keys(props))
 	if !slices.Equal(gotKeys, wantKeys) {
 		t.Fatalf("recall_context properties = %v, want %v", gotKeys, wantKeys)
 	}
-	if err := ValidateAgainstSchema(params, map[string]any{
-		"startUnitId": "u_1",
-		"endUnitId":   "u_3",
-		"question":    "what failed?",
-	}); err != nil {
-		t.Fatalf("valid recall_context args rejected: %v", err)
+	for _, valid := range []map[string]any{
+		{"query": "deadlock", "limit": 5},
+		{"startUnitId": "u_1", "endUnitId": "u_3", "detail": "compact"},
+		{"messageIndex": 12, "callId": "call_1", "offset": 0, "limit": 4096},
+	} {
+		if err := ValidateAgainstSchema(params, valid); err != nil {
+			t.Fatalf("valid recall_context args %v rejected: %v", valid, err)
+		}
 	}
-	if err := ValidateAgainstSchema(params, map[string]any{"query": "missing coords"}); err == nil {
-		t.Fatal("recall_context schema MUST require startUnitId and endUnitId")
+	if err := ValidateAgainstSchema(params, map[string]any{"startUnitId": "u_1", "question": "legacy"}); err == nil {
+		t.Fatal("recall_context schema MUST reject removed legacy question field")
 	}
 }
 

@@ -1,13 +1,13 @@
-//! CompactionPlanSchema and strict partition + net-token-reduction validator (Layer 4).
+//! CompactionPlanSchema and strict partition + net-token-reduction validator (Schema v8, Layer 4).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::runtime::prompts::selective_compaction_prompt;
 use crate::records::runtime_event::build_compacted_context_anchor_event;
+use crate::runtime::prompts::selective_compaction_prompt;
 
-use super::units::{LogicalUnit, build_logical_units, serialize_unit_ranges_map};
+use super::units::{LogicalUnit, UnitRange, build_logical_units, serialize_unit_ranges};
 
 pub(crate) fn compaction_plan_schema() -> Value {
     json!({
@@ -158,8 +158,10 @@ pub(crate) fn validate_and_materialize_compaction_plan_for_prefix(
     created_at: &str,
     prefix_len: Option<usize>,
     covered_through_seq_override: Option<u64>,
+    spine_max_bytes: usize,
 ) -> std::result::Result<Value, &'static str> {
-    let (all_units, all_next_u, mut next_c) = build_logical_units(messages, existing_view);
+    let (all_units, all_next_u, mut next_c) =
+        build_logical_units(messages, existing_view, spine_max_bytes);
     if all_units.is_empty() {
         return Err("no-units");
     }
@@ -176,6 +178,11 @@ pub(crate) fn validate_and_materialize_compaction_plan_for_prefix(
         .and_then(Value::as_array)
         .filter(|s| !s.is_empty())
         .ok_or("invalid-spans")?;
+
+    let msg_by_idx: BTreeMap<u64, &Value> = messages
+        .iter()
+        .filter_map(|m| m["index"].as_u64().map(|idx| (idx, m)))
+        .collect();
 
     let id_to_pos: HashMap<&str, usize> = units
         .iter()
@@ -218,53 +225,53 @@ pub(crate) fn validate_and_materialize_compaction_plan_for_prefix(
                     }
                     Some(_) => return Err("invalid-spans"),
                 }
-                let mut unit_ids = Vec::new();
-                let mut unit_ranges: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+                let mut keep_run: Vec<UnitRange> = Vec::new();
+                let flush_keep = |run: &mut Vec<UnitRange>, entries: &mut Vec<Value>| {
+                    if run.is_empty() {
+                        return;
+                    }
+                    let first = run.first().unwrap();
+                    let last = run.last().unwrap();
+                    entries.push(json!({
+                        "kind": "keep",
+                        "startUnitId": first.unit_id,
+                        "endUnitId": last.unit_id,
+                        "startMsgIndex": first.start_msg_index,
+                        "endMsgIndex": last.end_msg_index,
+                        "unitRanges": serialize_unit_ranges(run),
+                    }));
+                    run.clear();
+                };
                 for u in slice {
                     if u.kind == "compact" {
-                        if !unit_ids.is_empty() {
-                            let ks = unit_ranges[&unit_ids[0]].0;
-                            let ke = unit_ranges[unit_ids.last().unwrap()].1;
-                            entries.push(json!({
-                                "kind": "keep",
-                                "unitIds": unit_ids,
-                                "startMsgIndex": ks,
-                                "endMsgIndex": ke,
-                                "unitRanges": serialize_unit_ranges_map(&unit_ranges),
-                            }));
-                            unit_ids = Vec::new();
-                            unit_ranges = BTreeMap::new();
-                        }
-                        entries.push(json!({
+                        flush_keep(&mut keep_run, &mut entries);
+                        let mut kept_compact = json!({
                             "kind": "compact",
                             "summaryId": u.summary_id.as_deref().unwrap_or(&u.unit_id),
                             "startUnitId": u.start_unit_id.as_deref().unwrap_or(&u.unit_id),
                             "endUnitId": u.end_unit_id.as_deref().unwrap_or(&u.unit_id),
                             "startMsgIndex": u.start_msg_index,
                             "endMsgIndex": u.end_msg_index,
-                            "coveredUnitIds": u.covered_unit_ids,
-                            "unitRanges": serialize_unit_ranges_map(&u.unit_ranges),
                             "summary": u.summary.as_deref().unwrap_or_default(),
                             "preservedRefs": u.preserved_refs,
-                        }));
+                            "unitRanges": serialize_unit_ranges(&u.leaf_ranges),
+                        });
+                        if !u.summary_ranges.is_empty() {
+                            kept_compact["summaryRanges"] =
+                                serialize_unit_ranges(&u.summary_ranges);
+                        }
+                        entries.push(kept_compact);
                         projected_messages.extend(u.messages.iter().cloned());
                     } else {
-                        unit_ids.push(u.unit_id.clone());
-                        unit_ranges.insert(u.unit_id.clone(), (u.start_msg_index, u.end_msg_index));
+                        keep_run.push(UnitRange {
+                            unit_id: u.unit_id.clone(),
+                            start_msg_index: u.start_msg_index,
+                            end_msg_index: u.end_msg_index,
+                        });
                         projected_messages.extend(u.messages.iter().cloned());
                     }
                 }
-                if !unit_ids.is_empty() {
-                    let ks = unit_ranges[&unit_ids[0]].0;
-                    let ke = unit_ranges[unit_ids.last().unwrap()].1;
-                    entries.push(json!({
-                        "kind": "keep",
-                        "unitIds": unit_ids,
-                        "startMsgIndex": ks,
-                        "endMsgIndex": ke,
-                        "unitRanges": serialize_unit_ranges_map(&unit_ranges),
-                    }));
-                }
+                flush_keep(&mut keep_run, &mut entries);
             }
             "compact" => {
                 has_compact = true;
@@ -283,36 +290,82 @@ pub(crate) fn validate_and_materialize_compaction_plan_for_prefix(
                 };
                 let summary_id = format!("c_{next_c}");
                 next_c += 1;
-                let mut covered_ids = Vec::new();
-                let mut merged_ranges: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+
+                // Leaf `u_<N>` ranges only, strictly ascending by `startMsgIndex`.
+                let mut leaf_ranges: Vec<UnitRange> = Vec::new();
+                let mut seen_leaf: HashSet<String> = HashSet::new();
+                // Nested absorbed `c_<N>` summary ranges from multi-generation compaction.
+                let mut summary_ranges: Vec<UnitRange> = Vec::new();
+                let mut seen_summary: HashSet<String> = HashSet::new();
+
                 for u in slice {
-                    covered_ids.push(u.unit_id.clone());
-                    for (rid, &rval) in &u.unit_ranges {
-                        merged_ranges.insert(rid.clone(), rval);
+                    for lr in &u.leaf_ranges {
+                        if seen_leaf.insert(lr.unit_id.clone()) {
+                            leaf_ranges.push(lr.clone());
+                        }
                     }
-                    merged_ranges.insert(u.unit_id.clone(), (u.start_msg_index, u.end_msg_index));
+                    if u.kind == "compact" {
+                        for sr in &u.summary_ranges {
+                            if seen_summary.insert(sr.unit_id.clone()) {
+                                summary_ranges.push(sr.clone());
+                            }
+                        }
+                        let absorbed_id = u
+                            .summary_id
+                            .clone()
+                            .unwrap_or_else(|| u.unit_id.clone());
+                        if seen_summary.insert(absorbed_id.clone()) {
+                            summary_ranges.push(UnitRange {
+                                unit_id: absorbed_id,
+                                start_msg_index: u.start_msg_index,
+                                end_msg_index: u.end_msg_index,
+                            });
+                        }
+                    }
                 }
-                merged_ranges.insert(summary_id.clone(), (s_msg, e_msg));
-                entries.push(json!({
+                leaf_ranges.sort_by(|a, b| {
+                    (a.start_msg_index, a.end_msg_index, a.unit_id.as_str()).cmp(&(
+                        b.start_msg_index,
+                        b.end_msg_index,
+                        b.unit_id.as_str(),
+                    ))
+                });
+                summary_ranges.sort_by(|a, b| {
+                    (a.start_msg_index, a.end_msg_index, a.unit_id.as_str()).cmp(&(
+                        b.start_msg_index,
+                        b.end_msg_index,
+                        b.unit_id.as_str(),
+                    ))
+                });
+
+                let start_uid = leaf_ranges
+                    .first()
+                    .map(|r| r.unit_id.as_str())
+                    .unwrap_or_else(|| slice.first().unwrap().unit_id.as_str());
+                let end_uid = leaf_ranges
+                    .last()
+                    .map(|r| r.unit_id.as_str())
+                    .unwrap_or_else(|| slice.last().unwrap().unit_id.as_str());
+                let mut entry = json!({
                     "kind": "compact",
                     "summaryId": summary_id,
-                    "startUnitId": slice.first().unwrap().unit_id,
-                    "endUnitId": slice.last().unwrap().unit_id,
+                    "startUnitId": start_uid,
+                    "endUnitId": end_uid,
                     "startMsgIndex": s_msg,
                     "endMsgIndex": e_msg,
-                    "coveredUnitIds": covered_ids,
-                    "unitRanges": serialize_unit_ranges_map(&merged_ranges),
                     "summary": summary,
                     "preservedRefs": preserved,
-                }));
+                    "unitRanges": serialize_unit_ranges(&leaf_ranges),
+                });
+                if !summary_ranges.is_empty() {
+                    entry["summaryRanges"] = serialize_unit_ranges(&summary_ranges);
+                }
                 projected_messages.push(build_compacted_context_anchor_event(
-                    &summary_id,
-                    &slice.first().unwrap().unit_id,
-                    &slice.last().unwrap().unit_id,
-                    summary,
-                    &preserved,
-                    &covered_ids,
+                    &entry,
+                    &msg_by_idx,
+                    spine_max_bytes,
                 ));
+                entries.push(entry);
             }
             _ => return Err("invalid-span-action"),
         }
@@ -368,10 +421,12 @@ pub(crate) fn validate_and_materialize_compaction_plan_for_prefix(
             .and_then(|v| v["nextUnitOrdinal"].as_u64())
             .unwrap_or(1);
         for u in units {
-            if let Some(rest) = u.unit_id.strip_prefix("u_")
-                && let Ok(n) = rest.parse::<u64>()
-            {
-                ord = ord.max(n + 1);
+            for lr in &u.leaf_ranges {
+                if let Some(rest) = lr.unit_id.strip_prefix("u_")
+                    && let Ok(n) = rest.parse::<u64>()
+                {
+                    ord = ord.max(n + 1);
+                }
             }
         }
         ord
@@ -416,5 +471,6 @@ pub(crate) fn validate_and_materialize_compaction_plan(
         created_at,
         None,
         None,
+        crate::definitions::DEFAULT_RECALL_SPINE_MAX_BYTES,
     )
 }

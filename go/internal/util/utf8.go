@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
 )
 
 // TruncateUTF8Bytes returns the longest prefix of s whose UTF-8 byte length is <= maxBytes

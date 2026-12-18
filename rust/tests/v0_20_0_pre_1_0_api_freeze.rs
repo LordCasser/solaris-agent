@@ -1136,7 +1136,6 @@ async fn p2_when_idle_tracks_per_cid_sideband_compactor_and_drop_guard() {
     );
     let mut p_worker_a = ProfileOptions::new("worker_a", "Worker A (compacting)", "prov/small");
     p_worker_a.context = Some(solaris_agent::ContextOptions {
-        recall_synthesis: Some(false),
         compaction: Some(solaris_agent::CompactionOptions {
             background_trigger_ratio: Some(0.30),
             blocking_limit_ratio: Some(0.60),

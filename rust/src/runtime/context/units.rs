@@ -1,12 +1,29 @@
-//! Closed ContextUnit segmentation (u_<N> atomic / c_<N> compacted summary anchors) & projection.
+//! Closed ContextUnit segmentation (u_<N> atomic / c_<N> compacted summary anchors) & projection (Schema v8).
 
 use std::collections::{BTreeMap, HashSet};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::records::runtime_event::{
     build_compacted_context_anchor_event, staged_event_to_transient_message,
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnitRange {
+    pub unit_id: String,
+    pub start_msg_index: u64,
+    pub end_msg_index: u64,
+}
+
+impl UnitRange {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "unitId": self.unit_id,
+            "startMsgIndex": self.start_msg_index,
+            "endMsgIndex": self.end_msg_index,
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct LogicalUnit {
@@ -15,13 +32,48 @@ pub(crate) struct LogicalUnit {
     pub start_msg_index: u64,
     pub end_msg_index: u64,
     pub messages: Vec<Value>,
-    pub unit_ranges: BTreeMap<String, (u64, u64)>,
+    /// Strictly ascending leaf `u_<N>` ranges covered by this unit.
+    pub leaf_ranges: Vec<UnitRange>,
+    /// Nested absorbed `c_<N>` ranges from multi-generation compaction (empty for single-gen or leaf units).
+    pub summary_ranges: Vec<UnitRange>,
     pub summary_id: Option<String>,
     pub start_unit_id: Option<String>,
     pub end_unit_id: Option<String>,
-    pub covered_unit_ids: Vec<String>,
     pub summary: Option<String>,
     pub preserved_refs: Vec<String>,
+}
+
+pub(crate) fn parse_unit_ranges_array(val: &Value) -> Vec<UnitRange> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if let (Some(uid), Some(s), Some(e)) = (
+                item["unitId"].as_str().filter(|s| !s.is_empty()),
+                item["startMsgIndex"].as_u64(),
+                item["endMsgIndex"].as_u64(),
+            ) && seen.insert(uid.to_owned())
+            {
+                out.push(UnitRange {
+                    unit_id: uid.to_owned(),
+                    start_msg_index: s,
+                    end_msg_index: e,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        (a.start_msg_index, a.end_msg_index, a.unit_id.as_str()).cmp(&(
+            b.start_msg_index,
+            b.end_msg_index,
+            b.unit_id.as_str(),
+        ))
+    });
+    out
+}
+
+pub(crate) fn serialize_unit_ranges(ranges: &[UnitRange]) -> Value {
+    Value::Array(ranges.iter().map(UnitRange::to_json).collect())
 }
 
 pub(crate) fn segment_raw_units(messages: &[Value], start_ordinal: u64) -> (Vec<LogicalUnit>, u64) {
@@ -32,6 +84,10 @@ pub(crate) fn segment_raw_units(messages: &[Value], start_ordinal: u64) -> (Vec<
     while i < n {
         let msg = &messages[i];
         let role = msg["role"].as_str().unwrap_or_default();
+        if role == "system" {
+            i += 1;
+            continue;
+        }
         if role == "assistant"
             && let Some(tcs) = msg["toolCalls"].as_array()
             && !tcs.is_empty()
@@ -68,19 +124,21 @@ pub(crate) fn segment_raw_units(messages: &[Value], start_ordinal: u64) -> (Vec<
             let s_idx = group.first().unwrap()["index"].as_u64().unwrap_or(0);
             let e_idx = group.last().unwrap()["index"].as_u64().unwrap_or(s_idx);
             let uid = format!("u_{ordinal}");
-            let mut ranges = BTreeMap::new();
-            ranges.insert(uid.clone(), (s_idx, e_idx));
             units.push(LogicalUnit {
-                unit_id: uid,
+                unit_id: uid.clone(),
                 kind: "raw".to_owned(),
                 start_msg_index: s_idx,
                 end_msg_index: e_idx,
                 messages: group,
-                unit_ranges: ranges,
+                leaf_ranges: vec![UnitRange {
+                    unit_id: uid,
+                    start_msg_index: s_idx,
+                    end_msg_index: e_idx,
+                }],
+                summary_ranges: Vec::new(),
                 summary_id: None,
                 start_unit_id: None,
                 end_unit_id: None,
-                covered_unit_ids: Vec::new(),
                 summary: None,
                 preserved_refs: Vec::new(),
             });
@@ -90,20 +148,22 @@ pub(crate) fn segment_raw_units(messages: &[Value], start_ordinal: u64) -> (Vec<
         }
         let idx = msg["index"].as_u64().unwrap_or(0);
         let uid = format!("u_{ordinal}");
-        let mut ranges = BTreeMap::new();
-        ranges.insert(uid.clone(), (idx, idx));
         let unit_kind = if role == "event" { "event" } else { "raw" };
         units.push(LogicalUnit {
-            unit_id: uid,
+            unit_id: uid.clone(),
             kind: unit_kind.to_owned(),
             start_msg_index: idx,
             end_msg_index: idx,
             messages: vec![msg.clone()],
-            unit_ranges: ranges,
+            leaf_ranges: vec![UnitRange {
+                unit_id: uid,
+                start_msg_index: idx,
+                end_msg_index: idx,
+            }],
+            summary_ranges: Vec::new(),
             summary_id: None,
             start_unit_id: None,
             end_unit_id: None,
-            covered_unit_ids: Vec::new(),
             summary: None,
             preserved_refs: Vec::new(),
         });
@@ -113,29 +173,10 @@ pub(crate) fn segment_raw_units(messages: &[Value], start_ordinal: u64) -> (Vec<
     (units, ordinal)
 }
 
-fn parse_unit_ranges_map(val: &Value) -> BTreeMap<String, (u64, u64)> {
-    let mut map = BTreeMap::new();
-    if let Some(obj) = val.as_object() {
-        for (k, r) in obj {
-            if let (Some(s), Some(e)) = (r["startMsgIndex"].as_u64(), r["endMsgIndex"].as_u64()) {
-                map.insert(k.clone(), (s, e));
-            }
-        }
-    }
-    map
-}
-
-pub(crate) fn serialize_unit_ranges_map(map: &BTreeMap<String, (u64, u64)>) -> Value {
-    let mut obj = Map::new();
-    for (k, (s, e)) in map {
-        obj.insert(k.clone(), json!({"startMsgIndex": s, "endMsgIndex": e}));
-    }
-    Value::Object(obj)
-}
-
 pub(crate) fn build_logical_units(
     messages: &[Value],
     compaction_view: Option<&Value>,
+    spine_max_bytes: usize,
 ) -> (Vec<LogicalUnit>, u64, u64) {
     let Some(view) = compaction_view else {
         let (raw, next_u) = segment_raw_units(messages, 1);
@@ -154,45 +195,34 @@ pub(crate) fn build_logical_units(
         for entry in entries {
             match entry["kind"].as_str() {
                 Some("keep") => {
-                    let ranges_map = parse_unit_ranges_map(&entry["unitRanges"]);
-                    if let Some(uids) = entry["unitIds"].as_array() {
-                        for uid_val in uids {
-                            let Some(uid) = uid_val.as_str() else {
-                                continue;
-                            };
-                            let Some(&(s_idx, e_idx)) = ranges_map.get(uid) else {
-                                continue;
-                            };
-                            let grp: Vec<Value> = (s_idx..=e_idx)
-                                .filter_map(|idx| msg_by_idx.get(&idx).map(|v| (*v).clone()))
-                                .collect();
-                            if grp.is_empty() {
-                                continue;
-                            }
-                            let mut r = BTreeMap::new();
-                            r.insert(uid.to_owned(), (s_idx, e_idx));
-                            let unit_kind = if grp.len() == 1
-                                && grp[0]["role"].as_str() == Some("event")
-                            {
+                    let leaf_ranges = parse_unit_ranges_array(&entry["unitRanges"]);
+                    for ur in leaf_ranges {
+                        let grp: Vec<Value> = (ur.start_msg_index..=ur.end_msg_index)
+                            .filter_map(|idx| msg_by_idx.get(&idx).map(|v| (*v).clone()))
+                            .collect();
+                        if grp.is_empty() {
+                            continue;
+                        }
+                        let unit_kind =
+                            if grp.len() == 1 && grp[0]["role"].as_str() == Some("event") {
                                 "event"
                             } else {
                                 "raw"
                             };
-                            units.push(LogicalUnit {
-                                unit_id: uid.to_owned(),
-                                kind: unit_kind.to_owned(),
-                                start_msg_index: s_idx,
-                                end_msg_index: e_idx,
-                                messages: grp,
-                                unit_ranges: r,
-                                summary_id: None,
-                                start_unit_id: None,
-                                end_unit_id: None,
-                                covered_unit_ids: Vec::new(),
-                                summary: None,
-                                preserved_refs: Vec::new(),
-                            });
-                        }
+                        units.push(LogicalUnit {
+                            unit_id: ur.unit_id.clone(),
+                            kind: unit_kind.to_owned(),
+                            start_msg_index: ur.start_msg_index,
+                            end_msg_index: ur.end_msg_index,
+                            messages: grp,
+                            leaf_ranges: vec![ur],
+                            summary_ranges: Vec::new(),
+                            summary_id: None,
+                            start_unit_id: None,
+                            end_unit_id: None,
+                            summary: None,
+                            preserved_refs: Vec::new(),
+                        });
                     }
                 }
                 Some("compact") => {
@@ -208,33 +238,21 @@ pub(crate) fn build_logical_units(
                         .flatten()
                         .filter_map(|v| v.as_str().map(str::to_owned))
                         .collect();
-                    let covered: Vec<String> = entry["coveredUnitIds"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                    let anchor_msg = build_compacted_context_anchor_event(
-                        &sid,
-                        &start_uid,
-                        &end_uid,
-                        &summary,
-                        &preserved,
-                        &covered,
-                    );
-                    let mut ranges = parse_unit_ranges_map(&entry["unitRanges"]);
-                    ranges.insert(sid.clone(), (s_idx, e_idx));
+                    let leaf_ranges = parse_unit_ranges_array(&entry["unitRanges"]);
+                    let summary_ranges = parse_unit_ranges_array(&entry["summaryRanges"]);
+                    let anchor_msg =
+                        build_compacted_context_anchor_event(entry, &msg_by_idx, spine_max_bytes);
                     units.push(LogicalUnit {
                         unit_id: sid.clone(),
                         kind: "compact".to_owned(),
                         start_msg_index: s_idx,
                         end_msg_index: e_idx,
                         messages: vec![anchor_msg],
-                        unit_ranges: ranges,
+                        leaf_ranges,
+                        summary_ranges,
                         summary_id: Some(sid),
                         start_unit_id: Some(start_uid),
                         end_unit_id: Some(end_uid),
-                        covered_unit_ids: covered,
                         summary: Some(summary),
                         preserved_refs: preserved,
                     });
@@ -292,6 +310,7 @@ pub(crate) fn project_effective_messages(
     messages: &[Value],
     compaction_view: Option<&Value>,
     staged_events: &[Value],
+    spine_max_bytes: usize,
 ) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(view) = compaction_view {
@@ -313,29 +332,10 @@ pub(crate) fn project_effective_messages(
                         }
                     }
                     Some("compact") => {
-                        let sid = entry["summaryId"].as_str().unwrap_or_default();
-                        let start_uid = entry["startUnitId"].as_str().unwrap_or_default();
-                        let end_uid = entry["endUnitId"].as_str().unwrap_or_default();
-                        let summary = entry["summary"].as_str().unwrap_or_default();
-                        let preserved: Vec<String> = entry["preservedRefs"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect();
-                        let covered: Vec<String> = entry["coveredUnitIds"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect();
                         out.push(build_compacted_context_anchor_event(
-                            sid,
-                            start_uid,
-                            end_uid,
-                            summary,
-                            &preserved,
-                            &covered,
+                            entry,
+                            &msg_by_idx,
+                            spine_max_bytes,
                         ));
                     }
                     _ => {}
@@ -357,21 +357,4 @@ pub(crate) fn project_effective_messages(
         }
     }
     out
-}
-
-pub(crate) fn resolve_unit_physical_range(
-    unit_id: &str,
-    messages: &[Value],
-    compaction_view: Option<&Value>,
-) -> Option<(u64, u64)> {
-    let (units, _, _) = build_logical_units(messages, compaction_view);
-    for u in units {
-        if u.unit_id == unit_id {
-            return Some((u.start_msg_index, u.end_msg_index));
-        }
-        if let Some(&range) = u.unit_ranges.get(unit_id) {
-            return Some(range);
-        }
-    }
-    None
 }

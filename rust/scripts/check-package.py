@@ -93,6 +93,8 @@ REQUIRED_ENTRIES = (
     "tests/v1_1_0_upstream_error_diagnostics.rs",
     "tests/v1_2_0_watch_decoupling_and_config.rs",
     "tests/v1_4_0_unified_model_error_handling.rs",
+    "tests/v1_5_0_cancelled_turn_partial_output.rs",
+    "tests/v2_0_0_recall_spine_and_pagination.rs",
 )
 FORBIDDEN_TOP = {
     "target": "build artifacts",
@@ -148,16 +150,18 @@ use solaris_agent::{
     ConversationConfigurePatch, EffortOverride, MaxOutputTokensOverride,
     CreateConversationOptions, CreateSessionOptions, CustomProxyConfig,
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES, DEFAULT_JOURNAL_FILE, DEFAULT_LOCK_FILE,
-    DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_SESSIONS_DIR, DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    DEFAULT_MAX_SETTLE_BOUNCES, DEFAULT_RECALL_MAX_PAGE_BYTES, DEFAULT_RECALL_SPINE_MAX_BYTES,
+    DEFAULT_SESSIONS_DIR, DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     DEFAULT_WATCH_QUEUE_BYTES, DEFAULT_WATCH_QUEUE_ITEMS,
     DefaultModelErrorDecision, DefaultProtocol, DelegationOptions, DirectiveBehavior, DirectiveOptions,
     DiscoverSkillsOptions, ERROR_CONTENT_MAX_BYTES, EffectiveOverrideScope, Error,
     ForkSessionOptions, HumanInteractionOptions, InheritSkillsMode, InspectorSessionView,
     KnowledgeOptions, MAX_CONFIGURED_WATCH_QUEUE_BYTES, MAX_CONFIGURED_WATCH_QUEUE_ITEMS,
     MAX_PARTIAL_OUTPUT_BLOCKS, MAX_PARTIAL_OUTPUT_REASONING_BYTES, MAX_PARTIAL_OUTPUT_TEXT_BYTES,
-    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_OUTPUT_CONTEXT_RATIO, MAX_WATCH_QUEUE_BYTES,
-    MAX_WATCH_QUEUE_ITEMS, MIN_BATCH_PER_CALL_OUTPUT_BYTES,
-    MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES, MIN_TOOL_OUTPUT_BYTES, MIN_WATCH_QUEUE_BYTES,
+    MAX_RECALL_MAX_PAGE_BYTES, MAX_RECALL_SPINE_MAX_BYTES, MAX_TOOL_OUTPUT_BYTES,
+    MAX_TOOL_OUTPUT_CONTEXT_RATIO, MAX_WATCH_QUEUE_BYTES, MAX_WATCH_QUEUE_ITEMS,
+    MIN_BATCH_PER_CALL_OUTPUT_BYTES, MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
+    MIN_RECALL_MAX_PAGE_BYTES, MIN_TOOL_OUTPUT_BYTES, MIN_WATCH_QUEUE_BYTES,
     MIN_WATCH_QUEUE_ITEMS,
     MessageSummariesOptions, MessageSummary, MessageSummaryPage, MessagesPage,
     MessagesPageOptions, MessagesPageQuery, MetadataOverride, ModelCapabilitySummary,
@@ -166,8 +170,8 @@ use solaris_agent::{
     ModelStream, OverrideScope,
     PERSISTENT_RUNTIME_EVENT_KINDS, ParseSkillOptions, PartialOutputBlock, PostToInboxOptions, ProbeOptions,
     ProfileModelDefaults, ProfileOptions, Protocol, ProxyConfig, REASONING_EFFORTS,
-    RUNTIME_EVENT_KINDS, ReadArtifactOptions, ResolveSpawnFn, RetentionPolicy, RuntimeEventSpec,
-    SESSION_SCHEMA_VERSION,
+    RUNTIME_EVENT_KINDS, ReadArtifactOptions, RecallOptions, ResolveSpawnFn, RetentionPolicy,
+    RuntimeEventSpec, SESSION_SCHEMA_VERSION,
     SKILL_INLINE_RECEIPT_BYTES, Session, SessionInspector, SessionOverridesPatch, SessionSummary,
     SessionSummaryStatus, SettleCandidate, SettleDecision, SettleProbeOptions, SidebandToolsMode,
     SkillDefinition, SkillDisclosureMode, SkillLoader, SkillLoaderOptions, SkillReloadCallbackFn,
@@ -548,8 +552,18 @@ async fn packaged_crate_layers_1_to_5_and_cold_reopen_idempotency() {
     srv_a.close().await;
     srv_b.close().await;
 
-    // v0.8.0 + v0.9.0 + v0.19.0 dynamic host surface, ToolPool, skills, 3-layer overrides, list_tools, and sideband toolsMode
-    assert_eq!(SESSION_SCHEMA_VERSION, 7);
+    // v0.8.0 + v0.9.0 + v0.19.0 + v2.0.0 dynamic host surface, ToolPool, skills, recall options & Schema v8
+    assert_eq!(SESSION_SCHEMA_VERSION, 8);
+    assert_eq!(DEFAULT_RECALL_MAX_PAGE_BYTES, 16_384);
+    assert_eq!(MIN_RECALL_MAX_PAGE_BYTES, 2_048);
+    assert_eq!(MAX_RECALL_MAX_PAGE_BYTES, 65_536);
+    assert_eq!(DEFAULT_RECALL_SPINE_MAX_BYTES, 2_048);
+    assert_eq!(MAX_RECALL_SPINE_MAX_BYTES, 8_192);
+    let _recall_ctx = ContextOptions::new().with_recall(
+        RecallOptions::new()
+            .with_max_page_bytes(8_192)
+            .with_spine_max_bytes(1_024),
+    );
     let dyn_dir = tempfile::tempdir().unwrap();
     let mut p_dyn = ProfileOptions::new("dyn", "Dynamic consumer", "prov/fast");
     let mut kn = KnowledgeOptions::new();
@@ -1372,6 +1386,16 @@ def verify() -> int:
                         "neg_max_output_inherit",
                         "#[allow(dead_code)]\nfn bad() -> solaris_agent::MaxOutputTokensOverride { solaris_agent::MaxOutputTokensOverride::Inherit }\n",
                         "named `Inherit` found for enum",
+                    ),
+                    (
+                        "neg_recall_synthesis",
+                        "#[allow(dead_code)]\nfn bad() -> solaris_agent::ContextOptions { solaris_agent::ContextOptions { recall_synthesis: Some(true), ..Default::default() } }\n",
+                        "no field named `recall_synthesis`",
+                    ),
+                    (
+                        "neg_model_error_purpose_recall",
+                        "#[allow(dead_code)]\nfn bad() -> solaris_agent::ModelErrorPurpose { solaris_agent::ModelErrorPurpose::Recall }\n",
+                        "named `Recall` found for enum",
                     ),
                 ):
                     neg_file = consumer / "tests" / f"{neg_name}.rs"

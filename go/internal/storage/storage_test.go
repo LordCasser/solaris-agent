@@ -17,9 +17,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 func assertServiceError(t *testing.T, err error, wantCode string, wantStatus int) *errors.ServiceError {
@@ -564,7 +564,7 @@ func TestValidateContentBlockAndShallowRequestResult(t *testing.T) {
 			ID: records.SessionMetaKey,
 			Value: map[string]any{
 				"sessionId":                "S_RESP",
-				"schemaVersion":            7,
+				"schemaVersion":            records.SessionSchemaVersion,
 				"rootConversationId":       "main",
 				"foregroundConversationId": "main",
 				"createdAt":                "2026-12-01T00:00:00.000Z",
@@ -644,10 +644,10 @@ func TestValidateContentBlockAndShallowRequestResult(t *testing.T) {
 	}
 }
 
-// ==================== 4. Schema v7 Preflight & Journal Integrity Tests ====================
+// ==================== 4. Schema v8 Preflight & Journal Integrity Tests ====================
 
-func TestJournalSchemaV7Preflight(t *testing.T) {
-	for _, badVer := range []any{6, 8, nil, "7"} {
+func TestJournalSchemaV8Preflight(t *testing.T) {
+	for _, badVer := range []any{6, 7, 9, nil, "8"} {
 		t.Run(fmt.Sprintf("schema_%v", badVer), func(t *testing.T) {
 			dir := t.TempDir()
 			jPath := filepath.Join(dir, "journal.jsonl")
@@ -669,7 +669,7 @@ func TestJournalSchemaV7Preflight(t *testing.T) {
 			_, err := OpenJournal(jPath, JournalOpenOptions{SessionID: "S_OLD", IndexDir: idxDir})
 			se := assertServiceError(t, err, "session-schema-unsupported", 409)
 			if se.Details["supported"] != records.SessionSchemaVersion {
-				t.Fatalf("expected supported=7, got %v", se.Details)
+				t.Fatalf("expected supported=%d, got %v", records.SessionSchemaVersion, se.Details)
 			}
 			// Zero side effects: file bytes untouched, no index dir created!
 			after, _ := os.ReadFile(jPath)
@@ -693,7 +693,7 @@ func TestJournalSchemaV7Preflight(t *testing.T) {
 		ID: records.SessionMetaKey,
 		Value: map[string]any{
 			"sessionId":     "lowercase_sid",
-			"schemaVersion": 7,
+			"schemaVersion": records.SessionSchemaVersion,
 			"createdAt":     "2026-12-01T00:00:00.000Z",
 		},
 	}})
@@ -715,7 +715,7 @@ func TestJournalMidLogTamperingAndWarmIndexDriftSelfHeal(t *testing.T) {
 		ID: records.SessionMetaKey,
 		Value: map[string]any{
 			"sessionId":                "S_INT",
-			"schemaVersion":            7,
+			"schemaVersion":            records.SessionSchemaVersion,
 			"rootConversationId":       "main",
 			"foregroundConversationId": "main",
 			"createdAt":                "2026-12-01T00:00:00.000Z",
@@ -866,7 +866,7 @@ func TestJournalLimitsFaultedSinkAndPinnedReadOnlyTornTail(t *testing.T) {
 		ID: records.SessionMetaKey,
 		Value: map[string]any{
 			"sessionId":                "S_LIM",
-			"schemaVersion":            7,
+			"schemaVersion":            records.SessionSchemaVersion,
 			"rootConversationId":       "main",
 			"foregroundConversationId": "main",
 			"createdAt":                "2026-12-01T00:00:00.000Z",
@@ -1046,7 +1046,7 @@ func TestResponseDeduplicationTurnAttemptAndFrozenPayloadHydration(t *testing.T)
 			ID: records.SessionMetaKey,
 			Value: map[string]any{
 				"sessionId":                "S_DEDUP",
-				"schemaVersion":            7,
+				"schemaVersion":            records.SessionSchemaVersion,
 				"rootConversationId":       "main",
 				"foregroundConversationId": "main",
 				"createdAt":                "2026-12-01T00:00:00.000Z",
@@ -1163,7 +1163,7 @@ func TestFrozenBranchMetaIsolationAcrossRewind(t *testing.T) {
 			ID: records.SessionMetaKey,
 			Value: map[string]any{
 				"sessionId":                "S_BR",
-				"schemaVersion":            7,
+				"schemaVersion":            records.SessionSchemaVersion,
 				"rootConversationId":       "main",
 				"foregroundConversationId": "main",
 				"createdAt":                "2026-12-01T00:00:00.000Z",
@@ -1291,7 +1291,7 @@ func TestJournalDelegationsZeroPreadCalibrationAndQueries(t *testing.T) {
 			ID: records.SessionMetaKey,
 			Value: records.SessionMetaRecord{
 				SessionID:                "S_Q",
-				SchemaVersion:            7,
+				SchemaVersion:            records.SessionSchemaVersion,
 				RootConversationID:       "main",
 				RootProfileID:            "p_root",
 				ForegroundConversationID: "main",
@@ -1614,7 +1614,7 @@ func TestForkJournalHeadHistoricalPointAndArtifactVerification(t *testing.T) {
 			ID: records.SessionMetaKey,
 			Value: map[string]any{
 				"sessionId":                "SRC_1",
-				"schemaVersion":            7,
+				"schemaVersion":            records.SessionSchemaVersion,
 				"rootConversationId":       "main",
 				"rootProfileId":            "p_root",
 				"foregroundConversationId": "main",
@@ -1846,7 +1846,7 @@ func TestForkJournalHeadHistoricalPointAndArtifactVerification(t *testing.T) {
 			ID: records.SessionMetaKey,
 			Value: map[string]any{
 				"sessionId":                "FLAT_SRC",
-				"schemaVersion":            7,
+				"schemaVersion":            records.SessionSchemaVersion,
 				"rootConversationId":       "main",
 				"foregroundConversationId": "main",
 				"metadata":                 map[string]any{"old": true},
@@ -1982,7 +1982,7 @@ func TestA_P1_2_ForkReconcilesLiveMaxSessionTokens(t *testing.T) {
 	makeBaseMeta := func(sid string) map[string]any {
 		return map[string]any{
 			"sessionId":                sid,
-			"schemaVersion":            7,
+			"schemaVersion":            records.SessionSchemaVersion,
 			"rootConversationId":       "main",
 			"rootProfileId":            "p_root",
 			"foregroundConversationId": "main",
@@ -2260,7 +2260,7 @@ func TestA_P1_4_TailRepairExactMaxRecordBytesTruncatesCleanly(t *testing.T) {
 			ID: records.SessionMetaKey,
 			Value: map[string]any{
 				"sessionId":          "S_TAIL_EXACT",
-				"schemaVersion":      7,
+				"schemaVersion":      records.SessionSchemaVersion,
 				"rootConversationId": "main",
 				"rootProfileId":      "p_root",
 			},
@@ -2337,7 +2337,7 @@ func TestA_P1_4_TailRepairExactMaxRecordBytesTruncatesCleanly(t *testing.T) {
 			ID: records.SessionMetaKey,
 			Value: map[string]any{
 				"sessionId":          "S_TAIL_FIT",
-				"schemaVersion":      7,
+				"schemaVersion":      records.SessionSchemaVersion,
 				"rootConversationId": "main",
 				"rootProfileId":      "p_root",
 			},

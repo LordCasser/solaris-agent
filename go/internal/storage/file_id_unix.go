@@ -6,7 +6,7 @@ import (
 	"os"
 	"syscall"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
 )
 
 // FileIdentity uniquely identifies an underlying file on disk across case-insensitive

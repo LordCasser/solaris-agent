@@ -2199,7 +2199,7 @@ async fn p4_overflow_classification_recall_preflight_and_sideband_on_complete_is
             return Ok(tool_reply(vec![json!({
                 "id": "rc1",
                 "name": "recall_context",
-                "arguments": r#"{"startUnitId":"c_1","endUnitId":"c_1","question":"what was archived?"}"#
+                "arguments": r#"{"startUnitId":"c_1","endUnitId":"c_1"}"#
             })]));
         }
         Ok(text_reply("ok"))
@@ -2209,7 +2209,6 @@ async fn p4_overflow_classification_recall_preflight_and_sideband_on_complete_is
     p_rec.models.allowed = Some(vec!["prov/big".into(), "prov/tiny_recall".into()]);
     p_rec.context = Some(ContextOptions {
         headroom_tokens: Some(128),
-        recall_synthesis: Some(true),
         compaction: Some(CompactionOptions::default()),
         ..Default::default()
     });
@@ -2270,8 +2269,8 @@ async fn p4_overflow_classification_recall_preflight_and_sideband_on_complete_is
     let receipt_json: Value = serde_json::from_str(&receipt_raw).unwrap();
     assert_eq!(
         receipt_json["mode"],
-        json!("verbatim"),
-        "preflight fallback must return verbatim/p1. receipt: {receipt_json}"
+        json!("range"),
+        "v2.0.0 local recall_context must return bounded range receipt with 0 LLM calls: {receipt_json}"
     );
 
     // ---- Part C: `sideband` `on_complete` error preserves `attempt(succeeded)` & `pointReady == true` ----

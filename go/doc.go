@@ -1,5 +1,5 @@
 // Package solarisagent is the public entrypoint for the Solaris Agent native Go SDK
-// (github.com/LordCasser/solaris-agent/go).
+// (github.com/LordCasser/solaris-agent/go/v2).
 //
 // Solaris Agent provides a durable, in-process, multi-conversation cloud agent runtime
 // organized across 5 runtime layers backed by a compiler-enforced 6-layer acyclic
@@ -7,7 +7,7 @@
 //
 //   - Declarative definitions & validation: Providers, Profiles, Tools, MCP tool sources,
 //     Agent Skills (`agentskills.io`), and tri-state `Override[T]`.
-//   - Durable Schema v7 persistence: cross-platform declarative storage layouts, dual-scope
+//   - Durable Schema v8 persistence: cross-platform declarative storage layouts, dual-scope
 //     exclusive locking (`volume` and `session`), rebuildable derived indices, content-addressed
 //     artifact verification, timeline branches, safe-point rewinds, and atomic session forks.
 //   - Decoupled streaming wire engine: built-in `chat-completions`, `openai-responses`, and
@@ -26,6 +26,6 @@
 // are opaque wrapper structs that never expose internal storage journals or lock internals.
 //
 // Optional stdio MCP server connectivity lives in the independent sub-module
-// `github.com/LordCasser/solaris-agent/go/mcp` (`package solarismcp`), keeping the core
+// `github.com/LordCasser/solaris-agent/go/mcp/v2` (`package solarismcp`), keeping the core
 // module free of any MCP SDK dependency.
 package solarisagent

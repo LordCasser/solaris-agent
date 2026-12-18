@@ -2234,7 +2234,6 @@ async fn v0130_pillar4_non_model_service_error_details_preserved() {
     p2.context = Some(ContextOptions {
         headroom_tokens: Some(50),
         compaction: Some(CompactionOptions::default()),
-        recall_synthesis: None,
         ..Default::default()
     });
     let mut opts2 = AgentServerOptions::new(
@@ -2271,12 +2270,12 @@ async fn v0130_pillar4_non_model_service_error_details_preserved() {
 }
 
 #[tokio::test]
-async fn v0130_pillar2_recall_context_sideband_retry() {
+async fn v0130_pillar2_compaction_sideband_retry_and_zero_llm_recall() {
     let dir = tempfile::tempdir().unwrap();
     let big_body = format!("archived-fact-42 {}", "detail-segment ".repeat(1100));
     let big_body_c = big_body.clone();
     let proto = ScriptedStreamProtocol::new(move |idx, _req| match idx {
-        // Turn 1: verbose reply (> 12_000 chars) so recalling it with a question triggers synthesis sideband!
+        // Turn 1: verbose reply
         0 => {
             let text = big_body_c.clone();
             Ok(Box::pin(futures_util::stream::once(async move {
@@ -2291,8 +2290,12 @@ async fn v0130_pillar2_recall_context_sideband_retry() {
             r["type"] = json!("result");
             Ok(r)
         }))),
-        // Compaction sideband plan compacting u_1..u_2 into c_1
-        2 => Ok(Box::pin(futures_util::stream::once(async {
+        // Compaction sideband attempt 1 fails with retryable transport!
+        2 => Err(Error::model("transport", true).with_details(json!({
+            "transport": {"source": "send-exception", "elapsedMs": 3}
+        }))),
+        // Compaction sideband attempt 2 succeeds, compacting u_1..u_2 into c_1!
+        3 => Ok(Box::pin(futures_util::stream::once(async {
             let plan = json!({
                 "spans": [
                     {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Archived fact summary.", "preservedRefs": null},
@@ -2304,23 +2307,13 @@ async fn v0130_pillar2_recall_context_sideband_retry() {
             r["type"] = json!("result");
             Ok(r)
         }))),
-        // Turn 3 step 1: invoke recall_context with question over c_1 -> triggers sideband(purpose="recall")
-        3 => Ok(Box::pin(futures_util::stream::once(async {
+        // Turn 3 step 1: invoke pure-local recall_context over c_1 -> 0 extra LLM calls!
+        4 => Ok(Box::pin(futures_util::stream::once(async {
             let mut r = tool_reply(vec![json!({
                 "id": "rc1",
                 "name": "recall_context",
-                "arguments": r#"{"startUnitId":"c_1","endUnitId":"c_1","question":"what fact was archived?"}"#
+                "arguments": r#"{"startUnitId":"c_1","endUnitId":"c_1"}"#
             })]);
-            r["type"] = json!("result");
-            Ok(r)
-        }))),
-        // Recall sideband attempt 1 fails with retryable transport!
-        4 => Err(Error::model("transport", true).with_details(json!({
-            "transport": {"source": "send-exception", "elapsedMs": 3}
-        }))),
-        // Recall sideband attempt 2 succeeds!
-        5 => Ok(Box::pin(futures_util::stream::once(async {
-            let mut r = text_reply("Recalled: archived-fact-42");
             r["type"] = json!("result");
             Ok(r)
         }))),
@@ -2332,12 +2325,11 @@ async fn v0130_pillar2_recall_context_sideband_retry() {
         }))),
     });
 
-    let mut p = ProfileOptions::new("main", "recall-retry", "prov/fast");
+    let mut p = ProfileOptions::new("main", "compaction-retry", "prov/fast");
     p.limits.model_retry = Some(fast_retry(3));
     p.context = Some(ContextOptions {
         headroom_tokens: Some(1024),
         compaction: Some(CompactionOptions::default()),
-        recall_synthesis: Some(true),
         ..Default::default()
     });
     let mut opts = AgentServerOptions::new(
@@ -2353,27 +2345,34 @@ async fn v0130_pillar2_recall_context_sideband_retry() {
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
     sess.submit("second turn", None, None).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
-    sess.compact(None, Some(CompactOptions::with_focus("all")))
-        .await
-        .unwrap();
 
     let mut watch = sess.watch(None).unwrap();
     let _ = watch.next().await.unwrap().unwrap();
-    sess.submit("recall it", None, None).await.unwrap();
-    let evs = drain_watch_until_type(&mut watch, "turn_completed").await;
-    sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+    sess.compact(None, Some(CompactOptions::with_focus("all")))
+        .await
+        .unwrap();
+    let evs = drain_watch_until_type(&mut watch, "compaction_settled").await;
 
-    let recall_retry = evs
+    let comp_retry = evs
         .iter()
-        .find(|e| e["type"] == "attempt_retry" && e["purpose"] == "recall")
-        .expect("recall sideband must emit attempt_retry with purpose=recall");
+        .find(|e| e["type"] == "attempt_retry" && e["purpose"] == "compaction")
+        .expect("compaction sideband must emit attempt_retry with purpose=compaction");
     assert!(
-        recall_retry.get("turnId").is_none(),
-        "recall attempt_retry MUST omit turnId: {recall_retry}"
+        comp_retry.get("turnId").is_none(),
+        "compaction attempt_retry MUST omit turnId: {comp_retry}"
     );
-    assert_eq!(recall_retry["hadDelta"], json!(false));
-    assert_eq!(recall_retry["failedAttempt"], json!(1));
-    assert_eq!(recall_retry["nextAttempt"], json!(2));
+    assert_eq!(comp_retry["hadDelta"], json!(false));
+    assert_eq!(comp_retry["failedAttempt"], json!(1));
+    assert_eq!(comp_retry["nextAttempt"], json!(2));
+
+    let calls_before_recall = proto.call_count();
+    sess.submit("recall it", None, None).await.unwrap();
+    sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
+    assert_eq!(
+        proto.call_count() - calls_before_recall,
+        2,
+        "v2.0.0 recall_context MUST execute locally with 0 extra LLM calls (only 2 turn steps)"
+    );
 
     sess.close().await;
     srv.close().await;

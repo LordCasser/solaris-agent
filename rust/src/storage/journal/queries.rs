@@ -207,8 +207,8 @@ impl Journal {
                                 needed.insert(idx);
                             }
                         }
-                        if let Some(ranges) = entry["unitRanges"].as_object() {
-                            for r in ranges.values() {
+                        if let Some(ranges) = entry["unitRanges"].as_array() {
+                            for r in ranges {
                                 if let (Some(s), Some(e)) =
                                     (r["startMsgIndex"].as_u64(), r["endMsgIndex"].as_u64())
                                 {

@@ -4,19 +4,19 @@ import (
 	"context"
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/taskboard"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/scheduler"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/taskboard"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ==================== Built-in Tool Admission & Execution (All 17 Builtins) ====================
@@ -912,16 +912,20 @@ func (d *ConversationTurnDriver) executeSystemBuiltin(
 		if err != nil {
 			return CallTerminalUpdate{}, err
 		}
-		formatted, reqRef, err := ExecuteRecallContext(ctx, d.core, d.cid, entry.CallRef, args, bctx.effectiveLimit)
+		formatted, err := ExecuteRecallContext(ctx, d.core, d.cid, entry.CallRef, args, rtcontext.RecallBudgetInput{
+			EffectiveToolLimit:   bctx.effectiveLimit,
+			BatchSize:            bctx.batchSize,
+			RecallBatchCount:     bctx.recallBatchCount,
+			RemainingInputTokens: bctx.remainingInputTokens,
+		})
 		if err != nil {
 			return CallTerminalUpdate{}, err
 		}
 		ev := formatted.Evidence
+		// Terminal paging primitive: NEVER re-truncated, NEVER creates secondary continuation artifact, NEVER triggers LLM calls.
 		return CallTerminalUpdate{
-			Content:          formatted.Content,
-			Evidence:         &ev,
-			Continuation:     formatted.Continuation,
-			RecallRequestRef: reqRef,
+			Content:  formatted.Content,
+			Evidence: &ev,
 		}, nil
 
 	case "search-tools":
@@ -942,7 +946,7 @@ func (d *ConversationTurnDriver) executeSystemBuiltin(
 				SessionOverrides:  st.SessionOverridesLayer(),
 				MemoryOverrides:   *st.MemoryOverrides,
 				Journal:           st.Journal,
-				HasCompactionView: compView != nil,
+				HasCompactionView: rtcontext.HasCompactEntry(compView),
 				HasActiveBGTask:   hasBG,
 			})
 			pool = eval.EffectiveDeferredPool

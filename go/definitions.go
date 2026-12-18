@@ -4,29 +4,29 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/llm"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/observation"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/execution"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
-	"github.com/LordCasser/solaris-agent/go/internal/server"
-	"github.com/LordCasser/solaris-agent/go/internal/session"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/observation"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/errorpolicy"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/execution"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/sideband"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/server"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/session"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ==================== Schema, Runtime Event & Protocol Constants ====================
 
 const (
-	// SessionSchemaVersion is the persisted journal schema version (Schema v7).
+	// SessionSchemaVersion is the persisted journal schema version (Schema v8).
 	SessionSchemaVersion = records.SessionSchemaVersion
 
 	// RootConversationID is the canonical root conversation identifier ("main").
@@ -50,7 +50,7 @@ const (
 	// MaxStreamBytes is the declared per-model transport byte ceiling (64 MiB).
 	MaxStreamBytes = definitions.MaxStreamBytes
 
-	// ImplementationDescriptorVersion is the frozen structural implementation descriptor version (v7).
+	// ImplementationDescriptorVersion is the frozen structural implementation descriptor version (v8).
 	ImplementationDescriptorVersion = surface.ImplementationDescriptorVersion
 )
 
@@ -116,6 +116,15 @@ const (
 	DefaultToolMaxLifetimeMS       = definitions.DefaultToolMaxLifetimeMS
 	DefaultToolKind                = definitions.DefaultToolKind
 	DefaultToolGroup               = definitions.DefaultToolGroup
+)
+
+// Recall pagination and compaction anchor `<unit_spine>` sizing constants (`Profile.Context.Recall`).
+const (
+	DefaultRecallMaxPageBytes  = definitions.DefaultRecallMaxPageBytes
+	MinRecallMaxPageBytes      = definitions.MinRecallMaxPageBytes
+	MaxRecallMaxPageBytes      = definitions.MaxRecallMaxPageBytes
+	DefaultRecallSpineMaxBytes = definitions.DefaultRecallSpineMaxBytes
+	MaxRecallSpineMaxBytes     = definitions.MaxRecallSpineMaxBytes
 )
 
 // Agent Skills (`agentskills.io`) and SkillLoader constants.
@@ -420,6 +429,7 @@ type (
 	ProfileModelsOptions       = definitions.ProfileModelsOptions
 	ProfileLimits              = definitions.ProfileLimits
 	ContextOptions             = definitions.ContextOptions
+	RecallConfig               = definitions.RecallConfig
 	CompactionOptions          = definitions.CompactionOptions
 	CompletionPolicy           = definitions.CompletionPolicy
 	CompletionMode             = definitions.CompletionMode
@@ -650,7 +660,6 @@ const (
 	ModelErrorPurposeSideband   = errorpolicy.ModelErrorPurposeSideband
 	ModelErrorPurposeProbe      = errorpolicy.ModelErrorPurposeProbe
 	ModelErrorPurposeCompaction = errorpolicy.ModelErrorPurposeCompaction
-	ModelErrorPurposeRecall     = errorpolicy.ModelErrorPurposeRecall
 
 	ModelProtocolChatCompletions   = errorpolicy.ModelProtocolChatCompletions
 	ModelProtocolOpenAIResponses   = errorpolicy.ModelProtocolOpenAIResponses

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
 )
 
 func TestEncodeJSONStringAndNoEscape(t *testing.T) {

@@ -5,10 +5,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // MaxLateSettledRowBytes is the physical Journal row ceiling (768 KiB) enforced when

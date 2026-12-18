@@ -166,7 +166,7 @@ fn s01_public_exports_constants_dto_json_and_send_sync_guards() {
     assert_eq!(MAX_PARTIAL_OUTPUT_TEXT_BYTES, 65_536);
     assert_eq!(MAX_PARTIAL_OUTPUT_REASONING_BYTES, 32_768);
     assert_eq!(MAX_PARTIAL_OUTPUT_BLOCKS, 64);
-    assert_eq!(SESSION_SCHEMA_VERSION, 7);
+    assert_eq!(SESSION_SCHEMA_VERSION, 8);
 
     let out_null = TurnPartialOutput {
         text: String::new(),

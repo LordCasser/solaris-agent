@@ -1469,7 +1469,7 @@ test('v0.5.0 compact({ focus }) preempts background compaction with maxOutputTok
     tools: ['spawn_orphan_daemon'],
     context: {
       headroomTokens: 1024,
-      compaction: { backgroundTriggerRatio: 0.15, blockingLimitRatio: 0.95 },
+      compaction: { backgroundTriggerRatio: 0.22, blockingLimitRatio: 0.95 },
     },
   });
 

@@ -342,3 +342,13 @@ Rust SHALL 在保持零新增 crate 依赖、全 `src/llm/` 零 `unsafe`、全�
 #### Scenario: Layer 1a/1b 实网透传与 Layer 2 全五用途、硬上限及 panic 隔离验证
 - **WHEN** 宿主运行 `v1_4_0_unified_model_error_handling.rs`、`llm::wire::tests`、`llm::transport_diagnostics::tests` 与 `runtime::model_error_policy::tests` 验证 `provider_protocol_error` 流中恢复/耗尽/抢占/排除、`UpstreamRawError`（OpenRouter/FastAPI/HTML 502/畸形 SSE/`>64 KiB`/代理凭据脱敏/HTTP 407 零读体）、自定义 `Protocol` 未裁剪 `details` + `raw`、自定义重试/压制/默认抖动复用/单次 `compact_and_retry`、全部硬上限、全 5 用途、panic 隔离、多线程 `tokio::spawn` `Send` 与 `implementationHash` v7 冷重启不变性
 - **THEN** 全部测试与 `scripts/check-package.py` 出树消费验证在默认与 `--features mcp` / `--no-default-features` 下全部零告警通过
+
+### Requirement: Schema v8 统一压缩视图、投影期 `<unit_spine>` 与纯本地确定性三模态 `recall_context`（v2.0.0）
+Rust 实现 SHALL 在 `src/records/{conversation,runtime_event,summary}.rs`、`src/storage/journal_index.rs`、`src/surface/{implementation,snapshot}.rs`、`src/definitions/profile.rs`、`src/runtime/context/{units,compaction_plan,messages}.rs`、`src/runtime/tools/builtin_catalog.rs`、`src/runtime/execution/{recall,dispatch/builtins}.rs`、`src/runtime/model_error_policy.rs` 与 `src/lib.rs` 中兑现 `v2.0.0` 根合同（链接根 [optimize-recall-context-and-pagination](../../../../openspec/changes/optimize-recall-context-and-pagination/design.md)，零新增依赖、零 `unsafe` in `llm/`、全公开 `async fn` `Send`）：
+1. **Schema v8 与 `implementationHash` v8**：`SESSION_SCHEMA_VERSION = 8`、`INDEX_VERSION = 10`、`implementationHash` 描述符升级至 `version: 8`（`delegation.maxOpenChildren`）；`CompactionView` 统一使用有序叶数组 `unitRanges` 与可选 `summaryRanges`；
+2. **移除内部 LLM 召回合成与强类型 `RecallOptions`**：删除 `ModelErrorPurpose::Recall`、`ContextOptions::recall_synthesis`、`call.recallRequestRef` 与 `run_sideband` 召回合成路径；在 `ContextOptions` 上提供 `pub recall: Option<RecallOptions>` 并在 crate 根导出 `RecallOptions` 与 5 个 Recall 预算常量；
+3. **投影期 `<compacted_context>` + `<unit_spine>`、Layer 4a `<recall_context>` 与纯整数三模态召回引擎**：纯 `char` 标量区间表分词、`i64` 纯整数 4 域 BM25F、`watermarkMsgIndex` 游标、批次感知终态页预算（移除 `build_recall_overflow_envelope`）、统一原始 UTF-8 坐标系与 4 级单步保底阀。
+
+#### Scenario: Rust v2.0.0 黄金向量、对抗回归与消费包校验全通过
+- **WHEN** 运行 `cargo test --locked --all-targets`、`cargo test --locked --all-features` 与 `scripts/check-package.py`
+- **THEN** 全部测试与消费校验零告警通过

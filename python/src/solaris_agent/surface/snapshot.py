@@ -9,6 +9,8 @@ from typing import Any, Sequence
 from ..definitions.profile import (
     DEFAULT_BACKGROUND_TRIGGER_RATIO,
     DEFAULT_BLOCKING_LIMIT_RATIO,
+    DEFAULT_RECALL_MAX_PAGE_BYTES,
+    DEFAULT_RECALL_SPINE_MAX_BYTES,
     DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     MAX_TOOL_OUTPUT_BYTES,
     ProfileDefinition,
@@ -443,6 +445,10 @@ def _profile_canonical_descriptor(prof: ProfileDefinition) -> dict[str, Any]:
     canonical_context: dict[str, Any] = dict(read_context(prof.context) or {})
     canonical_context.setdefault("toolOutputContextRatio", DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO)
     canonical_context.setdefault("maxToolOutputBytes", MAX_TOOL_OUTPUT_BYTES)
+    canonical_recall = dict(canonical_context.get("recall") or {})
+    canonical_recall.setdefault("maxPageBytes", DEFAULT_RECALL_MAX_PAGE_BYTES)
+    canonical_recall.setdefault("spineMaxBytes", DEFAULT_RECALL_SPINE_MAX_BYTES)
+    canonical_context["recall"] = canonical_recall
     if isinstance(canonical_context.get("compaction"), dict):
         canonical_comp = dict(canonical_context["compaction"])
         canonical_comp.setdefault("backgroundTriggerRatio", DEFAULT_BACKGROUND_TRIGGER_RATIO)

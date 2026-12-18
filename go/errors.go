@@ -3,7 +3,7 @@ package solarisagent
 import (
 	"slices"
 
-	internalerrors "github.com/LordCasser/solaris-agent/go/internal/errors"
+	internalerrors "github.com/LordCasser/solaris-agent/go/v2/internal/errors"
 )
 
 // ServiceError is the stable public service error carrying an HTTP-neutral status hint

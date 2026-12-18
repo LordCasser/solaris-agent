@@ -3,11 +3,11 @@ package observation
 import (
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // MaxToolFactsByRefs is the maximum number of callRefs accepted by ToolFactsByRefs.
@@ -143,6 +143,9 @@ func InspectCallArgumentsMeta(val map[string]any) CallArgumentsMeta {
 	} else if aref, b, ok := records.ParseOffloadStub(val["rawArguments"]); ok {
 		meta.ArgumentsArtifactRef = aref
 		meta.ArgumentsBytes = b
+		if ab, ok := util.ParseSafeNonNegInt(val["argumentsBytes"]); ok {
+			meta.ArgumentsBytes = ab
+		}
 		meta.HasArgumentsBytes = true
 	} else if b, ok := util.ParseSafeNonNegInt(val["argumentsBytes"]); ok {
 		meta.ArgumentsBytes = b

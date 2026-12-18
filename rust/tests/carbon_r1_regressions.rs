@@ -742,7 +742,6 @@ async fn r1_p1_4_p1_10_p1_12_compaction_overflow_cas_discard_and_model_ceiling()
     p.models.max_output_tokens = Some(180);
     p.context = Some(ContextOptions {
         headroom_tokens: None,
-        recall_synthesis: Some(false),
         compaction: Some(CompactionOptions {
             model: Some("prov/tiny-compact".into()),
             background_trigger_ratio: Some(0.5),

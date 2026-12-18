@@ -6,14 +6,14 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
-// ImplementationDescriptorVersion is the frozen structural implementation descriptor version (v7).
-const ImplementationDescriptorVersion = 7
+// ImplementationDescriptorVersion is the frozen structural implementation descriptor version (v8).
+const ImplementationDescriptorVersion = 8
 
 // ActiveBranchSeeds holds the active-branch profile IDs and bound model keys feeding
 // ComputeImplementationHash.
@@ -23,7 +23,7 @@ type ActiveBranchSeeds struct {
 	BoundModelKeys []string
 }
 
-// ImplementationInfo summarizes the structural version-7 implementation hash computation.
+// ImplementationInfo summarizes the structural version-8 implementation hash computation.
 type ImplementationInfo struct {
 	Version         int                `json:"version"`
 	Hash            string             `json:"hash"`
@@ -34,7 +34,7 @@ type ImplementationInfo struct {
 }
 
 // structuralProfileDescriptor builds the pure structural descriptor for one ProfileDefinition
-// (descriptor version: 7), matching rust/src/surface/implementation.rs inclusion/exclusion rules:
+// (descriptor version: 8), matching cross-language inclusion/exclusion rules:
 //
 // Explicitly strips soft text & additive catalogs:
 //   - workspaceInstructions, instructions, instructionPresets, knowledge, skills, limits, context
@@ -128,15 +128,13 @@ func structuralProfileDescriptor(
 
 	var delegation any
 	if d := profile.Delegation; d != nil {
-		// Keep internal v7 descriptor key `"maxActiveChildren"` encoding MaxOpenChildren so
-		// existing v0.19.0 v7 volumes open seamlessly with zero `409 implementation-incompatible`.
 		var defRet any
 		if d.DefaultRetention != "" {
 			defRet = string(d.DefaultRetention)
 		}
 		delegation = map[string]any{
 			"maxDepth":           d.MaxDepth,
-			"maxActiveChildren":  d.MaxOpenChildren,
+			"maxOpenChildren":    d.MaxOpenChildren,
 			"defaultRetention":   defRet,
 			"allowCommunication": ptrOrNilBool(d.AllowCommunication),
 			"inheritSkills":      string(cmp.Or(d.InheritSkills, definitions.InheritSkillsNone)),
@@ -203,7 +201,7 @@ func structuralProfileDescriptor(
 	}
 }
 
-// ComputeImplementationHash computes the structural version-7 implementation hash strictly over
+// ComputeImplementationHash computes the structural version-8 implementation hash strictly over
 // activeSeed's `RootProfileID`, `SeedProfileIDs`, and `BoundModelKeys`
 // (`{ p.Models.Default for p in seeds } ∪ activeSeed.BoundModelKeys`).
 func ComputeImplementationHash(surface *HostSurfaceSnapshot, activeSeed ActiveBranchSeeds) (ImplementationInfo, error) {

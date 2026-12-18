@@ -1,4 +1,4 @@
-"""Derived publication sidecar for one v6 journal (manifest.summary + ordered ids + 4 logical meta kinds).
+"""Derived publication sidecar for one Schema v8 journal (index v10: manifest.summary + ordered ids + 4 logical meta kinds).
 
 The JSONL file stays the only authority. ``index/`` (or ``<stem>.index/`` in flat layout) is a 100%
 discardable, rebuildable derivative: immutable content-addressed ``g/<gen>.idx`` files (retaining the
@@ -18,8 +18,8 @@ from typing import Any
 
 from ..records.conversation import SESSION_SCHEMA_VERSION
 
-INDEX_VERSION = 9
-VALIDATION_FAMILY = "journal-v7-meta"
+INDEX_VERSION = 10
+VALIDATION_FAMILY = "journal-v8-meta"
 PUBLISH_PENDING_BYTES = 1024 * 1024
 PUBLISH_PENDING_BATCHES = 128
 RETAIN_GENERATIONS = 2
@@ -214,7 +214,7 @@ def _valid_meta_section(meta: Any) -> dict[str, Any] | None:
 
 
 def parse_generation(data: bytes) -> list[dict[str, Any]]:
-    """Parse v8 generation bytes. Any shape deviation raises ``ValueError``."""
+    """Parse index v10 generation bytes. Any shape deviation raises ``ValueError``."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -797,7 +797,7 @@ def build_manifest(
     summary: dict[str, Any],
     session_id: str | None = None,
 ) -> dict[str, Any]:
-    """Manifest of one v6 publication. ``stat.size`` must equal the frontier end."""
+    """Manifest of one index v10 publication. ``stat.size`` must equal the frontier end."""
     if not rows or len(rows) != rows[-1]["seq"] or not _rows_cover_prefix(rows):
         raise ValueError("publication rows must cover 1..seq from offset 0")
     last = rows[-1]

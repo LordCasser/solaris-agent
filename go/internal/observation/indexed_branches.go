@@ -7,9 +7,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
 )
 
 // BranchSummary is a zero-pread read-only timeline branch topology descriptor sorted by

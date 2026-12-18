@@ -15,15 +15,15 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 const (
-	// IndexVersion is the on-disk derived sidecar index schema version (`journal-v9`).
-	IndexVersion uint64 = 9
-	// ValidationFamily identifies the v9 sidecar verification family in manifest.json.
-	ValidationFamily = "journal-v9"
+	// IndexVersion is the on-disk derived sidecar index schema version (`journal-v10`).
+	IndexVersion uint64 = 10
+	// ValidationFamily identifies the v10 sidecar verification family in manifest.json.
+	ValidationFamily = "journal-v10"
 	// RetainGenerations is the number of recent `.idx` generation files retained in index/g/.
 	RetainGenerations = 2
 	// PublishPendingBytes triggers sidecar index publication once >= 1 MiB of unindexed log accumulates.
@@ -841,9 +841,13 @@ func callMetaFromLogical(key string, val map[string]any, changeIndex int) record
 	}
 
 	var p1, contDigest string
+	var contBytes uint64
 	if cont, ok := val["continuation"].(map[string]any); ok {
 		p1, _ = cont["p1"].(string)
 		contDigest, _ = cont["digest"].(string)
+		if b, ok := util.ParseSafeNonNegInt(cont["bytes"]); ok {
+			contBytes = b
+		}
 	}
 	var evRef string
 	if ev, ok := val["evidence"].(map[string]any); ok {
@@ -851,12 +855,32 @@ func callMetaFromLogical(key string, val map[string]any, changeIndex int) record
 	}
 
 	var argsRef string
-	if aref, _, ok := records.ParseOffloadStub(val["rawArguments"]); ok {
+	var argsBytes uint64
+	var hasArgsBytes bool
+	argsOversized, _ := val["argumentsOversized"].(bool)
+	if b, ok := util.ParseSafeNonNegInt(val["argumentsBytes"]); ok {
+		argsBytes = b
+		hasArgsBytes = true
+	}
+	if aref, b, ok := records.ParseOffloadStub(val["rawArguments"]); ok {
 		argsRef = aref
+		if !hasArgsBytes {
+			argsBytes = b
+			hasArgsBytes = true
+		}
+	} else if s, ok := val["rawArguments"].(string); ok && !argsOversized {
+		if !hasArgsBytes {
+			argsBytes = uint64(len(s))
+			hasArgsBytes = true
+		}
 	} else if s, ok := val["argumentsRef"].(string); ok && util.IsValidArtifactRef(s) {
 		argsRef = s
-	} else if aref, _, ok := records.ParseOffloadStub(val["argumentsRef"]); ok {
+	} else if aref, b, ok := records.ParseOffloadStub(val["argumentsRef"]); ok {
 		argsRef = aref
+		if !hasArgsBytes {
+			argsBytes = b
+			hasArgsBytes = true
+		}
 	}
 
 	var prepRef string
@@ -890,8 +914,12 @@ func callMetaFromLogical(key string, val map[string]any, changeIndex int) record
 		AdmittedToolNames:      admitted,
 		P1:                     p1,
 		ContinuationDigest:     contDigest,
+		ContinuationBytes:      contBytes,
 		EvidenceArtifactRef:    evRef,
 		ArgsArtifactRef:        argsRef,
+		ArgumentsBytes:         argsBytes,
+		HasArgumentsBytes:      hasArgsBytes,
+		ArgumentsOversized:     argsOversized,
 		PreparedArtifactRef:    prepRef,
 		ReceiptImageRefs:       receiptImages,
 		IsOwnArtifact:          isOwnArtifact,
@@ -1105,11 +1133,21 @@ func rowMetaToMap(m records.RowMeta) map[string]any {
 		if cm.ContinuationDigest != "" {
 			obj["continuationDigest"] = cm.ContinuationDigest
 		}
+		if cm.ContinuationBytes > 0 {
+			obj["continuationBytes"] = cm.ContinuationBytes
+		}
 		if cm.EvidenceArtifactRef != "" {
 			obj["evidenceArtifactRef"] = cm.EvidenceArtifactRef
 		}
 		if cm.ArgsArtifactRef != "" {
 			obj["argsArtifactRef"] = cm.ArgsArtifactRef
+		}
+		if cm.HasArgumentsBytes {
+			obj["argumentsBytes"] = cm.ArgumentsBytes
+			obj["hasArgumentsBytes"] = true
+		}
+		if cm.ArgumentsOversized {
+			obj["argumentsOversized"] = true
 		}
 		if cm.PreparedArtifactRef != "" {
 			obj["preparedArtifactRef"] = cm.PreparedArtifactRef
@@ -1442,6 +1480,25 @@ func callMetaFromMap(raw any) (records.CallMeta, bool) {
 	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
 		return records.CallMeta{}, false
 	}
+	var contBytes uint64
+	if rawCB, exists := obj["continuationBytes"]; exists && rawCB != nil {
+		v, ok := util.ParseSafeNonNegInt(rawCB)
+		if !ok {
+			return records.CallMeta{}, false
+		}
+		contBytes = v
+	}
+	var argsBytes uint64
+	hasArgsBytes, _ := obj["hasArgumentsBytes"].(bool)
+	if rawAB, exists := obj["argumentsBytes"]; exists && rawAB != nil {
+		v, ok := util.ParseSafeNonNegInt(rawAB)
+		if !ok {
+			return records.CallMeta{}, false
+		}
+		argsBytes = v
+		hasArgsBytes = true
+	}
+	argsOversized, _ := obj["argumentsOversized"].(bool)
 	isOwn, _ := obj["isOwnArtifact"].(bool)
 	hasUndel, _ := obj["hasUndeliveredSchedule"].(bool)
 	var termOrder *uint64
@@ -1464,8 +1521,12 @@ func callMetaFromMap(raw any) (records.CallMeta, bool) {
 		AdmittedToolNames:      admitted,
 		P1:                     p1,
 		ContinuationDigest:     contDig,
+		ContinuationBytes:      contBytes,
 		EvidenceArtifactRef:    evRef,
 		ArgsArtifactRef:        argsRef,
+		ArgumentsBytes:         argsBytes,
+		HasArgumentsBytes:      hasArgsBytes,
+		ArgumentsOversized:     argsOversized,
 		PreparedArtifactRef:    prepRef,
 		ReceiptImageRefs:       receiptImgs,
 		IsOwnArtifact:          isOwn,

@@ -1077,7 +1077,7 @@ test('v1.5.0 Scenario 5: stagedEvents advances afterMessageIndex, forkSession in
   const session = await server.createSession({ profileId: 'main' });
   const sid = session.sessionId;
   const initialHash = session.view().implementation?.boundHash;
-  assert.equal(SESSION_SCHEMA_VERSION, 7);
+  assert.equal(SESSION_SCHEMA_VERSION, 8);
   assert.equal(WATCH_EVENT_TYPES.length, 19);
   assert.equal(RUNTIME_EVENT_KINDS.length, 12);
   assert.ok(typeof initialHash === 'string' && initialHash.length > 0);
@@ -1174,7 +1174,7 @@ test('v1.5.0 Scenario 5: stagedEvents advances afterMessageIndex, forkSession in
   // Verify implementationHash v7 unchanged across cold reopen
   await session.close();
   const reopened = await server.openSession(sid);
-  assert.equal(reopened.view().schemaVersion, 7);
+  assert.equal(reopened.view().schemaVersion, 8);
   assert.equal(reopened.view().implementation?.compatible, true);
   assert.equal(reopened.view().implementation?.boundHash, initialHash);
   assert.equal(reopened.view().implementation?.availableHash, initialHash);

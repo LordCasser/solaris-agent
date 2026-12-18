@@ -1,6 +1,6 @@
 # tool-conversations Specification
 
-共同 Schema：`tool-conversations@1.3.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
+共同 Schema：`tool-conversations@2.0.0`。整体版本对应关系与兼容性规则见[根 README](../../../README.zh-CN.md#版本与兼容性)。
 
 设计依据：[对话执行与委派](../../../docs/design/runtime/05-conversations.md)、[服务接口](../../../docs/design/service/02-api.md)。
 
@@ -368,25 +368,28 @@ Schema v7 中持久化的 `call:<callRef>` 记录在三语言均 SHALL 记录顶
 - **THEN** 运行时校验二者同属当前会话对话树并按原 `artifact:<sha256>` 返回精确分页内容
 
 ### Requirement: 在已采用压缩的冻结回答中提供召回
-一旦当前分支的模型上下文投影中包含至少一个已生效的 `compact` 折叠摘要跨度，运行时 SHALL 自动同源挂载内置工具 `recall_context` 及其 Layer 4a 指引（当分支尚未发生任何折叠压缩时保持物理缺席），使模型可在需要核对精确细节时按需回查底层原始单元。
+一旦当前分支的模型上下文投影中包含至少一个已生效的 `compact` 折叠摘要跨度，运行时 SHALL 自动同源挂载内置工具 `recall_context` 及其常量 Layer 4a `<recall_context>` 使用指引（当分支尚未发生任何折叠压缩或 `toolsMode === 'disabled'` 时两者均保持物理缺席），使模型可在需要核对精确细节时按需以零模型调用回查底层原始单元与消息。
 
-#### Scenario: 首次压缩生效前后自动控制 recall_context 挂载状态
-- **WHEN** 对话前 5 轮未触发压缩，第 6 轮采纳首个包含 `compact` 跨度的 `CompactionView`
-- **THEN** 前 5 轮请求不含 `recall_context`，自第 6 轮压缩生效后的首次新请求起自动挂载 `recall_context`
+#### Scenario: 首次压缩生效前后同步控制 recall_context 工具与 Layer 4a 指引挂载
+- **WHEN** 对话前 5 轮未触发压缩，第 6 轮采纳首个包含 `compact` 跨度的 `CompactionView`，随后第 7 轮继续推进
+- **THEN** 前 5 轮请求既不含 `recall_context` 工具也不含 Layer 4a `<recall_context>` 指引；自第 6 轮起同步挂载 `recall_context` 与常量 `<recall_context>` 指引，且第 6 轮与第 7 轮的 System Prefix 保持逐字节恒定
 
 ### Requirement: 以确定坐标精读或按问题查找原文
-内置 `recall_context` 工具 SHALL 支持直接传入 `compact` 摘要锚点标注的被折叠闭合单元坐标区间（如 `[startUnitId, endUnitId]`）确定性精读原始消息与工具回执摘要，也支持在当前分支已折叠单元范围内按关键词或问题检索匹配片段（可选开启单次辅助合成），所有召回结果严格限定在当前分支祖先历史之内。
+内置 `recall_context` 工具 SHALL 为 **100% 纯本地、确定性、零 LLM 调用的终态有界分页原语**（彻底移除 `question` 内部辅助合成与旧 `ref`/`unitIds`），四语言统一采用平铺 LLM Provider 兼容 `object` 参数 Schema（`additionalProperties: false`，零顶层 `oneOf`/`anyOf`），运行时严格校验并互斥分派三种正交模式（未知键、缺主模式键、跨模式混用或非法字段组合 MUST 返回结构化 `400 invalid-arguments`，携带 `reason`、`conflictingFields`/`unexpectedKeys` 与 `allowedModes` 以便模型单步自纠）：
+1. **批次感知终态页预算**：每次执行 `recall_context` 时按当前工具批内 `recall_context` 调用数 `recallBatchCount (>= 1)`、单工具上限 `effectiveToolLimit`、批次均分上限 `batchCapPerCall = max(1_024, floor(393_216 / max(1, batchSize)))`、`configuredMax = profile.context?.recall?.maxPageBytes ?? 16_384` 与当前对话实时 `remainingInputTokens` 计算：
+   `hardCeiling = min(configuredMax, effectiveToolLimit, batchCapPerCall)`，
+   `floorBytes = min(2_048, hardCeiling)`，
+   `windowShare = floor(max(0, remainingInputTokens) * 3 / (4 * recallBatchCount))`，
+   `effectiveRecallBudget = clamp(windowShare, floorBytes, hardCeiling)`。
+   三种模式的完整序列化 JSON 回执均 MUST 在编码期硬满足 `serializedInnerJsonBytes(content) <= effectiveRecallBudget`，严禁再走二次截断或将整块 JSON 外置为 `p1.` 续读信封（`call.continuation` 恒为 `null`）；若在极紧预算下连空包、单条最小命中、Rung 4 最小骨架或单个完整 UTF-8 码点亦无法装入 `effectiveRecallBudget`，MUST 返回 `400 invalid-arguments { reason: "budget-too-small" }`（严禁超预算返回、进程 panic 或发出零推进游标/偏移）；
+2. **单一未转义原始 UTF-8 字节坐标系**：对携带 `call.continuation` 的 `role: 'tool'` 消息，Search 与 Range 在零磁盘产物读的前提下从截断信封中解出未转义 `preview`（与底层产物共享精确 0-based UTF-8 偏移空间，Range 折叠截断 `p1.` 预览时仅做头折叠绝不伪造文件尾部）并报告真实 `totalBytes = continuation.bytes` 与 `artifactRef = continuation.p1`；MessageSlice 直接校验非符号链接与 SHA-256 后切片底层完整产物；对 `assistant.toolCalls` 参数，Range 读取内存 `CallMeta` 真实字节数（统一输出 `argumentsBytes`），MessageSlice(`callId`) 从 `call:<callRef>` 权威 `rawArguments`（内联或外置 `<sha256>.json` 验签）切片；
+3. **Search 模式（`{ query, cursor?, limit? }`）**：`query` 须去空白非空且 `serializedInnerJsonBytes(query) <= 512`（越界报 `400 invalid-arguments { field: "query", reason: "invalid-query" }`），`limit` 缺省 `8` 上限 `20`；限定当前分支 `activeCompactionView` 中所有 `compact` 跨度的叶级 `u_<N>` 单元（不含未折叠的 `keep`/`RawTail`），执行消息/调用级反回声剥离（保留 `assistant` 非空正文，仅剔除 `name ∈ {'recall_context', 'read_artifact'}` 的调用与配对回执，四域全空才跳过整单元），采用四语言逐位等价的零正则、零标准库 Unicode 依赖纯码点表分词（ASCII 小写 + 显式脚本区间 + `_`/camelCase/数字拆词 + CJK `2-gram(1000) + unigram(350)`）与 64 位纯整数定点 4 域 BM25F（`user(30) > sig(22)［含字面 ID unitId/callId/callRef 与分词名 event/toolName］ > assistant(18)［含 event 正文］ > tool(10)［含 toolCalls[].arguments 与工具输出］`，先截断 `tfSat` 再 `max(1, (idf * tfSat * qWeight) // 1_000_000)` 并乘时效因子 `1000..1150`，排序键 `(score DESC, endMsgIndex DESC, unitId ASC)`，`"*"` 以 `score: 0` 按最新物理序全列）；返回 `{ mode: "search", status: "ok" | "no_matches" | "no_compacted_history", query, totalMatched, hits, hasMore, nextCursor? }`，每条命中携带 `unitId`、`summaryId`、`kind`（规范 4 值 `"user" | "tool_step" | "assistant" | "event"`）、`score`、`startMsgIndex`、`endMsgIndex`、`matchedFields`、`snippet`、`matchedMessages[{ messageIndex, role, name?, callId?, hitOffset }]` 与 `neighbors: { prev?, next? }`；`nextCursor` 采用 5 段格式 `rc1.<mac22>.<wmTag11>.<watermark_b36>.<rank_b36>`（128 位 SHA-256 前 16 字节 `mac22` + 64 位水位消息指纹 `wmTag11` + 规范无前导零小写 base36），翻页时将语料冻结于 `endMsgIndex <= watermarkMsgIndex` 以免疫并发后台压缩（格式/签名错报 `invalid-cursor`；水位不在当前分支 `compact` 跨度或 `wmTag11` 与当前分支水位消息不符［含 `rewind` 回退到水位前或新分支覆写重新压缩］统一报 `400 invalid-arguments { field: "cursor", reason: "stale-cursor" }`）；
+4. **Range 模式（`{ startUnitId, endUnitId?, detail?, limit? }`）**：同时解析 `u_<N>`、`c_<N>` 与多代 `summaryRanges`（省略 `endUnitId` 等同 `startUnitId`；空/非字符串报 `400 invalid-arguments`，非空未知 ID 统一报 `404 recall-not-found`，物理倒序报 `400 invalid-arguments { reason: "inverted-unit-range" }`；尚未压缩时的合法活跃分支 `u_<N>` 亦返回 `in_active_context` 占位）；按升序打包至多 `min(limit ?? 8, 20)` 个叶单元，顶层统一返回 `{ mode: "range", detail: "compact" | "full", units, hasMore, nextStartUnitId?, remainingUnits }`（`remainingUnits` 恒存在含 `0`），交错的 `keep`/`RawTail` 活单元仅输出轻量 `{ unitId, kind, status: "in_active_context", startMsgIndex, endMsgIndex }`；已折叠单元全保真保留 `callId`/`callRef`/`isError`/`event`/`artifactRef`/`toolCalls[]`（`toolCalls[]` 统一含 `argumentsBytes`），默认 `detail: "compact"` 对 `> 1152 B` 工具输出/参数（`896/256`）与 `> 4224 B` 对话正文（`3072/1152`）按 UTF-8 码点边界做折叠并附精确 `resumeOffset`；首个单元超页预算时按 4 级阶梯（Rung 1 `512 B`［`384/128`］→ Rung 2 `128 B`［`96/32`］→ Rung 3 `0 B` 骨架 → Rung 4 单元内消息窗口 `unitPartial: true, omittedMessageRange: { startMsgIndex, endMsgIndex }` 及消息级 `omittedToolCallsCount`）收敛，保证每次调用严格前进 `>= 1` 单元；
+5. **MessageSlice 模式（`{ messageIndex, callId?, offset?, limit? }`）**：校验目标非 `system` 消息位于当前分支（不存在报 `404 recall-not-found`），顶层统一返回 `{ mode: "message_slice", messageIndex, role, event?, name?, callId?, callRef?, isError?, artifactRef?, oversized?, offset, nextOffset, totalBytes, done, text }`；未传 `callId` 时切片消息正文（遇 `call.continuation` 透明验签读完整底层产物并附 `artifactRef`，`role: "event"` 附 `event`，`role: "tool"` 附 `name`/`callId`/`callRef` 与错误时 `isError: true`），传入 `callId` 时切片 `assistant` 消息匹配工具调用的权威 `rawArguments`（外置时附 `artifactRef`；对 `argumentsOversized: true` 仍校验 `offset <= totalBytes` 并返回 `oversized: true, offset, nextOffset: offset, totalBytes, text: "", done: true`；外置产物缺失或篡改统一报 `503 artifact-unavailable`），`offset > totalBytes` 报 `400 invalid-arguments`，共用二分 UTF-8 安全页编码器保证非 EOF `limit = 1..3` 至少推进 1 个完整 UTF-8 码点且整页 JSON `<= effectiveRecallBudget`（连 1 码点亦放不下时报 `400 invalid-arguments { reason: "budget-too-small" }`）。
 
-#### Scenario: 模型根据摘要块标注的单元坐标精确取回被折叠的代码补丁原文
-- **WHEN** 摘要锚点标明折叠了 `[u_3..u_5]`，模型调用 `recall_context({ startUnitId: 'u_3', endUnitId: 'u_5' })`
-- **THEN** 工具从持久日志精确还原并返回 `u_3..u_5` 的原始闭合单元内容
-
-### Requirement: 召回合成显式开启并限制为一次辅助采样
-`Profile` SHALL 支持可选配置 `recall: { synthesis: boolean }`（缺省为纯证据检索）。开启后，仅当 `recall_context` 执行问题检索命中有效折叠材料、且**三语言均在发起 `purpose: 'recall'` 旁路模型请求前按目标模型 `availableInputBudget` 估算召回合成载荷并确认单轮与窗口预算均充足**时，运行时才发起最多一次绑定原对话等效模型身份的无工具辅助合成采样，并在回执中同时附带可核对原文摘录；若估算载荷超出目标模型 `availableInputBudget`（或合成阶段因预算不足被拒），三语言 MUST 统一零额外盲发地平滑回退至纯证据原文 / `p1.` 续读结果返回；精读坐标查询与零命中查询 MUST 保持零模型采样。
-
-#### Scenario: 坐标精读模式即使开启 synthesis 仍保持零辅助采样
-- **WHEN** `Profile` 开启 `recall.synthesis = true`，模型按精确单元区间调用 `recall_context`；另测问题检索命中大批材料超出目标模型 `availableInputBudget`
-- **THEN** 坐标精读与预算不足时的问题检索均直接返回原单元证据（超长时走 `p1.` 续读），新增 `purpose: 'recall'` 辅助模型请求数均为 `0`
+#### Scenario: 三模态渐进定位、跨后台压缩翻页、无损切片与四级防爆窗阶梯全链路成立
+- **WHEN** 已发生多轮选择性压缩（含交错 `keep` 单元、带 `isError: true` 并行工具步、`p1.` 外置大工具输出、外置 `> 64 KiB` 工具参数与中英文标识符）的对话中，模型依次执行：① `recall_context({ query: "死锁" })` 与单字 `"锁"` 搜索，并在后台提交新 `c_2` 后沿 `nextCursor` 翻第 2 页；② `recall_context({ startUnitId: "c_1" })` 跨越 `keep` 单元并翻页；③ 用 Search 返回的 `hitOffset` 与 Range 返回的 `resumeOffset` 调用 `recall_context({ messageIndex, offset })` 及 `recall_context({ messageIndex, callId, offset })`；④ 对含 60 并行工具调用的超宽单单元在紧预算下执行 Range 读取
+- **THEN** 全程新增辅助 LLM 请求数严格为 `0`；① 四语言排序与得分逐位一致，并发后台压缩提交后 `nextCursor` 零 `404`、零重项零漏项；② Range 完整保留 `callId`/`callRef`/`isError`，`keep` 单元仅占轻量 `in_active_context` 占位，且回执严格 `<= effectiveRecallBudget`；③ MessageSlice 与 Search/Range 字节偏移逐字节对齐，透明无损还原 `p1.` 底层全文与外置参数且零派生临时文件；④ 超宽单单元经 Rung 4 优雅返回合法有界 JSON 并标明 `omittedMessageRange` 绝不卡死
 
 ### Requirement: 延迟发现名单属于宿主的 conversation 声明
 工具的最终投递方式 `effectiveDelivery(tool, profile)` MUST 按唯一确定优先级解析：① 若 `Profile.deferredTools` 包含 `tool.name` -> `'deferred'`；② 否则若 `tool.delivery` 已声明 -> `tool.delivery`；③ 否则若所属动态组声明了 `group.delivery` -> `group.delivery`；④ 否则核心工具默认 `'eager'`，动态组工具取 `Profile.toolPool.dynamicDelivery ?? 'deferred'`。在 `tool-conversations@1.3.0` 中：

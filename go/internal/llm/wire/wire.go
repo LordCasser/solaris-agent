@@ -9,9 +9,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // Shared wire transport & semantic limits across all 3 built-in streaming protocols.

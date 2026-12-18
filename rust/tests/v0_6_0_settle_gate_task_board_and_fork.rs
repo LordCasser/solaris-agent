@@ -1194,7 +1194,6 @@ async fn fork_session_quiescence_p1_2_paused_historical_point_dead_branch_and_re
     p_main.context = Some(ContextOptions {
         headroom_tokens: Some(1024),
         compaction: Some(CompactionOptions::default()),
-        recall_synthesis: None,
         ..Default::default()
     });
 

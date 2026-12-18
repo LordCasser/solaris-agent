@@ -57,6 +57,12 @@ BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES = 393_216
 MIN_BATCH_PER_CALL_OUTPUT_BYTES = 1_024
 ERROR_CONTENT_MAX_BYTES = 8_192
 
+DEFAULT_RECALL_MAX_PAGE_BYTES = 16_384
+MIN_RECALL_MAX_PAGE_BYTES = 2_048
+MAX_RECALL_MAX_PAGE_BYTES = 65_536
+DEFAULT_RECALL_SPINE_MAX_BYTES = 2_048
+MAX_RECALL_SPINE_MAX_BYTES = 8_192
+
 
 def _invalid_profile(details: dict[str, Any] | None = None) -> ServiceError:
     return ServiceError("invalid-profile", 400, details)
@@ -752,15 +758,69 @@ def read_context(value: Any) -> dict[str, Any] | None:
                 raise _invalid_profile({"field": "context.compaction.effort"})
             c_out["effort"] = raw_c_eff
         out["compaction"] = c_out
-    recall = value.get("recall")
-    if recall is not None:
-        if not is_json_object(recall):
+    if "recall" in value:
+        recall = value["recall"]
+        if recall is None or not is_json_object(recall):
             raise _invalid_profile({"field": "context.recall"})
-        only_keys(recall, {"synthesis"}, "invalid-profile")
-        if "synthesis" in recall and type(recall["synthesis"]) is not bool:
-            raise _invalid_profile({"field": "context.recall.synthesis"})
-        out["recall"] = clone(recall)
+        only_keys(
+            recall,
+            {
+                "maxPageBytes",
+                "max_page_bytes",
+                "spineMaxBytes",
+                "spine_max_bytes",
+            },
+            "invalid-profile",
+        )
+        if "maxPageBytes" in recall and "max_page_bytes" in recall:
+            raise _invalid_profile({"field": "context.recall.maxPageBytes"})
+        if "spineMaxBytes" in recall and "spine_max_bytes" in recall:
+            raise _invalid_profile({"field": "context.recall.spineMaxBytes"})
+        r_out: dict[str, Any] = {}
+        if "maxPageBytes" in recall or "max_page_bytes" in recall:
+            raw_mp = (
+                recall["maxPageBytes"]
+                if "maxPageBytes" in recall
+                else recall["max_page_bytes"]
+            )
+            if (
+                raw_mp is None
+                or type(raw_mp) is not int
+                or not (MIN_RECALL_MAX_PAGE_BYTES <= raw_mp <= MAX_RECALL_MAX_PAGE_BYTES)
+            ):
+                raise _invalid_profile({"field": "context.recall.maxPageBytes"})
+            r_out["maxPageBytes"] = raw_mp
+        if "spineMaxBytes" in recall or "spine_max_bytes" in recall:
+            raw_sm = (
+                recall["spineMaxBytes"]
+                if "spineMaxBytes" in recall
+                else recall["spine_max_bytes"]
+            )
+            if (
+                raw_sm is None
+                or type(raw_sm) is not int
+                or not (0 <= raw_sm <= MAX_RECALL_SPINE_MAX_BYTES)
+            ):
+                raise _invalid_profile({"field": "context.recall.spineMaxBytes"})
+            r_out["spineMaxBytes"] = raw_sm
+        out["recall"] = r_out
     return out
+
+
+def resolve_recall_options(profile_context: dict[str, Any] | None) -> tuple[int, int]:
+    """Return ``(max_page_bytes, spine_max_bytes)`` with defaults ``(16_384, 2_048)``."""
+    max_page = DEFAULT_RECALL_MAX_PAGE_BYTES
+    spine_max = DEFAULT_RECALL_SPINE_MAX_BYTES
+    if isinstance(profile_context, dict):
+        recall = profile_context.get("recall")
+        if isinstance(recall, dict):
+            raw_mp = recall.get("maxPageBytes", recall.get("max_page_bytes"))
+            if type(raw_mp) is int and MIN_RECALL_MAX_PAGE_BYTES <= raw_mp <= MAX_RECALL_MAX_PAGE_BYTES:
+                max_page = raw_mp
+            raw_sm = recall.get("spineMaxBytes", recall.get("spine_max_bytes"))
+            if type(raw_sm) is int and 0 <= raw_sm <= MAX_RECALL_SPINE_MAX_BYTES:
+                spine_max = raw_sm
+    return max_page, spine_max
 
 
 _read_context = read_context

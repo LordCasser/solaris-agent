@@ -24,15 +24,15 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 func strField(m map[string]any, key string) string {
@@ -157,15 +157,7 @@ func loadActiveCompactionView(ws map[string]any, cid string) (*records.Compactio
 }
 
 func hasCompactEntry(view *records.CompactionViewRecord) bool {
-	if view == nil {
-		return false
-	}
-	for _, e := range view.Entries {
-		if e.Action == "compact" {
-			return true
-		}
-	}
-	return false
+	return rtcontext.HasCompactEntry(view)
 }
 
 func hasAnyDescendantsInWS(ws map[string]any, cid string) bool {
@@ -351,7 +343,7 @@ func projectContextBudgetLocked(
 		HasActiveBGTask:   hasBG,
 	})
 
-	rawMsgs, err := st.Journal.LoadConversationActiveWindowMessages(cid, compMap)
+	rawMsgs, err := st.Journal.LoadConversationMessages(cid)
 	if err != nil {
 		return ContextBudgetView{}, nil, nil, err
 	}
@@ -428,8 +420,14 @@ func projectContextFullLocked(
 	if err != nil {
 		return ContextView{}, err
 	}
+	spineMaxBytes := definitions.DefaultRecallSpineMaxBytes
+	if conv := st.GetConversation(cid); conv != nil {
+		if prof, pErr := core.GetProfileLocked(st, strField(conv, "profileKey")); pErr == nil && prof != nil {
+			spineMaxBytes = prof.Context.EffectiveRecallSpineMaxBytes()
+		}
+	}
 	commitSeq := st.Journal.Seq()
-	rawMsgs, err := st.Journal.LoadConversationActiveWindowMessages(cid, compMap)
+	rawMsgs, err := st.Journal.LoadConversationMessages(cid)
 	if err != nil {
 		return ContextView{}, err
 	}
@@ -448,7 +446,7 @@ func projectContextFullLocked(
 			Message:   m,
 		})
 	}
-	units, _, _ := rtcontext.BuildLogicalUnits(indexedMsgs, compRec)
+	units, _, _ := rtcontext.BuildLogicalUnitsWithSpine(indexedMsgs, compRec, spineMaxBytes)
 
 	closedUnits := make([]map[string]any, 0, len(units))
 	for _, u := range units {

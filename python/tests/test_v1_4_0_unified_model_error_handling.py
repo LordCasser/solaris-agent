@@ -1579,9 +1579,9 @@ def test_v1_4_0_layer2_all_5_purposes_and_effective_protocol(tmp_path: Path) -> 
         }
         prof = define_profile(
             id="p",
-            instructions="All 5 purposes",
+            instructions="All 4 purposes",
             models={"default": "router/claude-override"},
-            context={"compaction": {}, "recall": {"synthesis": True}},
+            context={"compaction": {}},
             limits={"modelRetry": {"maxAttempts": 2, "initialDelayMs": 0, "maxDelayMs": 0}},
         )
 
@@ -1593,7 +1593,7 @@ def test_v1_4_0_layer2_all_5_purposes_and_effective_protocol(tmp_path: Path) -> 
         })
 
         proto = _ScriptedProto([
-            # Turn 1 (purpose="turn"): custom_err -> retried -> big text so recall > INLINE_RECALL_MAX_CHARS
+            # Turn 1 (purpose="turn"): custom_err -> retried
             custom_err,
             {"text": "ARCHIVE_" + ("X" * 13_000)},
             # Turn 2: seed second unit
@@ -1607,18 +1607,16 @@ def test_v1_4_0_layer2_all_5_purposes_and_effective_protocol(tmp_path: Path) -> 
             # compaction (purpose="compaction"): custom_err -> retried -> comp_plan
             custom_err,
             {"text": comp_plan},
-            # Turn 3 triggers recall_context (purpose="recall"): custom_err -> retried -> recall answer -> turn done
+            # Turn 3 triggers pure local recall_context (0 extra LLM calls -> 0 modelErrorPolicy calls)
             {
                 "text": "",
                 "stop": "tools",
                 "toolCalls": [{
                     "id": "rc1",
                     "name": "recall_context",
-                    "arguments": json.dumps({"startUnitId": "u_1", "endUnitId": "u_2", "question": "Summarize archive"}),
+                    "arguments": json.dumps({"startUnitId": "u_1", "endUnitId": "u_2"}),
                 }],
             },
-            custom_err,
-            {"text": "synthesized-recall-answer"},
             {"text": "turn3-complete"},
         ])
 
@@ -1650,7 +1648,7 @@ def test_v1_4_0_layer2_all_5_purposes_and_effective_protocol(tmp_path: Path) -> 
             assert sess.turns("main")[-1]["status"] == "completed"
             assert sess.turns("main")[-1]["output"] == "turn3-complete"
 
-            assert [p for p, _, _, _ in seen] == ["turn", "sideband", "probe", "compaction", "recall"]
+            assert [p for p, _, _, _ in seen] == ["turn", "sideband", "probe", "compaction"]
             for purpose_v, pid_v, proto_v, tid_v in seen:
                 assert pid_v == "router"
                 assert proto_v == "anthropic-messages"
@@ -1690,7 +1688,7 @@ def test_v1_4_0_layer2_fail_closed_all_3_reasons_and_graceful_subcall_degradatio
             id="p",
             instructions="Fail closed",
             models={"default": "prov/m"},
-            context={"compaction": {}, "recall": {"synthesis": True}},
+            context={"compaction": {}},
             limits={"modelRetry": {"maxAttempts": 3, "initialDelayMs": 0, "maxDelayMs": 0}},
         )
         proto = _ScriptedProto([
@@ -1839,9 +1837,9 @@ def test_v1_4_0_layer2_fail_closed_all_3_reasons_and_graceful_subcall_degradatio
             assert res.policy_error.status == 400
             assert res.policy_error.details == {"reason": "invalid-decision"}
 
-        # 3) Graceful degradation on compaction & recall sub-calls when policy throws!
+        # 3) Graceful degradation on compaction sub-call when policy throws (recall_context is pure local, 0 LLM calls)!
         def _throw_on_subcalls(ctx: ModelErrorContext) -> ModelErrorDecision:
-            if ctx.purpose in ("compaction", "recall"):
+            if ctx.purpose == "compaction":
                 raise RuntimeError(f"boom on {ctx.purpose}")
             return ModelErrorDecision.default()
 
@@ -1852,23 +1850,22 @@ def test_v1_4_0_layer2_fail_closed_all_3_reasons_and_graceful_subcall_degradatio
             ]
         })
         sub_proto = _ScriptedProto([
-            # Turn 1 & 2 seed archive > 12_000 chars
+            # Turn 1 & 2 seed archive
             {"text": "BIG_" + ("Z" * 13_000)},
             {"text": "u2-done"},
             # Manual compact succeeds first so recall_context is mounted
             {"text": comp_plan},
-            # Turn 3 invokes recall_context -> recall synthesis fails + policy throws -> degrades to verbatim + synthesisStatus="unavailable"!
+            # Turn 3 invokes pure local recall_context (zero LLM sub-calls!)
             {
                 "text": "",
                 "stop": "tools",
                 "toolCalls": [{
                     "id": "rc_deg",
                     "name": "recall_context",
-                    "arguments": json.dumps({"startUnitId": "u_1", "endUnitId": "u_2", "question": "Summarize?"}),
+                    "arguments": json.dumps({"startUnitId": "u_1", "endUnitId": "u_2"}),
                 }],
             },
-            upstream_err,  # recall synthesis fails -> _throw_on_subcalls throws -> degrades cleanly!
-            {"text": "turn3-survived-recall-policy-crash"},
+            {"text": "turn3-survived-local-recall"},
             # Turn 4 hits upstream context-overflow -> BlockingCompact fails + policy throws -> compaction_settled(failed), turn surfaces original context-overflow!
             ModelError("context-overflow", False, details={"status": 400, "upstream": {"type": "invalid_request"}}),
             upstream_err,  # compaction call fails -> _throw_on_subcalls throws -> BlockingCompact degrades cleanly!
@@ -1892,15 +1889,15 @@ def test_v1_4_0_layer2_fail_closed_all_3_reasons_and_graceful_subcall_degradatio
             cv = await ss.compact("main")
             assert cv is not None
 
-            # Recall synthesis policy crash degrades gracefully without crashing main turn!
+            # Pure local recall_context succeeds with 0 LLM sub-calls!
             await ss.submit("do recall")
             await ss.when_idle(timeout_s=5.0)
             t3 = ss.turns("main")[-1]
-            assert t3["status"] == "completed" and t3["output"] == "turn3-survived-recall-policy-crash"
+            assert t3["status"] == "completed" and t3["output"] == "turn3-survived-local-recall"
             rc_fact = next(f for f in ss.tool_facts("main") if f["name"] == "recall_context")
             assert rc_fact["status"] == "succeeded"
             rc_val = ss.tool_value(rc_fact["callRef"])
-            assert rc_val["mode"] == "verbatim" and rc_val["synthesisStatus"] == "unavailable"
+            assert rc_val["mode"] == "range"
 
             # Compaction policy crash settles compaction_settled(failed) and NEVER masks upstream context-overflow!
             await ss.submit("trigger overflow compact crash")

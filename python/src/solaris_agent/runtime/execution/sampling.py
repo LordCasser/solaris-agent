@@ -5,7 +5,7 @@ import json
 import math
 from typing import Any, Callable
 
-from ...definitions.profile import resolve_model_retry
+from ...definitions.profile import resolve_model_retry, resolve_recall_options
 from ...definitions.provider import (
     model_binding_hash,
     model_supports_image,
@@ -92,7 +92,13 @@ def build_step_payload(
         has_own_persisted_artifacts=has_own_persisted_artifacts(host._journal.records, cid),
         has_active_background_tasks=host.background_tasks.has_active_for_conversation(cid),
     )
-    raw_msgs = load_active_window_messages(host._journal.records, cid, live_comp)
+    _, spine_max_bytes = resolve_recall_options(getattr(profile, "context", None))
+    raw_msgs = load_active_window_messages(
+        host._journal.records,
+        cid,
+        live_comp,
+        include_compacted=has_compacted_span and spine_max_bytes > 0,
+    )
     loaded_skills = load_active_skills(
         active_binding.get("loadedSkills") or [],
         profile=profile,
@@ -114,6 +120,7 @@ def build_step_payload(
         has_submit_output=step_assembled["flags"]["has_submit_output"],
         has_ask_user=step_assembled["flags"]["has_ask_user"],
         has_task_board=step_assembled["flags"]["has_task_board"],
+        has_recall_context=step_assembled["flags"]["has_recall_context"],
         deferred_catalog_text=step_assembled["deferred_catalog_text"],
         scheduling_limit=step_assembled["flags"]["scheduling_limit"],
     )
@@ -136,6 +143,7 @@ def build_step_payload(
         artifacts_dir=host.artifacts_dir,
         target_model_key=model_key,
         target_model_binding_hash=active_binding_hash,
+        spine_max_bytes=spine_max_bytes,
     )
     l7_notices = collect_layer7_notices(
         records=host._journal.records,
@@ -347,6 +355,7 @@ async def execute_sampling_step(
     model_entry: dict[str, Any],
     payload: dict[str, Any],
     raw_est: int,
+    effective_est: int | None = None,
     budget: dict[str, int],
     assembled: dict[str, Any],
     layer7_notices: list[dict[str, Any]],
@@ -374,6 +383,7 @@ async def execute_sampling_step(
     cred_ref = eff_provider["auth"]["credentialRef"]
     cur_payload = payload
     cur_raw_est = raw_est
+    cur_eff_est = effective_est if effective_est is not None else raw_est
     cur_assembled = assembled
     cur_layer7_notices = layer7_notices
     frozen_tool_fingerprints = dict(cur_assembled["tool_fingerprints"])
@@ -1046,7 +1056,12 @@ async def execute_sampling_step(
     driver.clear_cancelled_partial_output()
 
     if batch_entries:
-        return {"action": "batch", "response_ref": req_ref, "batch_entries": batch_entries}
+        return {
+            "action": "batch",
+            "response_ref": req_ref,
+            "batch_entries": batch_entries,
+            "remaining_input_tokens": max(0, budget["availableInputTokens"] - cur_eff_est),
+        }
     return {
         "action": "reply",
         "candidate": {

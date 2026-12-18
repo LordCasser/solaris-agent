@@ -328,15 +328,15 @@ async def _start_local_http_router(responder: Any) -> tuple[Any, str, list[dict[
 
 
 def test_v0_14_0_version_exports_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "1.5.0"
-    assert SESSION_SCHEMA_VERSION == 7
-    assert INDEX_VERSION == 9
+    assert __version__ == "2.0.0"
+    assert SESSION_SCHEMA_VERSION == 8
+    assert INDEX_VERSION == 10
     assert resolve_effective_provider is def_resolve_effective_provider
     assert "resolve_effective_provider" in solaris_agent.__all__
 
     py_root = Path(__file__).resolve().parent.parent
     pyproject = (py_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.5.0"' in pyproject
+    assert 'version = "2.0.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Verify strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward, 0 SCCs)
@@ -1015,7 +1015,6 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                             "arguments": json.dumps({
                                 "startUnitId": compacted_unit_ref[0],
                                 "endUnitId": compacted_unit_ref[0],
-                                "question": "What happened in the archived huge payload?",
                             }),
                         }],
                     )
@@ -1158,7 +1157,6 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                 completion={"mode": "open", "onBeforeSettle": _on_before_settle},
                 context={
                     "compaction": {"model": "router/claude-msg"},
-                    "recall": {"synthesis": True},
                 },
             )
             child_default_profile = define_profile(
@@ -1308,28 +1306,26 @@ def test_v0_14_0_live_http_multi_protocol_router_steer_spawn_and_all_5_purposes(
                     e["summaryId"] for e in comp_view["entries"] if e.get("kind") == "compact"
                 )
 
-                # Recall (purpose == "recall") via live turn on router/claude-msg invoking recall_context!
+                # Pure local recall_context invoked via live turn on router/claude-msg (zero recall LLM calls)!
                 pre_rc_n = len(captured)
                 await sess.directive("followUp", [
                     {"type": "model", "model": "router/claude-msg"},
                     {"type": "message", "content": "TRIGGER_RECALL_ON_CLAUDE"},
                 ])
                 await sess.when_idle(timeout_s=10.0)
-                # Confirm all 5 purposes exist in persisted requests!
+                # Confirm all 4 LLM purposes exist in persisted requests (zero 'recall' purpose)!
                 purposes_seen = {
                     rec["purpose"]
                     for k, rec in sess._journal.records.items()
                     if k.startswith("request:") and isinstance(rec, dict)
                 }
-                assert {"turn", "sideband", "probe", "compaction", "recall"}.issubset(purposes_seen)
-                # Confirm recall synthesis hit Anthropic endpoint with cred-anthropic!
-                recall_reqs = [
-                    r for r in captured[pre_rc_n:]
-                    if "Recall synthesis request" in json.dumps(r["body"], ensure_ascii=False)
-                ]
-                assert len(recall_reqs) == 1
-                assert recall_reqs[0]["path"] == "/custom/anthropic/messages"
-                assert recall_reqs[0]["headers"]["x-api-key"] == "secret-cred-anthropic"
+                assert {"turn", "sideband", "probe", "compaction"}.issubset(purposes_seen)
+                assert "recall" not in purposes_seen
+                # Confirm recall_context succeeded purely locally (only 2 turn calls: tool call + final reply)!
+                assert len(captured[pre_rc_n:]) == 2
+                rc_fact = next(f for f in sess.tool_facts("main") if f["name"] == "recall_context")
+                assert rc_fact["status"] == "succeeded"
+                assert sess.tool_value(rc_fact["callRef"])["mode"] == "range"
                 # Confirm all 3 distinct credentialRefs were resolved!
                 assert {"cred-chat", "cred-openai", "cred-anthropic"}.issubset(set(resolved_creds))
 

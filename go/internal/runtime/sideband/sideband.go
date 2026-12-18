@@ -22,27 +22,26 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/estimate"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/estimate"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/errorpolicy"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 var validSidebandPurposes = []string{
 	"sideband",
 	"probe",
 	"compaction",
-	"recall",
 }
 
 var (
@@ -73,7 +72,7 @@ type SnapshotView struct {
 // SidebandOptions configures one non-intrusive 3-phase conversation sideband execution.
 type SidebandOptions struct {
 	ConversationID    string
-	Purpose           string // "sideband" (default) | "probe" | "compaction" | "recall"
+	Purpose           string // "sideband" (default) | "probe" | "compaction"
 	Prompt            string
 	PromptParts       []definitions.ContentPart
 	SystemSuffix      string
@@ -362,6 +361,9 @@ func cloneCompactionViewRecord(v records.CompactionViewRecord) records.Compactio
 			}
 			if len(e.UnitRanges) > 0 {
 				ec.UnitRanges = slices.Clone(e.UnitRanges)
+			}
+			if len(e.SummaryRanges) > 0 {
+				ec.SummaryRanges = slices.Clone(e.SummaryRanges)
 			}
 			cp.Entries[i] = ec
 		}
@@ -725,9 +727,9 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		activeBranchID, _ := convMap["activeBranchId"].(string)
 		parentCID, _ := convMap["parentId"].(string)
 
-		compView, compViewMap := loadActiveCompactionView(ws, opts.ConversationID, convMap)
+		compView, _ := loadActiveCompactionView(ws, opts.ConversationID, convMap)
 		closedEnd := st.Journal.ClosedBoundaryIndex(opts.ConversationID)
-		rawMsgs, err := st.Journal.LoadConversationActiveWindowMessages(opts.ConversationID, compViewMap)
+		rawMsgs, err := st.Journal.LoadConversationMessages(opts.ConversationID)
 		if err != nil {
 			return err
 		}
@@ -756,7 +758,8 @@ func RunSideband(ctx context.Context, core *host.SessionCore, opts SidebandOptio
 		if compView == nil {
 			units = rtcontext.PartitionContextUnits(closedIndexed)
 		} else {
-			units, _, _ = rtcontext.BuildLogicalUnits(closedIndexed, compView)
+			spineMaxBytes := profile.Context.EffectiveRecallSpineMaxBytes()
+			units, _, _ = rtcontext.BuildLogicalUnitsWithSpine(closedIndexed, compView, spineMaxBytes)
 		}
 
 		convRec, err := conversationRecordFromMap(convMap)
@@ -2379,15 +2382,7 @@ func loadActiveCompactionView(
 }
 
 func hasCompactSpan(view *records.CompactionViewRecord) bool {
-	if view == nil {
-		return false
-	}
-	for _, entry := range view.Entries {
-		if entry.Action == "compact" {
-			return true
-		}
-	}
-	return false
+	return rtcontext.HasCompactEntry(view)
 }
 
 func conversationRecordFromMap(convMap map[string]any) (*records.ConversationRecord, error) {

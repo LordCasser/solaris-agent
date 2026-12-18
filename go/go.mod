@@ -1,4 +1,4 @@
-module github.com/LordCasser/solaris-agent/go
+module github.com/LordCasser/solaris-agent/go/v2
 
 go 1.24.0
 

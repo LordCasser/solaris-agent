@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // Default adaptive coalescing window durations matching Solaris cross-language scheduling semantics.

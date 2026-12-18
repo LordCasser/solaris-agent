@@ -1,4 +1,4 @@
-"""Structural per-session active-branch implementationHash (descriptor v7) and referential integrity checks."""
+"""Structural per-session active-branch implementationHash (descriptor v8) and referential integrity checks."""
 
 import hashlib
 import json
@@ -21,7 +21,7 @@ from .binding_fallback import (
     resolve_binding_with_fallback,
 )
 
-IMPLEMENTATION_DESCRIPTOR_VERSION = 7
+IMPLEMENTATION_DESCRIPTOR_VERSION = 8
 
 
 def _structural_tool_descriptor(tdef: Any) -> dict[str, Any]:
@@ -63,11 +63,9 @@ def _structural_profile_snapshot(profile: Any, core_tools: dict[str, Any]) -> di
     structural_deleg: dict[str, Any] | None = None
     if isinstance(profile.delegation, dict):
         d = profile.delegation
-        # Keep v7 internal descriptor key "maxActiveChildren" encoding maxOpenChildren so
-        # existing v0.19.0 v7 volumes open with zero 409 implementation-incompatible.
         structural_deleg = {
             "maxDepth": d.get("maxDepth", 0),
-            "maxActiveChildren": d.get("maxOpenChildren", 0),
+            "maxOpenChildren": d.get("maxOpenChildren", 0),
             "inheritSkills": d.get("inheritSkills", "none"),
         }
         if "defaultRetention" in d:
@@ -219,7 +217,7 @@ def compute_session_implementation_hash(
     extra_profile_ids: Iterable[str] = (),
     active_models: Iterable[str] = (),
 ) -> str:
-    """Compute structural implementationHash (descriptor v7) over active-branch ``seedProfileIds`` & ``boundModels``.
+    """Compute structural implementationHash (descriptor v8) over active-branch ``seedProfileIds`` & ``boundModels``.
 
     Strips soft text (``workspaceInstructions``, ``instructions``, ``instructionPresets``,
     ``knowledge``, ``limits``, ``context``, tool ``description``/``usagePrompt``, HITL timeouts),

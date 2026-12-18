@@ -23,8 +23,8 @@ import type {
 } from '../records/metaIndex.js';
 import { canonicalJson, isJsonObject } from '../util/json.js';
 
-export const INDEX_VERSION = 7;
-export const VALIDATION_FAMILY = 'journal-dense-v7';
+export const INDEX_VERSION = 8;
+export const VALIDATION_FAMILY = 'journal-dense-v8';
 export const PUBLISH_PENDING_BYTES = 1024 * 1024;
 export const PUBLISH_PENDING_BATCHES = 128;
 
@@ -235,9 +235,25 @@ function validateCallMeta(raw: unknown): CallMeta {
   if (raw.isAdmittedSearchTools !== undefined && raw.isAdmittedSearchTools !== true) throw new Error('call admitted');
   if (raw.admittedToolNames !== undefined && !isStringArray(raw.admittedToolNames)) throw new Error('call admittedToolNames');
   if (raw.p1 !== undefined && typeof raw.p1 !== 'string') throw new Error('call p1');
+  if (raw.continuationKind !== undefined && raw.continuationKind !== 'evidence' && raw.continuationKind !== 'projection') {
+    throw new Error('call continuationKind');
+  }
+  if (
+    raw.continuationBytes !== undefined
+    && (typeof raw.continuationBytes !== 'number' || !Number.isSafeInteger(raw.continuationBytes) || raw.continuationBytes < 0)
+  ) {
+    throw new Error('call continuationBytes');
+  }
   if (raw.continuationDigest !== undefined && typeof raw.continuationDigest !== 'string') throw new Error('call continuationDigest');
   if (raw.evidenceArtifactRef !== undefined && typeof raw.evidenceArtifactRef !== 'string') throw new Error('call evidenceArtifactRef');
   if (raw.argsArtifactRef !== undefined && typeof raw.argsArtifactRef !== 'string') throw new Error('call argsArtifactRef');
+  if (
+    raw.argumentsBytes !== undefined
+    && (typeof raw.argumentsBytes !== 'number' || !Number.isSafeInteger(raw.argumentsBytes) || raw.argumentsBytes < 0)
+  ) {
+    throw new Error('call argumentsBytes');
+  }
+  if (raw.argumentsOversized !== undefined && raw.argumentsOversized !== true) throw new Error('call argumentsOversized');
   if (raw.preparedArtifactRef !== undefined && typeof raw.preparedArtifactRef !== 'string') throw new Error('call preparedArtifactRef');
   if (raw.receiptImageRefs !== undefined && !isStringArray(raw.receiptImageRefs)) throw new Error('call receiptImageRefs');
   if (raw.isOwnArtifact !== undefined && raw.isOwnArtifact !== true) throw new Error('call isOwnArtifact');

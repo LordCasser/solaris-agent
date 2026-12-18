@@ -8,14 +8,14 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 var cancelArgumentKeys = []string{"targetId"}
@@ -23,12 +23,10 @@ var cancelArgumentKeys = []string{"targetId"}
 var stopSettledAttemptPurposes = map[string]struct{}{
 	"turn":       {},
 	"compaction": {},
-	"recall":     {},
 }
 
 var stopSettledSidebandPurposes = map[string]struct{}{
 	"compaction": {},
-	"recall":     {},
 }
 
 // CancelArgs holds validated arguments for the built-in `conversation_cancel` tool.
@@ -90,8 +88,8 @@ type convStopContribution struct {
 // collectConversationStopSettlementLocked gathers every bounded settlement mutation required
 // to cleanly cancel or permanently close a single conversation under `SessionCore.mu`:
 //   - pending HITL interactions (`interaction.CancelByConversationsLocked`);
-//   - orphan pending `attempt:*` ONLY for `purpose ∈ {"turn", "compaction", "recall"}` (NEVER `sideband`/`probe`);
-//   - orphan running `sideband:*` ONLY for `compaction`/`recall` (NEVER concurrent read-only `ask`/`probe`);
+//   - orphan pending `attempt:*` ONLY for `purpose ∈ {"turn", "compaction"}` (NEVER `sideband`/`probe`);
+//   - orphan running `sideband:*` ONLY for `compaction` (NEVER concurrent read-only `ask`/`probe`);
 //   - queued `pending-directive:*` compact tombstones + queued delegation cancellation;
 //   - queued `inbox:*` compact tombstones;
 //   - running `turn:*` cancellation + target running delegation settlement (preserving real `cancelled` status);
@@ -138,14 +136,14 @@ func collectConversationStopSettlementLocked(
 		contrib.hasBusinessSettlement = true
 	}
 
-	// 2. Orphan pending `attempt:*` ONLY for purpose ∈ {"turn", "compaction", "recall"} (NEVER sideband/probe!).
+	// 2. Orphan pending `attempt:*` ONLY for purpose ∈ {"turn", "compaction"} (NEVER sideband/probe!).
 	attemptChanges := collectCancelledAttemptsForConvLocked(st, cid, stopSettledAttemptPurposes, stamp)
 	if len(attemptChanges) > 0 {
 		contrib.phase3Changes = append(contrib.phase3Changes, attemptChanges...)
 		contrib.hasBusinessSettlement = true
 	}
 
-	// 3. Orphan running `sideband:*` ONLY for compaction/recall (NEVER concurrent read-only ask/probe!).
+	// 3. Orphan running `sideband:*` ONLY for compaction (NEVER concurrent read-only ask/probe!).
 	sidebandChanges := collectCancelledSidebandsForConvLocked(st, cid, stopSettledSidebandPurposes, stamp)
 	if len(sidebandChanges) > 0 {
 		contrib.phase3Changes = append(contrib.phase3Changes, sidebandChanges...)

@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 const (
@@ -81,24 +81,26 @@ type RewindOpRecord struct {
 	CreatedAt    string         `json:"createdAt"`
 }
 
-// CompactionUnitRange records the exact physical message index span of one immutable ContextUnit.
+// CompactionUnitRange records the exact physical message index span of one immutable atomic
+// ContextUnit (`u_<N>`) or nested absorbed summary anchor (`c_<N>`).
 type CompactionUnitRange struct {
 	UnitID        string `json:"unitId"`
 	StartMsgIndex uint64 `json:"startMsgIndex"`
 	EndMsgIndex   uint64 `json:"endMsgIndex"`
 }
 
-// CompactionViewEntry is one `keep` or `compact` span inside a CompactionViewRecord.
+// CompactionViewEntry is one `keep` or `compact` span inside a unified Schema v8 CompactionViewRecord.
 type CompactionViewEntry struct {
-	Action        string                `json:"action"` // "keep" | "compact"
-	FromUnitID    string                `json:"fromUnitId"`
-	ToUnitID      string                `json:"toUnitId"`
-	SummaryUnitID string                `json:"summaryUnitId,omitempty"`
+	Kind          string                `json:"kind"` // "keep" | "compact"
+	SummaryID     string                `json:"summaryId,omitempty"`
+	StartUnitID   string                `json:"startUnitId"`
+	EndUnitID     string                `json:"endUnitId"`
 	StartMsgIndex uint64                `json:"startMsgIndex"`
 	EndMsgIndex   uint64                `json:"endMsgIndex"`
 	Summary       string                `json:"summary,omitempty"`
 	PreservedRefs []string              `json:"preservedRefs,omitempty"`
 	UnitRanges    []CompactionUnitRange `json:"unitRanges,omitempty"`
+	SummaryRanges []CompactionUnitRange `json:"summaryRanges,omitempty"`
 }
 
 // CompactionViewRecord is the durable `conv:<cid>:compaction` / `conv:<cid>:compaction:<viewId>` record.

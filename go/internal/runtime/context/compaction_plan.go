@@ -1,16 +1,17 @@
 package rtcontext
 
 import (
+	"cmp"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/prompts"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/prompts"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // CompactionSettledStatus is the closed 4-value WatchStream outcome status for compaction_settled.
@@ -227,6 +228,13 @@ type CompactionMaterializeOptions struct {
 	ConversationID string
 	BranchID       string
 	ParentView     *records.CompactionViewRecord
+	// RawMessages optionally supplies the underlying raw branch messages so projected
+	// `<compacted_context>` anchors compute exact `<unit_spine>` lines and net token reduction
+	// identically across single- and multi-generation compaction.
+	RawMessages []map[string]any
+	// SpineMaxBytes overrides the `<unit_spine>` byte ceiling (nil defaults to DefaultRecallSpineMaxBytes;
+	// explicit pointer to 0 disables `<unit_spine>`).
+	SpineMaxBytes *int
 	// IsPrefix indicates prefix was truncated below the full snapshot unit list; when true,
 	// any trailing already-compacted entries from ParentView beyond prefix's end are preserved.
 	IsPrefix          bool
@@ -249,36 +257,92 @@ func planValidationErr(code string) error {
 	return errors.NewService(code, 400, "", nil)
 }
 
-func collectSpanUnitRanges(spanUnits []ContextUnit, summaryID string, startMsgIdx, endMsgIdx uint64) ([]records.CompactionUnitRange, []string) {
-	seen := make(map[string]struct{})
-	ranges := make([]records.CompactionUnitRange, 0, len(spanUnits)+1)
-	covered := make([]string, 0, len(spanUnits))
-	addRange := func(id string, s, e uint64) {
-		if id == "" {
+func sortUnitRanges(ranges []records.CompactionUnitRange) {
+	slices.SortFunc(ranges, func(a, b records.CompactionUnitRange) int {
+		if c := cmp.Compare(a.StartMsgIndex, b.StartMsgIndex); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.EndMsgIndex, b.EndMsgIndex); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.UnitID, b.UnitID)
+	})
+}
+
+// collectSpanLeafAndSummaryRanges extracts strictly leaf `u_<N>` ranges (sorted ascending by
+// StartMsgIndex) and optional absorbed ancestor `c_<N>` summary ranges from spanUnits.
+func collectSpanLeafAndSummaryRanges(spanUnits []ContextUnit, currentSummaryID string) (leafRanges []records.CompactionUnitRange, summaryRanges []records.CompactionUnitRange) {
+	seenLeaf := make(map[string]struct{}, len(spanUnits))
+	seenSum := make(map[string]struct{})
+	addLeaf := func(ur records.CompactionUnitRange) {
+		if ur.UnitID == "" {
 			return
 		}
-		if _, dup := seen[id]; dup {
+		if _, dup := seenLeaf[ur.UnitID]; dup {
 			return
 		}
-		seen[id] = struct{}{}
-		ranges = append(ranges, records.CompactionUnitRange{
-			UnitID:        id,
-			StartMsgIndex: s,
-			EndMsgIndex:   e,
-		})
+		seenLeaf[ur.UnitID] = struct{}{}
+		leafRanges = append(leafRanges, ur)
 	}
+	addSum := func(sr records.CompactionUnitRange) {
+		if sr.UnitID == "" || sr.UnitID == currentSummaryID {
+			return
+		}
+		if _, dup := seenSum[sr.UnitID]; dup {
+			return
+		}
+		seenSum[sr.UnitID] = struct{}{}
+		summaryRanges = append(summaryRanges, sr)
+	}
+
 	for _, u := range spanUnits {
-		covered = append(covered, u.UnitID)
-		if len(u.UnitRanges) > 0 {
-			for _, k := range slices.Sorted(maps.Keys(u.UnitRanges)) {
-				r := u.UnitRanges[k]
-				addRange(k, r[0], r[1])
+		if u.Kind == UnitKindCompaction {
+			sid := cmp.Or(u.SummaryID, u.UnitID)
+			addSum(records.CompactionUnitRange{
+				UnitID:        sid,
+				StartMsgIndex: u.StartMsgIndex,
+				EndMsgIndex:   u.EndMsgIndex,
+			})
+			for _, sr := range u.SummaryRanges {
+				addSum(sr)
 			}
+			if len(u.LeafUnitRanges) > 0 {
+				for _, lr := range u.LeafUnitRanges {
+					addLeaf(lr)
+				}
+			} else {
+				for rid, rng := range u.UnitRanges {
+					if _, isLeaf := ParseUnitOrdinal(rid); isLeaf {
+						addLeaf(records.CompactionUnitRange{
+							UnitID:        rid,
+							StartMsgIndex: rng[0],
+							EndMsgIndex:   rng[1],
+						})
+					} else if _, isSum := ParseSummaryOrdinal(rid); isSum {
+						addSum(records.CompactionUnitRange{
+							UnitID:        rid,
+							StartMsgIndex: rng[0],
+							EndMsgIndex:   rng[1],
+						})
+					}
+				}
+			}
+		} else {
+			addLeaf(records.CompactionUnitRange{
+				UnitID:        u.UnitID,
+				StartMsgIndex: u.StartMsgIndex,
+				EndMsgIndex:   u.EndMsgIndex,
+			})
 		}
-		addRange(u.UnitID, u.StartMsgIndex, u.EndMsgIndex)
 	}
-	addRange(summaryID, startMsgIdx, endMsgIdx)
-	return ranges, covered
+
+	sortUnitRanges(leafRanges)
+	if len(summaryRanges) > 0 {
+		sortUnitRanges(summaryRanges)
+	} else {
+		summaryRanges = nil
+	}
+	return leafRanges, summaryRanges
 }
 
 // ValidateAndMaterializeCompactionPlanForPrefix validates planRaw strictly against prefix `[u_1..u_k]`,
@@ -352,6 +416,32 @@ func MaterializeCompactionPlanWithContext(
 	nextUnitOrd := maxUnitOrd + 1
 	nextSumOrd := maxSumOrd + 1
 
+	spineMaxBytes := definitions.DefaultRecallSpineMaxBytes
+	if opts.SpineMaxBytes != nil {
+		spineMaxBytes = max(0, *opts.SpineMaxBytes)
+	}
+
+	// Build raw message lookup map for deterministic `<unit_spine>` anchor projection & afterTokens.
+	rawByIdx := make(map[uint64]map[string]any, len(opts.RawMessages)+len(prefix))
+	for _, u := range prefix {
+		if u.Kind == UnitKindCompaction {
+			continue
+		}
+		for _, im := range u.Messages {
+			if im.Message != nil {
+				rawByIdx[msgIndexOf(im)] = im.Message
+			}
+		}
+	}
+	for _, m := range opts.RawMessages {
+		if m == nil {
+			continue
+		}
+		if idx, ok := util.ParseSafeNonNegInt(m["index"]); ok {
+			rawByIdx[idx] = m
+		}
+	}
+
 	cursor := 0
 	hasCompact := false
 	entries := make([]records.CompactionViewEntry, 0, len(spans))
@@ -414,10 +504,11 @@ func MaterializeCompactionPlanWithContext(
 						EndMsgIndex:   u.EndMsgIndex,
 					}
 				}
+				sortUnitRanges(ranges)
 				entries = append(entries, records.CompactionViewEntry{
-					Action:        "keep",
-					FromUnitID:    run[0].UnitID,
-					ToUnitID:      run[len(run)-1].UnitID,
+					Kind:          "keep",
+					StartUnitID:   run[0].UnitID,
+					EndUnitID:     run[len(run)-1].UnitID,
 					StartMsgIndex: run[0].StartMsgIndex,
 					EndMsgIndex:   run[len(run)-1].EndMsgIndex,
 					UnitRanges:    ranges,
@@ -428,31 +519,24 @@ func MaterializeCompactionPlanWithContext(
 			for _, u := range sliceUnits {
 				if u.Kind == UnitKindCompaction {
 					flushRun()
-					sid := u.SummaryID
-					if sid == "" {
-						sid = u.UnitID
-					}
-					fromID := u.StartUnitID
-					if fromID == "" {
-						fromID = u.UnitID
-					}
-					toID := u.EndUnitID
-					if toID == "" {
-						toID = u.UnitID
-					}
-					ranges, _ := collectSpanUnitRanges([]ContextUnit{u}, sid, u.StartMsgIndex, u.EndMsgIndex)
-					entries = append(entries, records.CompactionViewEntry{
-						Action:        "compact",
-						FromUnitID:    fromID,
-						ToUnitID:      toID,
-						SummaryUnitID: sid,
+					sid := cmp.Or(u.SummaryID, u.UnitID)
+					fromID := cmp.Or(u.StartUnitID, u.UnitID)
+					toID := cmp.Or(u.EndUnitID, u.UnitID)
+					leafRanges, sumRanges := collectSpanLeafAndSummaryRanges([]ContextUnit{u}, sid)
+					keptEntry := records.CompactionViewEntry{
+						Kind:          "compact",
+						SummaryID:     sid,
+						StartUnitID:   fromID,
+						EndUnitID:     toID,
 						StartMsgIndex: u.StartMsgIndex,
 						EndMsgIndex:   u.EndMsgIndex,
 						Summary:       u.Summary,
 						PreservedRefs: slices.Clone(u.PreservedRefs),
-						UnitRanges:    ranges,
-					})
-					projectedMessages = append(projectedMessages, rawMessagesFromIndexed(u.Messages)...)
+						UnitRanges:    leafRanges,
+						SummaryRanges: sumRanges,
+					}
+					entries = append(entries, keptEntry)
+					projectedMessages = append(projectedMessages, BuildCompactedContextAnchorEventIndexed(keptEntry, rawByIdx, spineMaxBytes))
 				} else {
 					run = append(run, u)
 					projectedMessages = append(projectedMessages, rawMessagesFromIndexed(u.Messages)...)
@@ -482,26 +566,27 @@ func MaterializeCompactionPlanWithContext(
 			}
 			summaryID := fmt.Sprintf("c_%d", nextSumOrd)
 			nextSumOrd++
-			ranges, coveredIDs := collectSpanUnitRanges(sliceUnits, summaryID, sMsg, eMsg)
-			entries = append(entries, records.CompactionViewEntry{
-				Action:        "compact",
-				FromUnitID:    sliceUnits[0].UnitID,
-				ToUnitID:      sliceUnits[len(sliceUnits)-1].UnitID,
-				SummaryUnitID: summaryID,
+			leafRanges, sumRanges := collectSpanLeafAndSummaryRanges(sliceUnits, summaryID)
+			startLeafID := sliceUnits[0].UnitID
+			endLeafID := sliceUnits[len(sliceUnits)-1].UnitID
+			if len(leafRanges) > 0 {
+				startLeafID = leafRanges[0].UnitID
+				endLeafID = leafRanges[len(leafRanges)-1].UnitID
+			}
+			compactEntry := records.CompactionViewEntry{
+				Kind:          "compact",
+				SummaryID:     summaryID,
+				StartUnitID:   startLeafID,
+				EndUnitID:     endLeafID,
 				StartMsgIndex: sMsg,
 				EndMsgIndex:   eMsg,
 				Summary:       summary,
 				PreservedRefs: preserved,
-				UnitRanges:    ranges,
-			})
-			anchor := BuildCompactedContextAnchorEvent(
-				summaryID,
-				sliceUnits[0].UnitID,
-				sliceUnits[len(sliceUnits)-1].UnitID,
-				summary,
-				preserved,
-				coveredIDs,
-			)
+				UnitRanges:    leafRanges,
+				SummaryRanges: sumRanges,
+			}
+			entries = append(entries, compactEntry)
+			anchor := BuildCompactedContextAnchorEventIndexed(compactEntry, rawByIdx, spineMaxBytes)
 			anchorMessages = append(anchorMessages, anchor)
 			projectedMessages = append(projectedMessages, anchor)
 		}

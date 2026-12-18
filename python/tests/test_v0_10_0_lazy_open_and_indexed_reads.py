@@ -120,8 +120,8 @@ def _compact_utf8_len(obj: Any) -> int:
 
 
 def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equivalence(tmp_path: Path):
-    assert __version__ == "1.5.0"
-    assert SESSION_SCHEMA_VERSION == 7
+    assert __version__ == "2.0.0"
+    assert SESSION_SCHEMA_VERSION == 8
 
     async def run() -> None:
         data_dir = tmp_path / "vol100"
@@ -199,10 +199,10 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
             # Verify v7 unified manifest schema (NO dead v1 channel!)
-            assert manifest["indexVersion"] == 9
-            assert manifest["verification"]["family"] == "journal-v7-meta"
+            assert manifest["indexVersion"] == 10
+            assert manifest["verification"]["family"] == "journal-v8-meta"
             assert manifest["session"]["sessionId"] == "S100"
-            assert manifest["session"]["schemaVersion"] == 7
+            assert manifest["session"]["schemaVersion"] == 8
             assert "channel" not in manifest
             assert manifest["summary"]["foregroundConversationId"] == "main"
             assert manifest["summary"]["conversationMessageCounts"]["main"] >= 204
@@ -375,7 +375,7 @@ def test_v0_10_0_warm_lazy_open_100_turns_response_ref_o1_pread_and_cold_equival
             assert rec_s.view() == snap_view
             await rec_s.close()
             rebuilt = json.loads((idx_dir / "manifest.json").read_text(encoding="utf-8"))
-            assert rebuilt["indexVersion"] == 9
+            assert rebuilt["indexVersion"] == 10
 
             # ------------------------------------------------------------------
             # Mid-file tamper (same file length!) -> on-demand pread raises 503 corrupt-session!
@@ -1221,7 +1221,7 @@ def test_v0_10_0_list_session_summaries_fault_tolerant_both_layouts(tmp_path: Pa
                     {
                         "id": "session:meta",
                         "value": {
-                            "schemaVersion": 7,
+                            "schemaVersion": 8,
                             "sessionId": "WRONG_ID",
                             "rootProfileId": "main",
                             "foregroundConversationId": "main",
@@ -1412,7 +1412,7 @@ def test_v0_10_0_inspect_session_lock_free_live_writer_torn_tail_generation_rota
             }
             assert set(iview.keys()) == expected_keys
             assert "implementation" not in iview
-            assert iview["sessionId"] == "S_LIVE" and iview["schemaVersion"] == 7
+            assert iview["sessionId"] == "S_LIVE" and iview["schemaVersion"] == 8
             assert iview["metadata"] == {"gen": 1}
             assert insp.conversations() == iview["conversations"]
 
@@ -1477,7 +1477,7 @@ def test_v0_10_0_inspect_session_lock_free_live_writer_torn_tail_generation_rota
             with pytest.raises(ServiceError) as exc_v5:
                 await srv_reader.inspect_session("S_OLD_V5")
             assert exc_v5.value.code == "session-schema-unsupported" and exc_v5.value.status == 409
-            assert exc_v5.value.details == {"found": 5, "supported": 7}
+            assert exc_v5.value.details == {"found": 5, "supported": 8}
 
             # Corrupt committed prefix -> 503 corrupt-session
             bad_p = srv_reader._paths_for("S_BAD")
@@ -1720,7 +1720,7 @@ def test_v0_10_0_r1_p0_3_non_codec_record_with_response_ref_field_warm_cold_pari
         {
             "id": "session:meta",
             "value": {
-                "schemaVersion": 7,
+                "schemaVersion": 8,
                 "sessionId": "S_OP",
                 "rootProfileId": "main",
                 "foregroundConversationId": "main",

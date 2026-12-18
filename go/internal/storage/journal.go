@@ -6,9 +6,9 @@ import (
 	"slices"
 	"sync/atomic"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 type derivedState struct {
@@ -71,7 +71,7 @@ func newEmptyJournal(path string, opts JournalOpenOptions) *Journal {
 }
 
 // OpenJournal opens a writable or read-only Journal at path.
-// Runs zero-side-effect Schema v7 preflight (`409 session-schema-unsupported { found, supported: 7 }`)
+// Runs zero-side-effect Schema v8 preflight (`409 session-schema-unsupported { found, supported: 8 }`)
 // and sessionId verification BEFORE creating directories, repairing tails, or mutating index/.
 func OpenJournal(path string, opts JournalOpenOptions) (*Journal, error) {
 	j := newEmptyJournal(path, opts)

@@ -2,6 +2,32 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.zh-CN.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 2.0.0 — 纯本地三模式确定性历史召回、压缩锚点 `<unit_spine>` 索引、Schema v8 统一与 Go `/v2` 主版本升级（2026-12-19）
+
+本版本为 Solaris Agent **首个 `2.x` 主版本发布**，围绕「架构最简、边界最清晰、零历史包袱」对压缩锚点、`recall_context` 召回引擎、存储记录模型与 Go 模块路径进行彻底重构，将根规格基线与 TypeScript、Python、Rust、Go（含 `go/mcp/v2`）四语言包同步对齐至 **`2.0.0`**（对齐标签 `v2.0.0`、`go/v2.0.0`、`go/mcp/v2.0.0`；升版 9 项共同 Schema 至 **`2.0.0`**：`context-compaction`、`tool-conversations`、`session-configuration`、`timeline-branches`、`async-execution-engine`、`session-service`、`usage-statistics`、`conversation-runtime`、`model-catalog`，其余 3 项 `conversation-delegation`、`human-interaction`、`sideband-and-collaboration` 维持 `1.0.0`）：
+
+- **BREAKING · 彻底移除 `recall_context` 内部 LLM 合成路径（零模型调用纯本地终态原语）**：
+  - 删除 `recall_context` 参数 `question`、`Profile.context.recall.synthesis`（含 Python `recall_synthesis`、Rust `RecallSynthesis`、Go `RecallSynthesis`）、`call.recallRequestRef` 以及 `ModelErrorPurpose` / `UsagePurpose` 中的 `"recall"` 枚举值（四语言封闭集合收敛为 4 值：`turn | sideband | probe | compaction`）；调用方或旧配置传入已移除字段均 fail-closed 报错，不再存在隐式二次模型调用、合成降级或 `recall` 用途归因。
+  - 将 `Profile.context.recall` 收口为两个可选整数字段：`maxPageBytes`（默认 `16_384`，区间 `[2_048, 65_536]`）与 `spineMaxBytes`（默认 `2_048`，区间 `[0, 8_192]`，`0` 表示禁用 `<unit_spine>`），纳入 `canonicalSurfaceDescriptor` 规范哈希，并四语言统一导出 `DEFAULT_RECALL_MAX_PAGE_BYTES`、`MIN_RECALL_MAX_PAGE_BYTES`、`MAX_RECALL_MAX_PAGE_BYTES`、`DEFAULT_RECALL_SPINE_MAX_BYTES`、`MAX_RECALL_SPINE_MAX_BYTES` 公开常量。
+- **BREAKING · `SESSION_SCHEMA_VERSION = 8`、`implementationHash` v8 与统一 `CompactionViewRecord`**：
+  - `SESSION_SCHEMA_VERSION` 递增至 **`8`**（旧 `v7` 及更早会话卷冷开统一以 `409 session-schema-unsupported { found, supported: 8 }` 显式拒绝；侧车可丢弃派生索引递增至 TS `8` / Python, Rust, Go `10`）。
+  - `implementationHash` 规范描述符升至 **`version: 8`**，将遗留的 `"maxActiveChildren"` 键统一正名为 `"maxOpenChildren"`（与 `Profile.delegation.maxOpenChildren` 保持一致；`Profile.context` 继续排除在 `implementationHash` 之外）。
+  - 四语言统一持久化 `CompactionViewEntry` 结构：`kind: "keep" | "compact"`、`startUnitId`、`endUnitId`、`startMsgIndex`、`endMsgIndex` 与严格按 `startMsgIndex` 升序排列的叶子单元数组 `unitRanges: [{ unitId, startMsgIndex, endMsgIndex }]`（仅记录原始 `u_<N>`，彻底消除压缩链反推），`compact` 跨度另包含 `summaryId`、`summary`、`preservedRefs?` 及多代压缩时吸收的 `summaryRanges?: [{ unitId, startMsgIndex, endMsgIndex }]`。
+- **BREAKING · Go Semantic Import Versioning `/v2` 迁移**：
+  - 遵循 Go 官方模块主版本规范，在原 `go/` 与 `go/mcp/` 目录路径内原地升级模块路径为 **`github.com/LordCasser/solaris-agent/go/v2`** 与 **`github.com/LordCasser/solaris-agent/go/mcp/v2`**（发布标签保持 `go/v2.0.0` 与 `go/mcp/v2.0.0`），核心模块继续保持零 MCP 依赖与零 `unsafe`。
+- **ADDED · 压缩锚点 `<compacted_context>` 投影期比例受限 `<unit_spine>` 索引**：
+  - 四语言共享同一纯格式化器，在投影 `<compacted_context>` 时基于 `unitRanges` 为每个已折叠跨度动态生成轻量 `<unit_spine>` 目录，所有动态文本与属性实施全量 XML 转义（`&`/`<`/`>`/`"`），并严格执行比例上限公式 `effectiveSpineBytes = min(spineMaxBytes, floor(max(0, replacedRawBytes - baseAnchorBytes) * 0.30))`（低于 `160` 字节或 `spineMaxBytes == 0` 时自动省略；超预算时按头 40% / 尾 60% 采样并附省略提示行）；`validateAndMaterializeCompactionPlan` 与 `projectEffectiveMessages` 复用同一格式化器确保 `no-net-token-reduction` 净收益核算严格一致；同步更新内嵌提示词 `selective-plan.md` 禁止将 `<unit_spine>` 复制进摘要正文。
+- **ADDED · 三模式确定性 `recall_context` 引擎与 Layer 4a `<recall_context>` 同源指引**：
+  - **平铺 Provider 兼容参数与严格互斥校验**：`{ query, cursor, startUnitId, endUnitId, detail, messageIndex, callId, offset, limit }`（`additionalProperties: false`），冲突参数、未知键或非法范围均返回携带结构化 `details` 的 `400 invalid-arguments`。
+  - **批次感知终态页预算**：结合模型实时剩余输入窗口、单工具输出上限、批次均分帽与 `Profile.context.recall.maxPageBytes` 计算 `effectiveRecallBudget = clamp(windowShare, floorBytes, hardCeiling)`，保证返回 JSON `serializedInnerJsonBytes <= effectiveRecallBudget` 且以终态直出绕过通用工具截断（`continuation: null`，彻底消除套娃 `p1.` 二次分页）。
+  - **纯码点零正则分词 + 64 位纯整数确定性 BM25F + 水位快照游标**：四语言逐字节等价实现零标准库 Unicode 依赖的纯码点标量表、ASCII 折叠、标识符下划线/驼峰/数字切分、CJK 2-gram（`1000`）/1-gram（`350`）分词，执行消息与 `toolCall` 级自回声防卫（保留 `assistant` 正文、跳过 `recall_context`/`read_artifact`），以查表 `LOG2_FRAC_1E4` 64 位整数 BM25F（`user(30) > sig(22) > assistant(18) > tool(10)`，新近加成 `1000..1150`，确定性排序 `(score DESC, endMsgIndex DESC, unitId ASC)`）打分，并签发 5 段 `rc1.<mac22>.<wmTag11>.<watermark_b36>.<rank_b36>` 水位快照游标冻结语料边界（128 位 MAC + 64 位水位消息指纹；并发后台压缩零翻页漂移，`rewind` 越过水位或新分支覆写压缩均报 `400 stale-cursor`）。
+  - **Range 浏览、四级单超大单元熔断梯与统一 UTF-8 字节坐标系 MessageSlice**：Range 模式对 `keep`/活尾部返回轻量 `in_active_context` 桩，支持 `c_<N>` 摘要展开并完整透传 `callId`/`callRef`/`isError`/`event`/`artifactRef`/`toolCalls`，面对单个超大单元执行 `512 B -> 128 B -> 0 B 骨架 -> Rung 4 (unitPartial: true, omittedMessageRange)` 四级平滑降级；MessageSlice 在 Search/Range/MessageSlice 间统一原始 UTF-8 字节坐标系，对带 `call.continuation` 的工具结果于 Search/Range 读取 `envelope.preview`（零读盘）并于 MessageSlice 水合完整原字节，对 `callId` 切片读取权威 `call.rawArguments` 或 `argumentsArtifactRef`（缺失/篡改报 `503 artifact-unavailable`，`argumentsOversized` 返 `{ oversized: true, text: "", done: true }`）。
+  - **Layer 4a `<recall_context>` 同源指引**：存在已压缩历史时在稳定前缀 Layer 4a 自动挂载紧凑 `<recall_context>` 工具使用说明，不改写已有活跃前缀。经独立 `software-architect` 三轮零预设跨语言对抗审查清零全部首轮 `4 P0 / 5 P1 / 4 P2` 与次轮 `3 P1 / 3 P2` 获 **`APPROVED (0 P0 / 0 P1 / 0 P2)`**，归档 [2026-12-19-optimize-recall-context-and-pagination](openspec/changes/archive/2026-12-19-optimize-recall-context-and-pagination/proposal.md)。
+- **从 `1.x` 升级至 `2.0.0` 迁移清单**：
+  1. **数据卷**：`SESSION_SCHEMA_VERSION` 升至 `8`，请使用全新数据目录或在升级前归档旧 `v7` 会话卷；旧卷冷开将返回 `409 session-schema-unsupported`。
+  2. **配置与枚举**：从 `Profile.context.recall` 移除 `synthesis` / `recall_synthesis` / `RecallSynthesis`（按需改配 `maxPageBytes` 与 `spineMaxBytes`）；从自定义 `modelErrorPolicy` 与用量统计代码中移除 `"recall"` 分支。
+  3. **Go 导入路径**：将模块依赖更新为 `github.com/LordCasser/solaris-agent/go/v2@v2.0.0`（及可选 `github.com/LordCasser/solaris-agent/go/mcp/v2@v2.0.0`），并更新源码 `import` 路径追加 `/v2`。
+
 ## 1.5.0 — 已取消活跃流式轮次的受限展示级部分输出持久化回放（2026-12-17）
 
 本版本为 `1.x` 主版本下的完全后向兼容次版本（零破坏性变更，沿用 `SESSION_SCHEMA_VERSION = 7` 与 `implementationHash` v7，既有 `1.0.0`–`1.4.0` 会话数据卷零迁移直接兼容），将根规格基线与 TypeScript、Python、Rust、Go（含 `go/mcp`）四语言包同步对齐正式发布至 **`1.5.0`**（对齐标签 `v1.5.0`、`go/v1.5.0`、`go/mcp/v1.5.0`；兼容升级 2 项共同 Schema：**`async-execution-engine@1.2.0`**、**`session-service@1.4.0`**，其余 10 项共同 Schema 维持不变）：

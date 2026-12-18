@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // SubtreeCloseStatus is the durable barrier state of a `subtree-close:<targetId>` record.

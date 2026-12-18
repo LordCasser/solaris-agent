@@ -65,7 +65,6 @@ export type CallRecord = {
   evidence?: CallEvidence;
   continuation?: CallContinuation;
   producerCallRef?: string;
-  recallRequestRef?: string;
   interactionId?: string;
   receiptContent?: string;
   receiptParts?: readonly StoredMessagePart[];
@@ -153,7 +152,6 @@ export function parseCall(callRef: string, value: unknown): CallRecord {
   if (value.conversationId !== undefined && typeof value.conversationId !== 'string') throw corrupt();
   if (value.continuation !== undefined) parseContinuation(value.continuation);
   if (value.producerCallRef !== undefined) parseProducerCallRef(value.producerCallRef, callRef, value.name, value.status);
-  if (value.recallRequestRef !== undefined) parseRecallRequestRef(value.recallRequestRef, value.name);
   if (value.interactionId !== undefined && (typeof value.interactionId !== 'string' || value.interactionId === '')) throw corrupt();
   if (value.receiptContent !== undefined && typeof value.receiptContent !== 'string') throw corrupt();
   if (value.receiptParts !== undefined && !Array.isArray(value.receiptParts)) throw corrupt();
@@ -243,9 +241,4 @@ function parseDiscovery(value: unknown, name: string, status: string): void {
     if (typeof item.name !== 'string' || item.name.length === 0 || /\s/.test(item.name)) throw corrupt();
     if (typeof item.fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(item.fingerprint)) throw corrupt();
   }
-}
-
-function parseRecallRequestRef(value: unknown, name: string): void {
-  if (typeof value !== 'string' || value.length === 0 || /\s/.test(value)) throw corrupt();
-  if (name !== 'recall_context') throw corrupt();
 }

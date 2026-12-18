@@ -17,7 +17,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
 )
 
 // MaxSafeInt is the cross-language IEEE-754 safe integer ceiling (2^53 - 1).

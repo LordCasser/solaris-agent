@@ -5,8 +5,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ModelCapabilitySummary is the secret-free, transport-free capability summary for one registered

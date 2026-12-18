@@ -1435,7 +1435,6 @@ test('v1.4.0 T7: modelErrorPolicy operates uniformly across all 5 purposes with 
     instructions: 'Hi.',
     models: { default: 'router/chat', allowed: ['router/chat', 'router/claude'] },
     tools: ['echo'],
-    context: { recall: { synthesis: true } },
     limits: { modelRetry: { maxAttempts: 3, initialDelayMs: 0, maxDelayMs: 0 } },
   });
 
@@ -1475,9 +1474,9 @@ test('v1.4.0 T7: modelErrorPolicy operates uniformly across all 5 purposes with 
   assert.equal(counts.sideband, 2);
   assert.equal(counts.probe, 2);
   assert.equal(counts.compaction, 2);
-  assert.equal(counts.recall, 2);
+  assert.equal(counts.recall, 0, 'v2.0.0 recall_context MUST make zero model calls');
 
-  for (const purpose of ['turn', 'sideband', 'probe', 'compaction', 'recall'] as const) {
+  for (const purpose of ['turn', 'sideband', 'probe', 'compaction'] as const) {
     const ctx = seenByPurpose.get(purpose);
     assert.ok(ctx !== undefined, `missing policy invocation for purpose=${purpose}`);
     assert.equal(ctx.sessionId, 'sess-5p');
@@ -1710,7 +1709,6 @@ test('v1.4.0 T8: fail-closed callback isolation (callback-threw, async-callback,
         models: { default: 'prov/fast' },
         tools: ['echo'],
         context: {
-          recall: { synthesis: true },
           compaction: { backgroundTriggerRatio: 0.95, blockingLimitRatio: 0.99 },
         },
         limits: { modelRetry: { maxAttempts: 3, initialDelayMs: 0, maxDelayMs: 0 } },
@@ -1720,7 +1718,7 @@ test('v1.4.0 T8: fail-closed callback isolation (callback-threw, async-callback,
       resolveCredential: () => 'sk',
       protocol: proto,
       modelErrorPolicy: ctx => {
-        if (ctx.purpose === 'recall' || ctx.purpose === 'compaction') {
+        if (ctx.purpose === 'compaction') {
           throw new Error('broken sub-call policy');
         }
         return { action: 'default' };
@@ -1739,21 +1737,17 @@ test('v1.4.0 T8: fail-closed callback isolation (callback-threw, async-callback,
     const cmp = await main.compact();
     assert.equal(cmp.compacted, true);
 
-    // Recall synthesis hits broken policy -> degrades cleanly to `unavailable` and main turn completes!
+    // v2.0.0: recall_context is pure local and succeeds with zero LLM calls (never invoking modelErrorPolicy).
     await main.submit('recall GAMMA');
     await main.whenIdle();
     const tRecall = main.turns()[1];
     assert.equal(tRecall?.status, 'completed');
     if (tRecall?.status === 'completed') assert.equal(tRecall.output, 'turn-survived-recall-policy-fault');
     const recallFact = sess.toolFacts({ conversationId: 'main', includeValues: true }).find(f => f.name === 'recall_context');
-    assert.equal((recallFact?.value as { synthesis?: string })?.synthesis, 'unavailable');
+    assert.equal((recallFact?.value as { mode?: string })?.mode, 'search');
     const degradeChanges = readJournalChanges(join(dataDir, 'degrade'), 's-degrade');
     const recallReq = degradeChanges.find(c => c.id.startsWith('request:') && c.value.purpose === 'recall');
-    assert.ok(recallReq, 'expected persisted recall request');
-    const recallRef = recallReq.id.slice('request:'.length);
-    const recallAtt1 = degradeChanges.find(c => c.id === `attempt:${recallRef}:1` && c.value.status === 'failed');
-    assert.ok(recallAtt1, 'expected persisted failed recall attempt:1');
-    assert.equal((recallAtt1.value.error as { code?: string })?.code, 'transport');
+    assert.equal(recallReq, undefined, 'pure local recall_context must not persist any recall LLM request');
 
     // Overflow BlockingCompact hits broken policy -> compaction settles as `failed` and NEVER masks upstream `context-overflow`!
     mode = 'overflow-compaction-degrade';

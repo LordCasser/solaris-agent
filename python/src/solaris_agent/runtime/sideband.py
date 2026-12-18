@@ -20,7 +20,7 @@ import json
 from typing import Any, Callable
 
 from ..definitions.config_options import is_reasoning_effort
-from ..definitions.profile import resolve_model_retry
+from ..definitions.profile import resolve_model_retry, resolve_recall_options
 from ..definitions.provider import (
     model_binding_hash,
     model_supports_image,
@@ -163,6 +163,8 @@ async def run_sideband(
         raise ServiceError("invalid-sideband", 400, {"field": "directivePrompt"})
     if not isinstance(directive_prompt, str) and not callable(directive_prompt):
         raise ServiceError("invalid-sideband", 400, {"field": "directivePrompt"})
+    if purpose not in ("sideband", "probe", "compaction"):
+        raise ServiceError("invalid-sideband", 400, {"field": "purpose", "value": purpose})
     if tools_mode not in ("inherit", "disabled"):
         raise ServiceError("invalid-sideband", 400, {"field": "toolsMode", "value": tools_mode})
 
@@ -334,16 +336,6 @@ async def run_sideband(
 
         chosen_binding_hash = model_binding_hash(chosen_model, provider, entry)
 
-        budget = resolve_context_budget(profile, entry, resolved_max_out)
-        comp_view = load_compaction_view(host._journal.records, conversation_id)
-        raw_msgs = load_active_window_messages(host._journal.records, conversation_id, comp_view)
-        closed_end = closed_boundary_index(
-            host._journal.records, conversation_id, raw_msgs, compaction_view=comp_view
-        )
-        closed_msgs = [m for m in raw_msgs if m["index"] < closed_end]
-        staged = list(conv.get("stagedEvents") or [])
-        cur_branch = (host._journal.records.get("current") or {}).get("branchId")
-
         drv = getattr(host, "drivers", {}).get(conversation_id)
         pinned_core = (
             drv._pinned_core
@@ -356,6 +348,25 @@ async def run_sideband(
             else host._surface
         )
         eff_profile = eff_surface.profiles.get(conv["profileKey"]) or profile
+        _, spine_max_bytes = resolve_recall_options(getattr(eff_profile, "context", None))
+
+        budget = resolve_context_budget(profile, entry, resolved_max_out)
+        comp_view = load_compaction_view(host._journal.records, conversation_id)
+        raw_msgs = load_active_window_messages(
+            host._journal.records,
+            conversation_id,
+            comp_view,
+            include_compacted=(
+                purpose == "compaction" or (_has_compact_span(comp_view) and spine_max_bytes > 0)
+            ),
+        )
+        closed_end = closed_boundary_index(
+            host._journal.records, conversation_id, raw_msgs, compaction_view=comp_view
+        )
+        closed_msgs = [m for m in raw_msgs if m["index"] < closed_end]
+        staged = list(conv.get("stagedEvents") or [])
+        cur_branch = (host._journal.records.get("current") or {}).get("branchId")
+
         loaded_skills = load_active_skills(
             active_binding.get("loadedSkills") or [],
             profile=eff_profile,
@@ -402,6 +413,7 @@ async def run_sideband(
                 has_submit_output=assembled["flags"]["has_submit_output"],
                 has_ask_user=assembled["flags"]["has_ask_user"],
                 has_task_board=assembled["flags"]["has_task_board"],
+                has_recall_context=assembled["flags"]["has_recall_context"],
                 deferred_catalog_text=assembled["deferred_catalog_text"],
                 scheduling_limit=assembled["flags"]["scheduling_limit"],
             )
@@ -434,6 +446,7 @@ async def run_sideband(
                 artifacts_dir=host.artifacts_dir,
                 target_model_key=chosen_model,
                 target_model_binding_hash=chosen_binding_hash,
+                spine_max_bytes=spine_max_bytes,
             )
             if tools_mode == "disabled":
                 wm = fold_tool_history_to_text(wm)

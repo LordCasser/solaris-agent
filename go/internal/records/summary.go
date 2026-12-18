@@ -3,7 +3,7 @@ package records
 import (
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 const (
@@ -85,7 +85,6 @@ type CallRecord struct {
 	Evidence             *CallEvidence       `json:"evidence,omitempty"`
 	Continuation         *CallContinuation   `json:"continuation,omitempty"`
 	ProducerCallRef      string              `json:"producerCallRef,omitempty"`
-	RecallRequestRef     string              `json:"recallRequestRef,omitempty"`
 	InteractionID        string              `json:"interactionId,omitempty"`
 	ReceiptContent       string              `json:"receiptContent,omitempty"`
 	ReceiptParts         []StoredMessagePart `json:"receiptParts,omitempty"`
@@ -183,8 +182,12 @@ type CallMeta struct {
 	AdmittedToolNames      []string `json:"admittedToolNames,omitempty"`
 	P1                     string   `json:"p1,omitempty"`
 	ContinuationDigest     string   `json:"continuationDigest,omitempty"`
+	ContinuationBytes      uint64   `json:"continuationBytes,omitzero"`
 	EvidenceArtifactRef    string   `json:"evidenceArtifactRef,omitempty"`
 	ArgsArtifactRef        string   `json:"argsArtifactRef,omitempty"`
+	ArgumentsBytes         uint64   `json:"argumentsBytes,omitzero"`
+	HasArgumentsBytes      bool     `json:"hasArgumentsBytes,omitzero"`
+	ArgumentsOversized     bool     `json:"argumentsOversized,omitzero"`
 	PreparedArtifactRef    string   `json:"preparedArtifactRef,omitempty"`
 	ReceiptImageRefs       []string `json:"receiptImageRefs,omitempty"`
 	IsOwnArtifact          bool     `json:"isOwnArtifact,omitzero"`

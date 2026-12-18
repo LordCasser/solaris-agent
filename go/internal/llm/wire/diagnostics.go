@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
 )
 
 // TransportDiagnostic is one bounded, prose-free transport failure diagnostic record.

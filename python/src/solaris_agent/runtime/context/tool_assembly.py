@@ -43,16 +43,61 @@ def build_recall_context_tool() -> ToolDefinition:
     return ToolDefinition(
         name="recall_context",
         description=(
-            "Recover verbatim or synthesized details from previously compacted context units "
-            "identified by startUnitId and endUnitId."
+            "Pure local deterministic recall over compacted conversation history (zero LLM calls). "
+            "Use exactly one mode: "
+            "(1) Search compacted units by keywords/identifiers or '*': { query, cursor?, limit? }; "
+            "(2) Inspect closed units in order: { startUnitId, endUnitId?, detail?, limit? }; "
+            "(3) Read any message or assistant tool-call arguments by UTF-8 byte slice: { messageIndex, callId?, offset?, limit? }."
         ),
         parameters={
             "type": "object",
-            "required": ["startUnitId", "endUnitId"],
+            "additionalProperties": False,
             "properties": {
-                "startUnitId": {"type": "string", "minLength": 1},
-                "endUnitId": {"type": "string", "minLength": 1},
-                "question": {"type": "string"},
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Search compacted units by keywords, identifiers, or '*' to list. Mutually exclusive with startUnitId and messageIndex.",
+                },
+                "cursor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Watermark pagination cursor returned by a previous search call (valid with query only).",
+                },
+                "startUnitId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "First unit ID (u_<N> or c_<N>) to inspect in order. Mutually exclusive with query and messageIndex.",
+                },
+                "endUnitId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional inclusive end unit ID (u_<N> or c_<N>, defaults to startUnitId; valid with startUnitId only).",
+                },
+                "detail": {
+                    "type": "string",
+                    "enum": ["compact", "full"],
+                    "description": "Detail level for range inspection: 'compact' (default, folds large payloads with resumeOffset) or 'full' (valid with startUnitId only).",
+                },
+                "messageIndex": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "0-based physical message index for lossless UTF-8 byte slicing. Mutually exclusive with query and startUnitId.",
+                },
+                "callId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional tool callId on an assistant message to slice its authoritative rawArguments (valid with messageIndex only).",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "0-based UTF-8 byte offset for messageIndex slicing (default 0; valid with messageIndex only).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Page limit: hits for query (default 8, max 20), units for startUnitId (default 8, max 20), or max bytes for messageIndex.",
+                },
             },
         },
         execute=lambda _a, _c: None,
@@ -535,6 +580,7 @@ def assemble_conversation_tools(
             "has_ask_user": has_ask_user,
             "has_background_task": has_bg_tool,
             "has_task_board": has_task_board,
+            "has_recall_context": has_compaction_view,
             "has_search_tools": has_search_tools,
             "has_load_skill": has_load_skill,
             "has_search_skills": has_search_skills,

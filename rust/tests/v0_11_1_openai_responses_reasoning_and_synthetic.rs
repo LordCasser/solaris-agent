@@ -125,7 +125,7 @@ fn make_minimal_png_base64() -> String {
 
 #[tokio::test]
 async fn deepseek_reasoning_text_multi_step_tool_loop_watch_non_dup_and_cold_reopen() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 7);
+    assert_eq!(SESSION_SCHEMA_VERSION, 8);
 
     // Step 1: DeepSeek-style `reasoning_text` deltas + `.done` + `output_item.done` + `response.completed`
     // (NO `encrypted_content`, HAS `id: "rs_ds_1"` which MUST NOT be replayed without encrypted_content!).
@@ -950,7 +950,6 @@ async fn multimodal_tool_scheduling_results_and_compacted_context_anchor_wire_pr
             tools_mode: None,
             ..Default::default()
         }),
-        recall_synthesis: Some(false),
         ..Default::default()
     });
 

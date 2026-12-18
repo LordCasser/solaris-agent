@@ -10,9 +10,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 var nextToolExecToken atomic.Uint64
@@ -1296,15 +1296,17 @@ func CanonicalProfileDescriptor(profile *definitions.ProfileDefinition) map[stri
 		}
 	}
 	var headroom any
-	var recallSynth any
 	if profile.Context != nil {
 		headroom = ptrOrNilU64(profile.Context.HeadroomTokens)
-		recallSynth = ptrOrNilBool(profile.Context.RecallSynthesis)
+	}
+	recallDesc := map[string]any{
+		"maxPageBytes":  profile.Context.EffectiveRecallMaxPageBytes(),
+		"spineMaxBytes": profile.Context.EffectiveRecallSpineMaxBytes(),
 	}
 	contextDesc := map[string]any{
 		"headroomTokens":         headroom,
 		"compaction":             compDesc,
-		"recallSynthesis":        recallSynth,
+		"recall":                 recallDesc,
 		"toolOutputContextRatio": profile.Context.EffectiveToolOutputContextRatio(),
 		"maxToolOutputBytes":     profile.Context.EffectiveMaxToolOutputBytes(),
 	}
@@ -1992,9 +1994,14 @@ func CloneProfile(p *definitions.ProfileDefinition) *definitions.ProfileDefiniti
 	if p.Context != nil {
 		c := &definitions.ContextOptions{
 			HeadroomTokens:         cloneUint64Ptr(p.Context.HeadroomTokens),
-			RecallSynthesis:        cloneBoolPtr(p.Context.RecallSynthesis),
 			ToolOutputContextRatio: cloneFloat64Ptr(p.Context.ToolOutputContextRatio),
 			MaxToolOutputBytes:     cloneIntPtr(p.Context.MaxToolOutputBytes),
+		}
+		if p.Context.Recall != nil {
+			c.Recall = &definitions.RecallConfig{
+				MaxPageBytes:  cloneIntPtr(p.Context.Recall.MaxPageBytes),
+				SpineMaxBytes: cloneIntPtr(p.Context.Recall.SpineMaxBytes),
+			}
 		}
 		if p.Context.Compaction != nil {
 			co := *p.Context.Compaction

@@ -79,6 +79,8 @@ from solaris_agent import (
     DEFAULT_BINDING_FALLBACK,
     DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
     DEFAULT_MODEL_ERROR_POLICY,
+    DEFAULT_RECALL_MAX_PAGE_BYTES,
+    DEFAULT_RECALL_SPINE_MAX_BYTES,
     DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     DEFAULT_WATCH_QUEUE_BYTES,
     DEFAULT_WATCH_QUEUE_ITEMS,
@@ -90,13 +92,17 @@ from solaris_agent import (
     MAX_PARTIAL_OUTPUT_BLOCKS,
     MAX_PARTIAL_OUTPUT_REASONING_BYTES,
     MAX_PARTIAL_OUTPUT_TEXT_BYTES,
+    MAX_RECALL_MAX_PAGE_BYTES,
+    MAX_RECALL_SPINE_MAX_BYTES,
     MAX_TOOL_OUTPUT_BYTES,
     MAX_TOOL_OUTPUT_CONTEXT_RATIO,
     MIN_BATCH_PER_CALL_OUTPUT_BYTES,
     MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES,
+    MIN_RECALL_MAX_PAGE_BYTES,
     MIN_TOOL_OUTPUT_BYTES,
     MIN_WATCH_QUEUE_BYTES,
     MIN_WATCH_QUEUE_ITEMS,
+    MODEL_ERROR_PURPOSES,
     McpToolSource,
     ModelError,
     ModelErrorContext,
@@ -316,7 +322,13 @@ async def main():
         # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity, context-aware output limits, conversation_terminate, conversation_configure,
         # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0, Pre-1.0 API Freeze
-        assert __version__ == "1.5.0"
+        assert __version__ == "2.0.0"
+        assert DEFAULT_RECALL_MAX_PAGE_BYTES == 16_384
+        assert MIN_RECALL_MAX_PAGE_BYTES == 2_048
+        assert MAX_RECALL_MAX_PAGE_BYTES == 65_536
+        assert DEFAULT_RECALL_SPINE_MAX_BYTES == 2_048
+        assert MAX_RECALL_SPINE_MAX_BYTES == 8_192
+        assert MODEL_ERROR_PURPOSES == ("turn", "sideband", "probe", "compaction")
         assert MAX_PARTIAL_OUTPUT_TEXT_BYTES == 65_536
         assert MAX_PARTIAL_OUTPUT_REASONING_BYTES == 32_768
         assert MAX_PARTIAL_OUTPUT_BLOCKS == 64
@@ -326,7 +338,7 @@ async def main():
         assert "conversation_configure" in RESERVED_TOOL_NAMES
         assert "conversation_delegate" in RESERVED_TOOL_NAMES
         assert "route_handoff" in RESERVED_TOOL_NAMES
-        assert SESSION_SCHEMA_VERSION == 7
+        assert SESSION_SCHEMA_VERSION == 8
         assert intersect_group_patterns(["mcp:*"], ["mcp:gh*", "other:*"]) == ["mcp:gh*"]
 
         parsed_md = parse_skill_markdown("---\nname: wheel-sk\ndescription: Wheel test skill\n---\nWheel skill body\n")
@@ -1160,6 +1172,89 @@ async def main():
         finally:
             await srv_v14.close()
 
+        # v2.0.0 out-of-tree check: Profile.context.recall, Schema v8 unified CompactionView,
+        # <compacted_context> + <unit_spine>, Layer 4a <recall_context>, and 3-mode pure local recall_context!
+        v20_reqs = []
+
+        class _V20Proto:
+            async def stream(self, req):
+                v20_reqs.append(req["payload"])
+                msgs = req["payload"]["messages"]
+                last = str(msgs[-1].get("content") or "")
+                if "<selective_compaction_instructions>" in last:
+                    out = {
+                        "text": json.dumps({
+                            "spans": [
+                                {"action": "compact", "startUnitId": "u_1", "endUnitId": "u_2", "summary": "Archived V20 fact", "preservedRefs": ["V20-REF"]},
+                                {"action": "keep", "startUnitId": "u_3", "endUnitId": "u_4", "summary": None, "preservedRefs": None},
+                            ]
+                        }),
+                        "stop": "stop",
+                    }
+                elif last == "RECALL_V20":
+                    out = {
+                        "text": "",
+                        "stop": "tools",
+                        "toolCalls": [
+                            {"id": "v2s", "name": "recall_context", "arguments": json.dumps({"query": "WHEEL_V20_NEEDLE"})},
+                            {"id": "v2r", "name": "recall_context", "arguments": json.dumps({"startUnitId": "u_1"})},
+                            {"id": "v2m", "name": "recall_context", "arguments": json.dumps({"messageIndex": 0, "offset": 0, "limit": 32})},
+                        ],
+                    }
+                elif msgs[-1].get("role") == "tool":
+                    out = {"text": "v20-recall-ok", "stop": "stop"}
+                else:
+                    out = {"text": "V20_REPLY_" + ("Q" * 1_500), "stop": "stop"}
+                yield {
+                    "type": "result",
+                    "text": out.get("text", ""),
+                    "blocks": [{"type": "text", "text": out["text"]}] if out.get("text") else [],
+                    "stop": out.get("stop", "stop"),
+                    **({"toolCalls": out["toolCalls"]} if out.get("toolCalls") else {}),
+                    "usage": {"input": 10, "output": 5},
+                    "finalFields": ["input", "output"],
+                }
+
+        p_v20 = define_profile(
+            id="p20",
+            instructions="v2.0.0 recall consumer",
+            models={"default": "prov/fast"},
+            context={"compaction": {}, "recall": {"maxPageBytes": 4_096, "spineMaxBytes": 2_048}},
+        )
+        srv_v20 = create_agent_server(
+            data_dir=Path(td) / "v200_recall",
+            profiles=[p_v20],
+            providers=[PROV],
+            protocol=_V20Proto(),
+        )
+        try:
+            s20 = await srv_v20.create_session(session_id="S_V20", profile_id="p20")
+            try:
+                await s20.submit("WHEEL_V20_NEEDLE " + ("W" * 4_000))
+                await s20.when_idle(timeout_s=5.0)
+                await s20.submit("keep recent")
+                await s20.when_idle(timeout_s=5.0)
+                cv20 = await s20.compact("main")
+                assert cv20 is not None and isinstance(cv20["entries"][0]["unitRanges"], list)
+                pre_n = len(v20_reqs)
+                await s20.submit("RECALL_V20")
+                await s20.when_idle(timeout_s=5.0)
+                assert s20.turns("main")[-1]["output"] == "v20-recall-ok"
+                assert len(v20_reqs) - pre_n == 2  # zero recall synthesis calls!
+                assert "<recall_context>" in v20_reqs[pre_n]["messages"][0]["content"]
+                anchor_v20 = next(
+                    m for m in v20_reqs[pre_n]["messages"]
+                    if m.get("role") == "event" and m.get("event") == "compacted_context_anchor"
+                )
+                assert '<compacted_context unit="c_1"' in anchor_v20["content"]
+                assert '<unit_spine count="2">' in anchor_v20["content"]
+                rc20_msgs = [m for m in s20.messages("main") if m.get("role") == "tool" and m.get("name") == "recall_context"]
+                assert [json.loads(m["content"])["mode"] for m in rc20_msgs] == ["search", "range", "message_slice"]
+            finally:
+                await s20.close()
+        finally:
+            await srv_v20.close()
+
 asyncio.run(main())
 print("CONSUMER_OK")
 '''
@@ -1286,6 +1381,7 @@ def _inspect_wheel(wheel: Path) -> dict[str, object]:
             "solaris_agent/runtime/collaboration/configure.py",
             "solaris_agent/runtime/collaboration/delegate.py",
             "solaris_agent/runtime/collaboration/settlement.py",
+            "solaris_agent/runtime/context/recall.py",
             "solaris_agent/runtime/model_error_policy.py",
             "solaris_agent/runtime/tools/mcp_client.py",
             "solaris_agent/runtime/tools/mcp_tool.py",

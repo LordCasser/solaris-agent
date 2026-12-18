@@ -1,7 +1,7 @@
-//! 日志派生索引（v9 统一格式）：不可变生成文件 `g/<sha256>.idx` 加轻量 `manifest.json`。
+//! 日志派生索引（v10 统一格式）：不可变生成文件 `g/<sha256>.idx` 加轻量 `manifest.json`。
 //!
 //! JSONL 与 `artifacts/` 仍是唯一权威事实源。`index/` 为 100% 可丢弃重算衍生副产物：
-//! - `manifest.json` 含 `session`（`sessionId`、`schemaVersion: 7`、`initializationCommitDigest`）、
+//! - `manifest.json` 含 `session`（`sessionId`、`schemaVersion: 8`、`initializationCommitDigest`）、
 //!   `frontier`、`index`、`verification` 及 O(1) `summary` 摘要头（含 `conversationMessageCounts`）；
 //! - `g/<sha256>.idx` 每提交行保存有序 `ids: [[id, sha256], ...]` 与四类轻量二级元数据
 //!   （`messages`［含 `event` 移除 `synthetic`］、`attempts`［含 `number`/`finalFields`/`malformed`/可选五维计量与摘要］、`calls`、`requests`［含未校准 `estimatedInputTokens` 与 `modelBindingHash`］及可选 `turns`），
@@ -22,8 +22,8 @@ use crate::errors::{Error, Result};
 use crate::records::conversation::SESSION_SCHEMA_VERSION;
 use crate::records::summary::{RowMeta, is_always_working_set_key};
 
-pub(crate) const INDEX_VERSION: u64 = 9;
-pub(crate) const VALIDATION_FAMILY: &str = "journal-v9";
+pub(crate) const INDEX_VERSION: u64 = 10;
+pub(crate) const VALIDATION_FAMILY: &str = "journal-v10";
 pub(crate) const PUBLISH_PENDING_BYTES: u64 = 1024 * 1024;
 pub(crate) const PUBLISH_PENDING_BATCHES: u64 = 128;
 

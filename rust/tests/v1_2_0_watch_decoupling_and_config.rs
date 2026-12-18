@@ -1326,7 +1326,7 @@ async fn s12_coalesce_item_limit_one_and_dynamic_subscribe_drop_refcount_isolati
 // ============================================================================
 #[tokio::test]
 async fn s13_zero_persistence_implementation_hash_v7_and_update_surface_invariance() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 7);
+    assert_eq!(SESSION_SCHEMA_VERSION, 8);
     let dir = tempfile::tempdir().unwrap();
     let prof = define_profile(ProfileOptions::new("main", "Test", "prov/fast")).unwrap();
 

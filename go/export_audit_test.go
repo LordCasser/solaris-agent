@@ -18,11 +18,11 @@ import (
 	"strings"
 	"testing"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
 )
 
 const (
-	rootPkgPath    = "github.com/LordCasser/solaris-agent/go"
+	rootPkgPath    = "github.com/LordCasser/solaris-agent/go/v2"
 	internalPrefix = rootPkgPath + "/internal/"
 )
 
@@ -218,6 +218,7 @@ func TestExportAuditOpaqueHandlesAndZeroLeaks(t *testing.T) {
 		"WakeMode",
 		"CloseConversation",
 		"Journal",
+		"ModelErrorPurposeRecall",
 	}
 	for _, sym := range forbiddenTopLevel {
 		if obj := scope.Lookup(sym); obj != nil {
@@ -391,7 +392,7 @@ func TestExportAuditOpaqueHandlesAndZeroLeaks(t *testing.T) {
 				if !f.Exported() {
 					continue
 				}
-				if f.Name() == "MaxActiveChildren" || f.Name() == "CloseConversation" {
+				if f.Name() == "MaxActiveChildren" || f.Name() == "CloseConversation" || f.Name() == "RecallSynthesis" || f.Name() == "RecallRequestRef" {
 					t.Errorf("forbidden legacy struct field %s.%s reachable in public API", path, f.Name())
 				}
 				walkType(f.Type(), path+"."+f.Name())
@@ -420,8 +421,25 @@ func TestExportAuditOpaqueHandlesAndZeroLeaks(t *testing.T) {
 }
 
 func TestRootPackageConstantsAndFactories(t *testing.T) {
-	if solarisagent.SessionSchemaVersion != 7 {
-		t.Fatalf("SessionSchemaVersion = %d, want 7", solarisagent.SessionSchemaVersion)
+	if solarisagent.SessionSchemaVersion != 8 {
+		t.Fatalf("SessionSchemaVersion = %d, want 8", solarisagent.SessionSchemaVersion)
+	}
+	if solarisagent.DefaultRecallMaxPageBytes != 16_384 ||
+		solarisagent.MinRecallMaxPageBytes != 2_048 ||
+		solarisagent.MaxRecallMaxPageBytes != 65_536 ||
+		solarisagent.DefaultRecallSpineMaxBytes != 2_048 ||
+		solarisagent.MaxRecallSpineMaxBytes != 8_192 {
+		t.Fatalf("unexpected recall constants: defaultPage=%d minPage=%d maxPage=%d defaultSpine=%d maxSpine=%d",
+			solarisagent.DefaultRecallMaxPageBytes,
+			solarisagent.MinRecallMaxPageBytes,
+			solarisagent.MaxRecallMaxPageBytes,
+			solarisagent.DefaultRecallSpineMaxBytes,
+			solarisagent.MaxRecallSpineMaxBytes)
+	}
+	rcPage, rcSpine := solarisagent.DefaultRecallMaxPageBytes, solarisagent.DefaultRecallSpineMaxBytes
+	rcCfg := solarisagent.RecallConfig{MaxPageBytes: &rcPage, SpineMaxBytes: &rcSpine}
+	if rcCfg.MaxPageBytes == nil || *rcCfg.MaxPageBytes != 16_384 || rcCfg.SpineMaxBytes == nil || *rcCfg.SpineMaxBytes != 2_048 {
+		t.Fatalf("unexpected RecallConfig: %+v", rcCfg)
 	}
 	if solarisagent.MaxUpstreamMessageBytes != 4096 {
 		t.Fatalf("MaxUpstreamMessageBytes = %d, want 4096", solarisagent.MaxUpstreamMessageBytes)
@@ -549,7 +567,6 @@ func TestRootPackageConstantsAndFactories(t *testing.T) {
 		solarisagent.ModelErrorPurposeSideband != "sideband" ||
 		solarisagent.ModelErrorPurposeProbe != "probe" ||
 		solarisagent.ModelErrorPurposeCompaction != "compaction" ||
-		solarisagent.ModelErrorPurposeRecall != "recall" ||
 		solarisagent.ModelProtocolChatCompletions != "chat-completions" ||
 		solarisagent.ModelProtocolOpenAIResponses != "openai-responses" ||
 		solarisagent.ModelProtocolAnthropicMessages != "anthropic-messages" {

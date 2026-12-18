@@ -120,7 +120,6 @@ export type CallTerminalUpdate = {
   readonly error?: CallRecord['error'];
   readonly discovery?: CallRecord['discovery'];
   readonly producerCallRef?: string;
-  readonly recallRequestRef?: string;
   readonly interactionId?: string;
   readonly dispatchStarted?: boolean;
   readonly effectUncertain?: boolean;
@@ -132,7 +131,6 @@ export type BuiltinToolOutcome = {
   readonly continuation?: CallRecord['continuation'];
   readonly discovery?: CallRecord['discovery'];
   readonly producerCallRef?: string;
-  readonly recallRequestRef?: string;
 };
 
 export type CommitCallTerminalFn = (entry: BatchEntry, update: CallTerminalUpdate) => Promise<void>;

@@ -40,6 +40,11 @@ pub const DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES: usize = 65_536;
 pub const BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES: usize = 393_216;
 pub const MIN_BATCH_PER_CALL_OUTPUT_BYTES: usize = 1_024;
 pub const ERROR_CONTENT_MAX_BYTES: usize = 8_192;
+pub const DEFAULT_RECALL_MAX_PAGE_BYTES: usize = 16_384;
+pub const MIN_RECALL_MAX_PAGE_BYTES: usize = 2_048;
+pub const MAX_RECALL_MAX_PAGE_BYTES: usize = 65_536;
+pub const DEFAULT_RECALL_SPINE_MAX_BYTES: usize = 2_048;
+pub const MAX_RECALL_SPINE_MAX_BYTES: usize = 8_192;
 
 pub(crate) fn valid_profile_id(id: &str) -> bool {
     let bytes = id.as_bytes();
@@ -810,11 +815,47 @@ impl CompactionOptions {
     }
 }
 
+/// Pure local deterministic recall & `<unit_spine>` configuration (`Profile.context.recall`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecallOptions {
+    /// Maximum serialized JSON page bytes returned by `recall_context`.
+    /// Default: `16_384` (`16 KiB`). Valid range: `2_048..=65_536`.
+    pub max_page_bytes: Option<usize>,
+    /// Maximum byte budget for projection-time `<unit_spine>` inside `<compacted_context>`.
+    /// Default: `2_048` (`2 KiB`). Valid range: `0..=8_192` (`0` disables `<unit_spine>`).
+    pub spine_max_bytes: Option<usize>,
+}
+
+impl RecallOptions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_max_page_bytes(mut self, max_page_bytes: usize) -> Self {
+        self.max_page_bytes = Some(max_page_bytes);
+        self
+    }
+
+    pub fn with_spine_max_bytes(mut self, spine_max_bytes: usize) -> Self {
+        self.spine_max_bytes = Some(spine_max_bytes);
+        self
+    }
+
+    pub fn effective_max_page_bytes(&self) -> usize {
+        self.max_page_bytes.unwrap_or(DEFAULT_RECALL_MAX_PAGE_BYTES)
+    }
+
+    pub fn effective_spine_max_bytes(&self) -> usize {
+        self.spine_max_bytes
+            .unwrap_or(DEFAULT_RECALL_SPINE_MAX_BYTES)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ContextOptions {
     pub headroom_tokens: Option<u64>,
     pub compaction: Option<CompactionOptions>,
-    pub recall_synthesis: Option<bool>,
+    pub recall: Option<RecallOptions>,
     /// Fraction of the active model's `contextTokens` allocated to a single tool output receipt.
     /// Default: `0.10` (`10%`). Valid range: finite `(0.0, 0.50]`.
     pub tool_output_context_ratio: Option<f64>,
@@ -826,6 +867,11 @@ pub struct ContextOptions {
 impl ContextOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_recall(mut self, recall: RecallOptions) -> Self {
+        self.recall = Some(recall);
+        self
     }
 
     pub fn with_tool_output_context_ratio(mut self, ratio: f64) -> Self {
@@ -845,6 +891,18 @@ impl ContextOptions {
 
     pub fn effective_max_tool_output_bytes(&self) -> usize {
         self.max_tool_output_bytes.unwrap_or(MAX_TOOL_OUTPUT_BYTES)
+    }
+
+    pub fn effective_recall_max_page_bytes(&self) -> usize {
+        self.recall
+            .as_ref()
+            .map_or(DEFAULT_RECALL_MAX_PAGE_BYTES, RecallOptions::effective_max_page_bytes)
+    }
+
+    pub fn effective_recall_spine_max_bytes(&self) -> usize {
+        self.recall
+            .as_ref()
+            .map_or(DEFAULT_RECALL_SPINE_MAX_BYTES, RecallOptions::effective_spine_max_bytes)
     }
 }
 
@@ -872,6 +930,18 @@ pub(crate) fn validate_context_options(
         && !(MIN_CONFIGURED_MAX_TOOL_OUTPUT_BYTES..=MAX_TOOL_OUTPUT_BYTES).contains(&max_bytes)
     {
         return Err(make_err("context.maxToolOutputBytes"));
+    }
+    if let Some(ref recall) = ctx.recall {
+        if let Some(mp) = recall.max_page_bytes
+            && !(MIN_RECALL_MAX_PAGE_BYTES..=MAX_RECALL_MAX_PAGE_BYTES).contains(&mp)
+        {
+            return Err(make_err("context.recall.maxPageBytes"));
+        }
+        if let Some(sp) = recall.spine_max_bytes
+            && sp > MAX_RECALL_SPINE_MAX_BYTES
+        {
+            return Err(make_err("context.recall.spineMaxBytes"));
+        }
     }
     if let Some(ref comp) = ctx.compaction {
         let bg_r = comp
@@ -1180,6 +1250,18 @@ pub struct ProfileDefinition {
 impl ProfileDefinition {
     pub fn effective_tool_pool(&self) -> ToolPoolConfig {
         self.tool_pool.clone().unwrap_or_default()
+    }
+
+    pub(crate) fn effective_recall_max_page_bytes(&self) -> usize {
+        self.context
+            .as_ref()
+            .map_or(DEFAULT_RECALL_MAX_PAGE_BYTES, ContextOptions::effective_recall_max_page_bytes)
+    }
+
+    pub(crate) fn effective_recall_spine_max_bytes(&self) -> usize {
+        self.context
+            .as_ref()
+            .map_or(DEFAULT_RECALL_SPINE_MAX_BYTES, ContextOptions::effective_recall_spine_max_bytes)
     }
 }
 

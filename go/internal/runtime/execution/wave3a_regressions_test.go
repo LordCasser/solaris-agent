@@ -11,17 +11,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/scheduler"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ==================== 1. [B-P0-1] Evicted Settled Interaction Recovery ====================
@@ -1931,15 +1932,38 @@ func TestWave3A_B_P1_32_RecallContextPureCoordinateReadZeroSampling(t *testing.T
 	ctx := t.Context()
 	stamp := util.NowISO()
 
-	// Seed history messages for pure coordinate verbatim recall.
+	// Seed compacted history messages for pure coordinate verbatim recall.
 	if err := h.core.WithState(ctx, func(st *host.SessionState) error {
 		conv := cloneMap(st.GetConversation("main"))
 		m0 := map[string]any{"index": uint64(0), "role": "user", "content": "secret-alpha-code-42", "createdAt": stamp}
 		m1 := map[string]any{"index": uint64(1), "role": "assistant", "content": "acknowledged-alpha", "createdAt": stamp}
 		conv["messageCount"] = uint64(2)
+		conv["activeCompactionViewId"] = "cv_1"
+		view := records.CompactionViewRecord{
+			ViewID:                 "cv_1",
+			ConversationID:         "main",
+			CoveredThroughMsgIndex: 1,
+			Entries: []records.CompactionViewEntry{
+				{
+					Kind:          "compact",
+					SummaryID:     "c_1",
+					StartUnitID:   "u_1",
+					EndUnitID:     "u_2",
+					StartMsgIndex: 0,
+					EndMsgIndex:   1,
+					Summary:       "compacted alpha",
+					UnitRanges: []records.CompactionUnitRange{
+						{UnitID: "u_1", StartMsgIndex: 0, EndMsgIndex: 0},
+						{UnitID: "u_2", StartMsgIndex: 1, EndMsgIndex: 1},
+					},
+				},
+			},
+			CreatedAt: stamp,
+		}
 		_, err := h.core.CommitWithTimelineLocked(st, []storage.Change{
 			messageChange("main", m0),
 			messageChange("main", m1),
+			{ID: records.CompactionViewKey("main", "cv_1"), Value: view},
 			conversationChange(conv),
 		}, host.CommitOptions{})
 		return err
@@ -1947,15 +1971,19 @@ func TestWave3A_B_P1_32_RecallContextPureCoordinateReadZeroSampling(t *testing.T
 		t.Fatalf("seed recall history: %v", err)
 	}
 
-	content, reqRef, err := ExecuteRecallContext(ctx, h.core, "main", "c1", RecallArgs{
+	content, err := ExecuteRecallContext(ctx, h.core, "main", "c1", RecallArgs{
+		Mode:        rtcontext.RecallModeRange,
 		StartUnitID: "u_1",
 		EndUnitID:   "u_2",
-	}, 4096)
+		Detail:      rtcontext.RecallDetailCompact,
+	}, rtcontext.RecallBudgetInput{
+		EffectiveToolLimit:   4_096,
+		BatchSize:            1,
+		RecallBatchCount:     1,
+		RemainingInputTokens: 32_000,
+	})
 	if err != nil {
 		t.Fatalf("ExecuteRecallContext: %v", err)
-	}
-	if reqRef != "" {
-		t.Fatalf("expected empty recallRequestRef (zero sideband sampling) for pure coordinate read, got %q", reqRef)
 	}
 	if h.proto.RequestCount() != 0 {
 		t.Fatalf("expected ZERO model sampling for pure coordinate read, got %d requests", h.proto.RequestCount())

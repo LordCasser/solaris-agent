@@ -5,17 +5,17 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // BoundaryAction classifies the outcome of Phase 1 BoundaryCommit.
@@ -646,7 +646,7 @@ func detectMidToolLoopRouteHandoffLocked(
 			return false
 		}
 		for _, e := range compView.Entries {
-			if e.Action == "compact" && idx >= e.StartMsgIndex && idx <= e.EndMsgIndex {
+			if e.Kind == "compact" && idx >= e.StartMsgIndex && idx <= e.EndMsgIndex {
 				return true
 			}
 		}
@@ -740,15 +740,9 @@ func (d *ConversationTurnDriver) buildStepPayload(
 		ws := st.Journal.WorkingSet()
 		compView := loadActiveCompactionView(ws, d.cid)
 		var compCoveredSeq uint64
-		hasCompact := false
+		hasCompact := rtcontext.HasCompactEntry(compView)
 		if compView != nil {
 			compCoveredSeq = compView.CoveredThroughSeq
-			for _, e := range compView.Entries {
-				if e.Action == "compact" {
-					hasCompact = true
-					break
-				}
-			}
 		}
 
 		effSurface := d.effectiveSurfaceForLocked(st, pinnedCore)
@@ -773,7 +767,7 @@ func (d *ConversationTurnDriver) buildStepPayload(
 			HasActiveBGTask:   hasBG,
 		})
 
-		rawMsgs, err := st.Journal.LoadConversationActiveWindowMessages(d.cid, compactionViewToMap(compView))
+		rawMsgs, err := st.Journal.LoadConversationMessages(d.cid)
 		if err != nil {
 			return err
 		}

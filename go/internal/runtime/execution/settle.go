@@ -11,20 +11,20 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/taskboard"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/scheduler"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/sideband"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/taskboard"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // completionGateOutcome directs runTurnBody after Phase 8 CompletionGate executes.
@@ -1070,8 +1070,8 @@ func (d *ConversationTurnDriver) failTurn(turnID string, requestID string, cause
 		origMsgCount, _ := u64Field(conv, "messageCount")
 		msgCursor := origMsgCount
 
-		// 1. Cancel all pending HITL interactions, stray pending turn/compaction/recall attempts,
-		//    and running compaction/recall sidebands so IsPointReadyWithOverlayLocked returns true.
+		// 1. Cancel all pending HITL interactions, stray pending turn/compaction attempts,
+		//    and running compaction sidebands so IsPointReadyWithOverlayLocked returns true.
 		var failSettlementChanges []storage.Change
 		interaction.CancelByConversationsLocked(st, map[string]struct{}{d.cid: {}}, "cancelled", &failSettlementChanges)
 		failSettlementChanges = append(failSettlementChanges, collectStopAttemptsForConvLocked(st, d.cid, "failed", stamp)...)
@@ -1423,12 +1423,10 @@ func (d *ConversationTurnDriver) settleConversationForCancelLocked(
 var stopAttemptPurposes = map[string]struct{}{
 	"turn":       {},
 	"compaction": {},
-	"recall":     {},
 }
 
 var stopSidebandPurposes = map[string]struct{}{
 	"compaction": {},
-	"recall":     {},
 }
 
 func collectStopAttemptsForConvLocked(st *host.SessionState, cid, terminalStatus, stamp string) []storage.Change {

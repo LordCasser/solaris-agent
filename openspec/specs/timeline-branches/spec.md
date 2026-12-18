@@ -1,6 +1,6 @@
 # Timeline 分支
 
-共同 Schema：`timeline-branches@1.0.0`。
+共同 Schema：`timeline-branches@2.0.0`。
 
 ## Purpose
 规定统一 Session 内各 Conversation 在同一 session timeline 上从安全边界分叉、冻结原分支、显式接纳后续执行，以及固定历史、上下文投影、幂等和恢复的共同合同。原生数据结构由各语言实现规格规定。
@@ -183,25 +183,20 @@ requestId SHALL 在整个 session 内去重，原输入的查询、重复提交�
 - **THEN** A4 的事实和费用仍可追溯，服务不自动补偿或重发该动作，不把 B 的选中解释成外部状态已经回滚
 
 ### Requirement: 召回范围属于声明调用的冻结请求
+召回 SHALL 严格限定在本次 `ToolCall` 所属会话、当前活动分支祖先路径及目标 `Conversation` 内，绝不跨会话、跨分支或跨对话越权读取：
+- **Search 语料与水位快照**：Search 模式仅索引当前活动 `CompactionView` 中 `kind === "compact"` 条目的叶级原子单元 `u_<N>`（按消息/调用级反回声剔除 `recall_context`/`read_artifact` 记录，排除未折叠的 `keep`/`RawTail`）；签名游标 `nextCursor` 采用 5 段格式 `rc1.<mac22>.<wmTag11>.<watermark_b36>.<rank_b36>`，绑定 `(conversationId, wmTag11, query, watermarkMsgIndex, nextRank)`（128 位 MAC + 64 位水位消息指纹），翻页时固定冻结于 `endMsgIndex <= watermarkMsgIndex`，使前向分支上的并发后台压缩（追加更新的 `c_k`）不会令旧游标失效或引发排名抖动；当水位不再位于当前分支 `compact` 跨度内或 `wmTag11` 与当前分支水位消息不符（含 `rewind` 回退到水位之前或新分支覆写重新压缩）时拒绝旧游标并报 `400 invalid-arguments { field: "cursor", reason: "stale-cursor" }`；
+- **Range 单元坐标与 MessageSlice 物理索引**：Range 模式基于当前活动分支逻辑叶单元与多代 `summaryRanges` 解析 `u_<N>` / `c_<N>` 坐标（缺失或已回退单元报 `404 recall-not-found`）；MessageSlice 模式基于当前分支稳定的物理 0-based `messageIndex`（及可选 `callId`）读取非 `system` 消息原文、`call.continuation` 底层完整产物或 `call.rawArguments`（跨冷重开与前向压缩持久稳定，已回退或跨对话索引报 `404 recall-not-found`）。
 
-召回 SHALL 绑定本次 ToolCall 对应 answer 的 session 实例、分支、目标 conversation、固定 history head/提交上界及该 answer 实际使用的单一已采用压缩。replacement 使用其同批提交的采用关系及源请求冻结的真实历史端点，其他 answer 使用其准备版本。候选含该范围内已被替换的公开 `assistant` 正文、已配对的 `tool` 模型可见回执及持久化原生 `role: 'event'` 记录（`RecallItem.role` / `RecallPage.role` 统一包含 `'user' | 'assistant' | 'tool' | 'event'` 并在 `role === 'event'` 时透传 `event` 字段）。语料按完整工具交换核对闭合性，跳过已经逐字保留的输入、系统指令、私有 reasoning、参数、技能正文与未配对项；原业务回执所引用的附件按附件合同单独读取。查找、评分、邻居选择、命中数量和按 ref 读取均不得利用其它路径材料。
-
-系统给出的精读引用 SHALL 在同一分支同一已采用范围内跨新请求及冷开保持稳定。发生新的滚动采用、分支切换、其他 session 或对话时，旧范围精读引用报 `recall-not-found`，新请求可以重新按问题定位。摘要中的普通 ID 只有在当前范围内可唯一归到可读正文时才能作为别名。不可达、不能唯一定位或无适用正文的合法 ref 均使用同一不可寻址结果。新记录必需关系损坏为 `corrupt-session`。
-
-#### Scenario: fork 与采用提交先后不同
-- **WHEN** A 的压缩覆盖共同祖先而实际采用在分叉以后，B 请求同一段历史；另有 child 使用父对话的 ref
-- **THEN** B 的请求不能借用后来在 A 采用的摘要或 ref，child 不能读取父材料；在分叉截点已经采用的范围可由 B 在其自己的 scope 重新发现
-
-#### Scenario: 两次滚动采用之间冷开
-- **WHEN** 已保存 S1 的调用且后续 S2 覆盖更大范围，进程重开读取旧配对回执，同时新请求试用 S1 精读游标
-- **THEN** 原回执仍可按原冻结边界重建并确定性读取；新请求拒绝旧游标，按问题搜索才返回 S2 的坐标
+#### Scenario: fork 与并发后台压缩下保持游标稳定与分支严格隔离
+- **WHEN** 分支 `A` 在第 1 页搜索拿到 `nextCursor` 后后台异步压缩提交了新的 `c_2`（覆盖更晚消息），随后 `A` 持 `nextCursor` 翻第 2 页；另将 `A` `rewind` 至 `watermarkMsgIndex` 之前形成分支 `B`，并在 `B` 复用旧游标或尝试读取仅存在于 `A` 的 `messageIndex`
+- **THEN** `A` 第 2 页零 `404`、零重复零遗漏地完成冻结水位分页；`B` 拒绝旧游标（`stale-cursor`）且对仅属 `A` 的 `messageIndex` 与单元坐标统一报 `404 recall-not-found`
 
 ### Requirement: 检索、合成、再交付均复核原材料
-在已启用压缩或分支切换的 `Conversation` 中执行上下文召回、辅助合成或产物续读时，运行时 SHALL 严格校验目标原材料确实隶属于当前冻结请求所在的 `Conversation` 分支祖先路径，防止跨分支幻觉混入，且 SHALL NOT 执行宿主业务 IAM 撤权拦截。
+在已启用压缩或分支切换的 `Conversation` 中执行上下文召回或产物续读时，运行时 SHALL 严格校验目标原材料确实隶属于当前请求所在的 `Conversation` 分支祖先路径，防止跨分支混入，且 SHALL NOT 执行宿主业务 IAM 撤权拦截。
 
 #### Scenario: 分支回退后召回不会混入已被抛弃旁路分支的历史消息
-- **WHEN** 分支 `A` 在第 6 步产生消息 `M6`，回退至第 3 步创建分支 `B` 后触发历史召回
-- **THEN** 分支 `B` 的召回检索范围严格限制在公共前缀 `1..3` 及 `B` 自身后续节点，绝不返回旁路 `M6`
+- **WHEN** 分支 `A` 在第 6 步产生消息 `M6`，回退至第 3 步创建分支 `B` 后触发历史召回（Search、Range 或 MessageSlice）
+- **THEN** 分支 `B` 的召回检索与读取范围严格限制在公共前缀 `1..3` 及 `B` 自身后续节点，绝不返回旁路 `M6`
 
 ### Requirement: 同轮打断的分支路径与安全点
 

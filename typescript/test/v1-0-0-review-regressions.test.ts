@@ -446,10 +446,10 @@ test('Review #4: mutating rawMessages(), messages().toolCalls, activeCompactionV
   assert.equal(compacted.compacted, true);
   const compView = main.activeCompactionView()!;
   assert.ok(compView !== null);
-  assert.equal(compView.entries[0]!.action, 'compact');
+  assert.equal(compView.entries[0]!.kind, 'compact');
   (compView.entries[0] as { summary: string }).summary = 'tampered-summary';
   const freshEntry = main.activeCompactionView()!.entries[0]!;
-  assert.equal(freshEntry.action, 'compact');
+  assert.equal(freshEntry.kind, 'compact');
   assert.equal(freshEntry.summary, 'Original compact summary.');
 
   // Cold reopen verifies journal matches live view identically.
@@ -457,7 +457,7 @@ test('Review #4: mutating rawMessages(), messages().toolCalls, activeCompactionV
   const reopened = await server.openSession('s-r4');
   assert.equal(reopened.conversations.get('main')!.rawMessages()[0]!.content, originalFirst);
   const reopenedEntry = reopened.conversations.get('main')!.activeCompactionView()!.entries[0]!;
-  assert.equal(reopenedEntry.action, 'compact');
+  assert.equal(reopenedEntry.kind, 'compact');
   assert.equal(reopenedEntry.summary, 'Original compact summary.');
 });
 

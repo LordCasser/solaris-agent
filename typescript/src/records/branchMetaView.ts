@@ -45,9 +45,13 @@ export type CallMeta = {
   readonly isAdmittedSearchTools?: true;
   readonly admittedToolNames?: readonly string[];
   readonly p1?: string;
+  readonly continuationKind?: 'evidence' | 'projection';
+  readonly continuationBytes?: number;
   readonly continuationDigest?: string;
   readonly evidenceArtifactRef?: string;
   readonly argsArtifactRef?: string;
+  readonly argumentsBytes?: number;
+  readonly argumentsOversized?: true;
   readonly preparedArtifactRef?: string;
   readonly receiptImageRefs?: readonly string[];
   readonly isOwnArtifact?: true;

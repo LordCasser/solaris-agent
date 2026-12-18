@@ -1,11 +1,10 @@
 /** Built-in system tool lane admission and execution (`submit_turn_output`, `ask_user`, collaboration, discovery, recall, task_board, background_task). */
 import {
   DEFAULT_ASK_TIMEOUT_MS,
-  resolveModelRetryPolicy,
+  DEFAULT_RECALL_MAX_PAGE_BYTES,
   resolveToolOutputLimit,
   type ProfileDefinition,
 } from '../../definitions/profile.js';
-import { modelBindingHash } from '../../definitions/provider.js';
 import type { ToolDefinition } from '../../definitions/tool.js';
 import { ModelError } from '../../errors/modelError.js';
 import { ServiceError } from '../../errors/serviceError.js';
@@ -17,13 +16,11 @@ import {
   taskBoardChange,
 } from '../../records/taskBoard.js';
 import { raceWithAbort } from '../../util/async.js';
-import { newRef } from '../../util/ids.js';
 import { isJsonObject, onlyKeys } from '../../util/json.js';
 import { now } from '../../util/time.js';
 import {
   DEFAULT_BINDING_FALLBACK,
   resolveBindingWithFallback,
-  resolveExecutionBindingOrThrow,
 } from '../../surface/bindingFallback.js';
 import { onDemandSkillEntriesFor, resolveProfileAllowedSkillIds } from '../../surface/skills.js';
 import { toolFingerprint } from '../../surface/snapshot.js';
@@ -47,30 +44,16 @@ import {
   searchSkillCatalog,
 } from '../context/discovery.js';
 import {
-  collectCompactedRecallItems,
-  formatRecallEvidence,
+  computeEffectiveRecallBudget,
+  executeRecallContext,
   parseRecallArguments,
-  readCompactedUnitRange,
-  recallPage,
-  searchCompactedRecall,
 } from '../context/recall.js';
-import { AttemptAborted, failedAttempt, pendingAttempt, runAttempt, succeededAttempt } from '../../llm/attempt.js';
-import { computeBudgetWithRaw, effectiveMaxOutputTokens, providerRequest, type FrozenRequest } from '../context/request.js';
 import type { AssembledCapabilities } from '../context/selection.js';
-import { buildRecallSynthesisMessages, validateSynthesisResult } from '../context/synthesis.js';
 import {
   askUserFailTimeoutReceipt,
   askUserTimeoutReceipt,
   parseAskUserArguments,
 } from '../interaction.js';
-import {
-  DEFAULT_MODEL_ERROR_POLICY,
-  evaluateModelErrorPolicy,
-} from '../modelErrorPolicy.js';
-import {
-  buildAttemptRetryEvent,
-  sleepRetryBackoff,
-} from '../modelRetry.js';
 import { runBackgroundWait } from '../scheduler/backgroundControl.js';
 import { parseBackgroundArguments } from '../scheduler/backgroundSpec.js';
 import type { SchedulingTurn } from '../scheduler/schedulingTurn.js';
@@ -82,6 +65,7 @@ import { publicDiagnostics } from '../../llm/transportDiagnostics.js';
 import { collaborationErrorReceiptAndRecord, boundedErrorReceiptAndRecord, errorContent } from '../tools/projection.js';
 import { callChange } from '../tools/records.js';
 import { evaluateTurnOutput } from '../tools/submitTurnOutput.js';
+import { computeDriverContextBudget } from './boundary.js';
 import {
   type BatchEntry,
   type BuiltinToolOutcome,
@@ -99,6 +83,7 @@ export type BuiltinAdmissionEnv = {
   readonly responseRef: string;
   readonly batchProfile: ProfileDefinition;
   readonly batchSize: number;
+  readonly recallBatchCount?: number;
   readonly capabilities: AssembledCapabilities;
   readonly schedulingTurn: SchedulingTurn;
   readonly schedulingEnabled: boolean;
@@ -629,7 +614,7 @@ export function admitSystemBuiltin(
   rawParsed: unknown,
 ): void {
   const {
-    ctx, turnId, requestId, batchSize, capabilities, schedulingTurn, nonAckRefs, allCallPromises, scheduledBatch,
+    ctx, turnId, requestId, batchSize, recallBatchCount, capabilities, schedulingTurn, nonAckRefs, allCallPromises, scheduledBatch,
     commitCallTerminal, makeCancelQueued,
   } = env;
   const isBackgroundWait = role === 'background-task' && isJsonObject(rawParsed) && rawParsed.action === 'wait';
@@ -644,7 +629,18 @@ export function admitSystemBuiltin(
       const releaseWait = isBackgroundWait ? schedulingTurn.beginWait() : undefined;
       const exitSuspend = isBackgroundWait ? ctx.enterSuspendPhase() : undefined;
       try {
-        const outcome = await executeBuiltinTool(ctx, role, entry, rawParsed, capabilities, turnId, requestId, callSignal, batchSize);
+        const outcome = await executeBuiltinTool(
+          ctx,
+          role,
+          entry,
+          rawParsed,
+          capabilities,
+          turnId,
+          requestId,
+          callSignal,
+          batchSize,
+          recallBatchCount,
+        );
         await commitCallTerminal(entry, {
           status: 'succeeded',
           content: outcome.content,
@@ -653,7 +649,6 @@ export function admitSystemBuiltin(
           continuation: outcome.continuation,
           discovery: outcome.discovery,
           producerCallRef: outcome.producerCallRef,
-          recallRequestRef: outcome.recallRequestRef,
           prepared: rawParsed,
           dispatchStarted: true,
         });
@@ -695,6 +690,7 @@ export async function executeBuiltinTool(
   requestId: string,
   signal: AbortSignal,
   batchSize = 1,
+  recallBatchCount = 1,
 ): Promise<BuiltinToolOutcome> {
   const cid = ctx.host.conversationId;
   const surface = ctx.effectiveTurnSurface();
@@ -826,260 +822,39 @@ export async function executeBuiltinTool(
 
   if (role === 'recall') {
     const args = parseRecallArguments(rawParsed);
+    const effectiveToolLimit = resolveEffectiveOutputLimit();
+    const configuredMaxPageBytes = profile.context?.recall?.maxPageBytes ?? DEFAULT_RECALL_MAX_PAGE_BYTES;
+    let remainingInputTokens = 0;
+    try {
+      remainingInputTokens = computeDriverContextBudget(ctx).remainingInputTokens;
+    } catch {
+      remainingInputTokens = 0;
+    }
+    const effectiveRecallBudget = computeEffectiveRecallBudget({
+      configuredMaxPageBytes,
+      effectiveToolLimit,
+      batchSize,
+      recallBatchCount,
+      remainingInputTokens,
+    });
     const activeView = ctx.host.getActiveCompactionView(cid);
     const allViews = ctx.host.getAllCompactionViews(cid);
-    const rawMessages = loadConversationMessages(ctx.host.records, cid);
-
-    if (args.kind === 'read_units') {
-      const res = readCompactedUnitRange({
-        rawMessages,
-        activeView,
-        allViews,
-        startUnitId: args.startUnitId,
-        endUnitId: args.endUnitId,
-        unitIds: args.unitIds,
-      });
-      return { content: res.content, evidence: { value: res.messages } };
-    }
-
-    const items = collectCompactedRecallItems(cid, rawMessages, activeView);
-    if (args.kind === 'read_ref') {
-      const item = items.find(i => i.ref === args.ref);
-      if (item === undefined) throw new ServiceError('recall-not-found', 404);
-      const page = recallPage(item, args.offset, args.limit);
-      return { content: page.content, evidence: { value: page.page } };
-    }
-
-    const scope = `${cid}:${activeView?.viewId ?? 'none'}`;
-    const found = searchCompactedRecall(items, args.query, scope, args.cursor);
-    let synthesisStatus: 'off' | 'skipped' | 'answered' | 'ambiguous' | 'unavailable' =
-      profile.context?.recall?.synthesis === true ? 'skipped' : 'off';
-    let answer: string | null = null;
-    let citations: string[] = [];
-    let recallRequestRef: string | undefined;
-
-    if (profile.context?.recall?.synthesis === true && found.selected.length > 0) {
-      const baseFormatted = formatRecallEvidence(found.selected, found.phrase, undefined, found.next);
-      const conv = ctx.host.getConversation(cid)!;
-      const resolvedSynth = resolveExecutionBindingOrThrow({
-        surface,
-        policy: ctx.host.bindingFallback ?? DEFAULT_BINDING_FALLBACK,
-        sessionId: ctx.host.sessionId,
-        conversationId: cid,
-        profileId: conv.profileKey,
-        currentBinding: conv.activeBinding,
-      });
-      const binding = resolvedSynth.catalogBinding;
-      const maxOut = Math.min(512, effectiveMaxOutputTokens(binding.entry, 512, binding.provider));
-      const synthMessages = buildRecallSynthesisMessages(args.query, found.selected, found.phrase, {
-        model: binding.model,
-        maxOutputTokens: maxOut,
-        contextTokens: binding.entry.contextTokens,
-        protocol: binding.provider.type,
-      });
-      if (synthMessages !== null) {
-        const bindingHash = modelBindingHash(binding.model, binding.provider, binding.entry);
-        const { budget, rawEstimatedInputTokens } = computeBudgetWithRaw({
-          entry: binding.entry,
-          protocol: binding.provider.type,
-          maxOutputTokens: maxOut,
-          headroomOverride: profile.context?.headroomTokens,
-          messages: synthMessages,
-          activeModelKey: binding.model,
-          activeModelBindingHash: bindingHash,
-        });
-        if (budget.remainingInputTokens >= 0) {
-        const reqRef = newRef();
-        const synthReq: FrozenRequest = {
-          requestRef: reqRef,
-          purpose: 'recall',
-          owner: { conversationId: cid, branchId: conv.activeBranchId, turnId, submissionId: requestId },
-          model: binding.model,
-          wireModel: binding.entry.wireModelId ?? binding.entry.id,
-          providerId: binding.provider.id,
-          modelBindingHash: bindingHash,
-          estimatedInputTokens: rawEstimatedInputTokens,
-          maxOutputTokens: maxOut,
-          messages: synthMessages,
-          budget,
-          createdAt: now(),
-        };
-        const retryPolicy = resolveModelRetryPolicy(profile.limits.modelRetry ?? ctx.host.modelRetry);
-        const streamIdleTimeoutMs = profile.limits.streamIdleTimeoutMs;
-        let attemptNumber = 1;
-        while (true) {
-          const pending = pendingAttempt(attemptNumber);
-          let inFlightPending = false;
-          try {
-            await ctx.host.runWithCommitLock(async () => {
-              const liveConv = ctx.host.getConversation(cid);
-              if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
-                throw new ServiceError('conversation-closed', 409, { conversationId: cid });
-              }
-              if (attemptNumber === 1) {
-                ctx.host.commitChanges([
-                  { id: `request:${reqRef}`, value: synthReq },
-                  { id: `attempt:${reqRef}:1`, value: pending },
-                ]);
-              } else {
-                ctx.host.commitChanges([
-                  { id: `attempt:${reqRef}:${attemptNumber}`, value: pending },
-                ]);
-              }
-            });
-            inFlightPending = true;
-            const secret = await ctx.host.resolveSecret(binding.provider);
-            const res = await runAttempt(ctx.host.protocol, binding.provider, synthReq, secret, {
-              signal,
-              streamIdleTimeoutMs,
-              outbound: providerRequest,
-            });
-            let closedBeforeCommit = false;
-            await ctx.host.runWithCommitLock(async () => {
-              const liveConv = ctx.host.getConversation(cid);
-              if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
-                closedBeforeCommit = true;
-                return;
-              }
-              ctx.host.commitChanges([
-                { id: `attempt:${reqRef}:${attemptNumber}`, value: succeededAttempt(res, pending.startedAt, attemptNumber) },
-              ]);
-            });
-            inFlightPending = false;
-            if (closedBeforeCommit) {
-              synthesisStatus = 'unavailable';
-              break;
-            }
-            recallRequestRef = reqRef;
-            const allowedRefs = new Set(baseFormatted.result.evidence.map(e => e.ref));
-            const validated = validateSynthesisResult(res, allowedRefs);
-            if (validated !== null) {
-              synthesisStatus = validated.status;
-              answer = validated.answer;
-              citations = [...validated.citations];
-            } else {
-              synthesisStatus = 'unavailable';
-            }
-            break;
-          } catch (err) {
-            let failedCommitSeq = 0;
-            if (inFlightPending) {
-              const code = err instanceof AttemptAborted
-                ? (err.reason === 'deadline' ? 'deadline' : 'cancelled')
-                : err instanceof ModelError || err instanceof ServiceError
-                  ? err.code
-                  : 'model-failed';
-              let closedBeforeCommit = false;
-              try {
-                await ctx.host.runWithCommitLock(async () => {
-                  const liveConv = ctx.host.getConversation(cid);
-                  if (liveConv === undefined || liveConv.lifecycle === 'closed' || ctx.host.isClosing(cid)) {
-                    closedBeforeCommit = true;
-                    return;
-                  }
-                  failedCommitSeq = ctx.host.commitChanges([
-                    {
-                      id: `attempt:${reqRef}:${attemptNumber}`,
-                      value: failedAttempt(code, pending.startedAt, err, attemptNumber),
-                    },
-                  ]);
-                });
-              } catch {
-                // Best-effort failed attempt persistence when session is closing.
-                synthesisStatus = 'unavailable';
-                break;
-              }
-              inFlightPending = false;
-              if (closedBeforeCommit) {
-                synthesisStatus = 'unavailable';
-                break;
-              }
-            }
-            const liveConvBeforePolicy = ctx.host.getConversation(cid);
-            if (
-              err instanceof ModelError
-              && !signal.aborted
-              && !ctx.host.isClosing(cid)
-              && liveConvBeforePolicy !== undefined
-              && liveConvBeforePolicy.lifecycle !== 'closed'
-            ) {
-              // Evaluate `modelErrorPolicy` strictly OUTSIDE `commitMutex` (invalid policy degrades to `'unavailable'`).
-              const policyOutcome = evaluateModelErrorPolicy({
-                policy: ctx.host.modelErrorPolicy ?? DEFAULT_MODEL_ERROR_POLICY,
-                sessionId: ctx.host.sessionId,
-                conversationId: cid,
-                // `turnId` MUST be omitted for `purpose === 'recall'` even though `synthReq.owner.turnId` is set.
-                profileId: conv.profileKey,
-                purpose: 'recall',
-                requestRef: reqRef,
-                model: binding.model,
-                providerId: binding.provider.id,
-                protocol: binding.provider.type ?? 'chat-completions',
-                attemptNumber,
-                retryPolicy,
-                hadDelta: false,
-                overflowCompacted: false,
-                compactionConfigured: false,
-                hasModelCallBudget: true,
-                error: err,
-              });
-              const liveConvAfterPolicy = ctx.host.getConversation(cid);
-              if (
-                policyOutcome.action === 'retry'
-                && !signal.aborted
-                && !ctx.host.isClosing(cid)
-                && liveConvAfterPolicy !== undefined
-                && liveConvAfterPolicy.lifecycle !== 'closed'
-              ) {
-                const delayMs = policyOutcome.delayMs;
-                ctx.host.onAttemptRetry?.(
-                  buildAttemptRetryEvent({
-                    commitSeq: failedCommitSeq,
-                    conversationId: cid,
-                    // `turnId` MUST be omitted for `purpose === 'recall'` even though `synthReq.owner.turnId` is set.
-                    requestRef: reqRef,
-                    purpose: 'recall',
-                    model: binding.model,
-                    failedAttempt: attemptNumber,
-                    maxAttempts: retryPolicy.maxAttempts,
-                    delayMs,
-                    code: err.code,
-                    hadDelta: false,
-                    rawDetails: err.details,
-                  }),
-                );
-                const sleepOutcome = await sleepRetryBackoff(delayMs, [signal]);
-                if (sleepOutcome === 'aborted' || signal.aborted) {
-                  synthesisStatus = 'unavailable';
-                  break;
-                }
-                attemptNumber += 1;
-                continue;
-              }
-            }
-            synthesisStatus = 'unavailable';
-            break;
-          }
-        }
-        } else {
-          synthesisStatus = 'unavailable';
-        }
-      }
-    }
-
-    const formatted = formatRecallEvidence(
-      found.selected,
-      found.phrase,
-      undefined,
-      found.next,
-      synthesisStatus,
-      answer,
-      citations,
-    );
+    // MessageSlice reads target message O(1) directly from `records`; Search & Range load conversation messages.
+    const rawMessages = args.mode === 'message_slice' ? [] : loadConversationMessages(ctx.host.records, cid);
+    const outcome = executeRecallContext({
+      conversationId: cid,
+      args,
+      rawMessages,
+      activeView,
+      allViews,
+      records: ctx.host.records,
+      artifactsDir: ctx.host.artifactsDir,
+      effectiveRecallBudget,
+    });
+    // Terminal page primitive: `continuation` is strictly omitted (`undefined`), zero secondary `p1.` wrap.
     return {
-      content: formatted.content,
-      evidence: { value: formatted.result },
-      recallRequestRef,
+      content: outcome.content,
+      evidence: { value: outcome.result },
     };
   }
 

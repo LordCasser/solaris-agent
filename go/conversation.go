@@ -3,8 +3,8 @@ package solarisagent
 import (
 	"context"
 
-	internalerrors "github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/session"
+	internalerrors "github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/session"
 )
 
 // ==================== ConversationRegistry (Handle 7/11) ====================

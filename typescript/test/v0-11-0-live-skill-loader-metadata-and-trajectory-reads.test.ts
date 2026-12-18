@@ -1204,7 +1204,7 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
       verification: { family: string };
     };
     assert.equal(manifest.indexVersion, INDEX_VERSION);
-    assert.equal(INDEX_VERSION, 7);
+    assert.equal(INDEX_VERSION, 8);
     assert.equal(manifest.verification.family, VALIDATION_FAMILY);
 
     const warmSession = await server.openSession('S_TRAJ');
@@ -1402,12 +1402,12 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
     verifyAllArtifacts(coldInsp);
     coldInsp.close();
 
-    // Force publication and close -> rebuilt manifest is v7!
+    // Force publication and close -> rebuilt manifest is v8!
     getSessionJournalForInternal(coldSession).requestForcedPublication();
     await coldSession.close();
     const rebuiltManifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { indexVersion: number; verification: { family: string } };
-    assert.equal(rebuiltManifest.indexVersion, 7);
-    assert.equal(rebuiltManifest.verification.family, 'journal-dense-v7');
+    assert.equal(rebuiltManifest.indexVersion, 8);
+    assert.equal(rebuiltManifest.verification.family, 'journal-dense-v8');
 
     // 5f) Queued pending-directive image MUST NOT be readable via readArtifact until committed to a message!
     if (layout === 'per-session-dir') {
@@ -1526,7 +1526,7 @@ test('v0.11.0 T5: branches(), turns(opts), toolFacts(opts), readArtifact (.json/
           id: 'session:meta',
           value: {
             sessionId: 'S_ACC',
-            schemaVersion: 7,
+            schemaVersion: 8,
             rootConversationId: 'main',
             foregroundConversationId: 'main',
             rootProfileId: 'main',

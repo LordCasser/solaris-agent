@@ -267,7 +267,6 @@ test('Pillar 4.2: default fallback mode across updateSurface, cold restart, read
     models: { default: 'prov/old-m', allowed: ['prov/old-m', 'prov/new-multi', 'prov/sole-m'], defaultEffort: 'high', maxOutputTokens: 6_000 },
     tools: ['ping', 'slow_ping'],
     delegation: { allowedProfiles: ['main'], maxDepth: 2, maxOpenChildren: 4 },
-    context: { recall: { synthesis: false } },
   });
 
   const server = await createAgentServer({
@@ -1424,7 +1423,7 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   assert.equal(pointReady(getSessionJournalForInternal(sCal).records), true, 'pointReady MUST stay true after onComplete throw');
   await sCal.close();
 
-  // 5) `recall_context` synthesis pre-send `availableInputBudget` guard (zero synthesis model call when over budget!)
+  // 5) `recall_context` on tiny context window: pure local execution makes ZERO model calls and stays within tight page budget!
   let synthCalls = 0;
   const tinyRecallProv: Provider = {
     id: 'prov',
@@ -1433,8 +1432,8 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
     auth: { scheme: 'bearer', credentialRef: 'k' },
     models: [
       { id: 'big', contextTokens: 64_000, maxOutputTokens: 2_048 },
-      // Tiny window: contextTokens=1500, maxOut=512, headroom=200 -> availableInputBudget=788 tokens!
-      { id: 'tiny-recall', contextTokens: 1_500, maxOutputTokens: 512 },
+      // Tiny window: contextTokens=2500, maxOut=512, headroom=200 -> availableInputBudget=1788 tokens!
+      { id: 'tiny-recall', contextTokens: 2_500, maxOutputTokens: 512 },
     ],
   };
   const srvRecall = await createAgentServer({
@@ -1444,7 +1443,7 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
         id: 'p-rec',
         instructions: 'Recall guard',
         models: { default: 'prov/big', allowed: ['prov/big', 'prov/tiny-recall'] },
-        context: { headroomTokens: 200, recall: { synthesis: true } },
+        context: { headroomTokens: 200 },
       }),
     ],
     providers: [tinyRecallProv],
@@ -1490,15 +1489,16 @@ test('Pillar 4.7: O(1) confirmed calibration (finalFields & late-arrival guard),
   const cRes = await mRec.compact();
   assert.equal(cRes.compacted, true);
 
-  // Switch to `tiny-recall` whose `availableInputBudget` (~788 tokens) fits the short compacted anchor + 'do-recall',
-  // while `recall_context`'s synthesis prompt over the 4500-char matched evidence exceeds 788 tokens!
   await mRec.configure({ model: 'prov/tiny-recall' });
   await mRec.submit('do-recall');
   await sRec.whenIdle();
-  assert.equal(synthCalls, 0, 'recall_context synthesis MUST NOT call model when payload exceeds availableInputBudget');
+  assert.equal(synthCalls, 0, 'v2.0.0 recall_context MUST NOT invoke any synthesis model call');
   const recallToolMsg = mRec.rawMessages().find(m => m.role === 'tool' && m.name === 'recall_context');
   assert.ok(recallToolMsg !== undefined);
-  assert.ok(recallToolMsg.content.includes('unavailable'), 'verbatim recall result MUST report synthesis unavailable');
+  assert.equal(recallToolMsg.isError, false);
+  const parsedRecall = JSON.parse(recallToolMsg.content) as { mode?: string; hits?: unknown[] };
+  assert.equal(parsedRecall.mode, 'search');
+  assert.ok(Array.isArray(parsedRecall.hits) && parsedRecall.hits.length >= 1);
   await sRec.close();
 });
 

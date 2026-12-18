@@ -1188,7 +1188,7 @@ test('v0.9.0 T7: terminal read_artifact (multibyte limit=1..3 advance, <=8192 es
 // ============================================================================
 
 test('v0.9.0 T8: structural implementation_hash v7 (soft edits zero 409, M1<->M2 & rewind+spawn reconciliation, offline frozen-branch drift guard, diagnostics & exact rebind errors)', async t => {
-  assert.equal(SESSION_SCHEMA_VERSION, 7);
+  assert.equal(SESSION_SCHEMA_VERSION, 8);
   const dataDir = tempDataDir(t, 'solaris-v090-impl-v6-');
 
   const coreToolV1 = defineTool({

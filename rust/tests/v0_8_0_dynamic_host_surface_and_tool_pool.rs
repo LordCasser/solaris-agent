@@ -306,7 +306,7 @@ async fn v080_taxonomy_validation_group_partition_kind_inference_and_conflicts()
 
 #[tokio::test]
 async fn v080_schema_v5_rejection_before_conversation_parsing() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 7);
+    assert_eq!(SESSION_SCHEMA_VERSION, 8);
     let dir = tempfile::tempdir().unwrap();
     let prof = define_profile(ProfileOptions::new("main", "sys", "prov/fast")).unwrap();
     let opts = AgentServerOptions::new(dir.path(), vec![prof], vec![default_provider()]);
@@ -316,6 +316,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         ("legacy-v4", 4u64),
         ("legacy-v5", 5u64),
         ("legacy-v6", 6u64),
+        ("legacy-v7", 7u64),
         ("future-v99", 99u64),
     ] {
         // Create an authentic journal, close it, then rewrite `schemaVersion` & replace `toolPool` with legacy `birthTools`!
@@ -355,7 +356,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_open.status, 409);
         assert_eq!(
             err_open.details.unwrap(),
-            json!({"found": found_ver, "supported": 7})
+            json!({"found": found_ver, "supported": 8})
         );
 
         let err_fork = srv
@@ -367,7 +368,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_fork.status, 409);
         assert_eq!(
             err_fork.details.unwrap(),
-            json!({"found": found_ver, "supported": 7})
+            json!({"found": found_ver, "supported": 8})
         );
 
         let err_del = srv.delete_session(sid).await.err().unwrap();
@@ -375,7 +376,7 @@ async fn v080_schema_v5_rejection_before_conversation_parsing() {
         assert_eq!(err_del.status, 409);
         assert_eq!(
             err_del.details.unwrap(),
-            json!({"found": found_ver, "supported": 7})
+            json!({"found": found_ver, "supported": 8})
         );
     }
 
@@ -2137,7 +2138,6 @@ async fn v080_sideband_tools_mode_inherit_vs_disabled_and_on_complete_hot_update
             tools_mode: Some(SidebandToolsMode::Disabled),
             ..Default::default()
         }),
-        recall_synthesis: Some(false),
         ..Default::default()
     });
 
@@ -2401,7 +2401,7 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
     ] {
         assert_eq!(err.code, "session-schema-unsupported", "v4-torn {op_name}");
         assert_eq!(err.status, 409);
-        assert_eq!(err.details.unwrap(), json!({"found": 4, "supported": 7}));
+        assert_eq!(err.details.unwrap(), json!({"found": 4, "supported": 8}));
     }
     assert_eq!(
         fs::read(&v4_jpath).unwrap(),
@@ -2409,40 +2409,40 @@ async fn v080_review_p1_orphan_session_unblocked_and_preserves_skills_plus_v4_to
         "rejected v4 torn-tail journal MUST NOT be modified on disk!"
     );
 
-    // 4. P1-2: v8 future journal with extended future line-2 envelope -> `409 session-schema-unsupported` (NEVER `503 corrupt-session`)!
-    let mut cs_v8 = CreateSessionOptions::new("main");
-    cs_v8.session_id = Some("v8-future".into());
-    let s_v8 = srv2.create_session(cs_v8).await.unwrap();
-    s_v8.close().await;
-    let v8_dir = dir.path().join("sessions/v8-future");
-    let _ = fs::remove_dir_all(v8_dir.join("index"));
-    let v8_jpath = v8_dir.join("journal.jsonl");
-    let raw_v8 = fs::read_to_string(&v8_jpath).unwrap();
-    let mut v8_line1: Value = serde_json::from_str(raw_v8.lines().next().unwrap()).unwrap();
-    for ch in v8_line1["changes"].as_array_mut().unwrap() {
+    // 4. P1-2: v9 future journal with extended future line-2 envelope -> `409 session-schema-unsupported` (NEVER `503 corrupt-session`)!
+    let mut cs_v9 = CreateSessionOptions::new("main");
+    cs_v9.session_id = Some("v9-future".into());
+    let s_v9 = srv2.create_session(cs_v9).await.unwrap();
+    s_v9.close().await;
+    let v9_dir = dir.path().join("sessions/v9-future");
+    let _ = fs::remove_dir_all(v9_dir.join("index"));
+    let v9_jpath = v9_dir.join("journal.jsonl");
+    let raw_v9 = fs::read_to_string(&v9_jpath).unwrap();
+    let mut v9_line1: Value = serde_json::from_str(raw_v9.lines().next().unwrap()).unwrap();
+    for ch in v9_line1["changes"].as_array_mut().unwrap() {
         if ch["id"] == "session:meta" {
-            ch["value"]["schemaVersion"] = json!(8);
+            ch["value"]["schemaVersion"] = json!(9);
         }
     }
-    let v8_content = format!(
-        "{v8_line1}\n{{\"version\":99,\"seq\":2,\"futureEnvelope\":true,\"payload\":[]}}\n"
+    let v9_content = format!(
+        "{v9_line1}\n{{\"version\":99,\"seq\":2,\"futureEnvelope\":true,\"payload\":[]}}\n"
     );
-    fs::write(&v8_jpath, &v8_content).unwrap();
+    fs::write(&v9_jpath, &v9_content).unwrap();
 
     for (op_name, err) in [
-        ("open", srv2.open_session("v8-future").await.err().unwrap()),
+        ("open", srv2.open_session("v9-future").await.err().unwrap()),
         (
             "fork",
-            srv2.fork_session("v8-future", ForkSessionOptions::default())
+            srv2.fork_session("v9-future", ForkSessionOptions::default())
                 .await
                 .err()
                 .unwrap(),
         ),
-        ("delete", srv2.delete_session("v8-future").await.err().unwrap()),
+        ("delete", srv2.delete_session("v9-future").await.err().unwrap()),
     ] {
-        assert_eq!(err.code, "session-schema-unsupported", "v8-future {op_name}");
+        assert_eq!(err.code, "session-schema-unsupported", "v9-future {op_name}");
         assert_eq!(err.status, 409);
-        assert_eq!(err.details.unwrap(), json!({"found": 8, "supported": 7}));
+        assert_eq!(err.details.unwrap(), json!({"found": 9, "supported": 8}));
     }
 
     srv2.close().await;

@@ -1,6 +1,6 @@
 # 15. 上下文八层组装、四段工具序与按需知识召回
 
-> **架构状态说明**：本章定义 `v1.0.0`（Schema v7）每次模型请求的**八层确定性组装管线**、**四段确定性出站 `tools[]` 排序（含 Segment 2 八个内置协作工具）**、内置运行时工具与领域业务工具的**第 4a/4b 层双层提示词同源装配**、实时内存技能目录（`SkillLoader` / Turn-Start Pinning）与两阶段渐进披露、压缩历史精读召回（`recall_context` 窗口预算预检），以及协议感知实时/冻结窗口预算自省。
+> **架构状态说明**：本章定义 `v2.0.0`（Schema v8）每次模型请求的**八层确定性组装管线**、**四段确定性出站 `tools[]` 排序（含 Segment 2 八个内置协作工具）**、内置运行时工具与领域业务工具的**第 4a/4b 层双层提示词同源装配**（含压缩历史可见时的 Layer 4a `<recall_context>` 指引）、实时内存技能目录（`SkillLoader` / Turn-Start Pinning）与两阶段渐进披露、压缩锚点投影期 `<unit_spine>` 索引与**纯本地零 LLM 三模式确定性历史召回（`recall_context`）**，以及协议感知实时/冻结窗口预算自省。
 
 ## 15.1 八层确定性请求组装管线与四段工具排序
 
@@ -50,9 +50,14 @@ flowchart TB
 2. **固定常驻技能（`activeBinding.loadedSkills`）**：首步即须遵循的核心方法论装配至固定前缀（当前快照缺失或撤权 ID 渲染期安全跳过）。
 3. **两阶段渐进披露与保缓存按需加载（`search_skills` + `load_skill`）**：受 `disclosure`（`'auto' | 'inline' | 'search_only'`）与 `catalogBudgetTokens`（默认 `2048`）控制；未固定技能按预算内联目录或输出命名空间计数摘要，模型经 `load_skill({ id })`（`ImmediateControl` 0 槽位轨）加载正文直接落入尾部 `role: 'tool'` 不改前缀，超出动态内联上限（`>= 32 KiB`）自动转存 `p1.<sha256>` 经 `read_artifact` 分页续读。
 
-## 15.3 已压缩历史的精读召回（`recall_context`）
+## 15.3 已压缩历史的纯本地零 LLM 确定性召回（`recall_context`）
 
-`recall_context({ query, unitIds?, callRefs? })`（`ExclusiveSerial` 轨）检索并读取当前对话分支路径上已被压缩折叠的历史闭合单元（`RecallItem.role` 与 `RecallPage.role` 完整支持原生 **`'event'`** 并透传 `event` 规范名）。三语言在发起辅助合成 `sideband(purpose: 'recall')` 前均执行**目标模型 `availableInputBudget` 窗口预算预检**（结合内存 `bindingFallback` 解析），预算不足时零模型请求平滑回退至 verbatim / `p1.<sha256>` 续读结果。
+`recall_context`（`v2.0.0` 彻底移除 `question` 参数、`Profile.context.recall.synthesis` 及内部 LLM 合成路径，定位为 100% 纯本地、零模型调用、终态直出绕过二次 `p1.` 截断的分页原语）采用平铺 Provider 兼容参数表 `{ query, cursor, startUnitId, endUnitId, detail, messageIndex, callId, offset, limit }`，提供严格互斥的三种模式：
+1. **Search 模式（`{ query, cursor?, limit? }`）**：基于纯 Unicode 码点零正则分词器（含标识符切分与 CJK 2-gram/1-gram）、消息/调用级自回声防卫（跳过 `recall_context`/`read_artifact`）、纯 64 位整数确定性 BM25F（`user(30) > sig(22) > assistant(18) > tool(10)` + 新近加成 `1000..1150`）与 `rc1.<mac22>.<wmTag11>.<watermark_b36>.<rank_b36>` 快照水位游标，在并发后台压缩下锁定语料边界并支持无漂移分页；
+2. **Range 模式（`{ startUnitId, endUnitId?, detail?, limit? }`）**：按闭合单元或 `c_<N>` 摘要 ID 精确回读（`keep`/活尾部返回轻量 `in_active_context` 桩），支持原生 `role: "event"`（透传 `event`）、完整工具元数据（`toolCalls[]` 含 `argumentsBytes`）及四级单超大单元熔断梯；
+3. **MessageSlice 模式（`{ messageIndex, callId?, offset?, limit? }`）**：在统一原始 UTF-8 字节坐标系下对消息正文、`call.continuation` 截断回执或权威入参（`rawArguments`/`argumentsArtifactRef`）按字节切片续读。
+
+所有返回页严格满足批次感知预算 `serializedInnerJsonBytes <= effectiveRecallBudget`（受 `Profile.context.recall.maxPageBytes`、模型剩余输入窗口与并发批次均分帽共同约束），并在存在已压缩历史时于 Layer 4a 稳定前缀中同源注入 `<recall_context>` 使用指引，配合压缩锚点 `<compacted_context>` 投影期比例受限 `<unit_spine>`（`Profile.context.recall.spineMaxBytes`）形成「目录定位 → 检索/区间回读 → 字节精读」闭环。
 
 ## 15.4 协议感知实时与冻结窗口预算自省
 

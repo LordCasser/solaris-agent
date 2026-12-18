@@ -137,7 +137,7 @@ def test_search_skills_ranks_before_pagination(tmp_path: Path):
 
 def test_skill_id_pattern_and_markdown_parser_edge_cases():
     assert tuple(int(part) for part in __version__.split(".")[:3]) >= (0, 9, 0)
-    assert SESSION_SCHEMA_VERSION == 7
+    assert SESSION_SCHEMA_VERSION == 8
     assert DEFAULT_SKILL_CATALOG_BUDGET_TOKENS == 2048
     assert SKILL_INLINE_RECEIPT_BYTES == 32_768
     assert MAX_SKILL_BODY_BYTES == 2 * 1024 * 1024

@@ -82,6 +82,8 @@ pub(super) struct BatchDispatchCtx {
     pub pinned_core: Arc<HostSurfaceSnapshot>,
     pub limits: ProfileLimits,
     pub batch_size: usize,
+    pub recall_batch_count: usize,
+    pub remaining_input_tokens: i64,
     pub effective_limit: usize,
     pub serial_set: HashSet<String>,
     pub batch_abort_rx: watch::Receiver<bool>,
@@ -174,6 +176,7 @@ impl ConversationTurnDriver {
         request_id: &str,
         response_ref: &str,
         batch_entries: Vec<BatchEntry>,
+        remaining_input_tokens: i64,
         scheduling_enabled: bool,
         profile: &ProfileDefinition,
         sched_turn: &Arc<SchedulingTurn>,
@@ -192,6 +195,11 @@ impl ConversationTurnDriver {
             .map(|s| s.serial_tools.iter().cloned().collect())
             .unwrap_or_default();
         let batch_size = batch_entries.len().max(1);
+        let recall_batch_count = batch_entries
+            .iter()
+            .filter(|e| e.name == "recall_context")
+            .count()
+            .max(1);
         let (limits, effective_limit) = self.core.with_state(|st| {
             let lim = st.effective_limits(profile);
             let conv = st.get_conversation(&self.cid);
@@ -396,6 +404,8 @@ impl ConversationTurnDriver {
             pinned_core: Arc::clone(pinned_core),
             limits,
             batch_size,
+            recall_batch_count,
+            remaining_input_tokens,
             effective_limit,
             serial_set,
             batch_abort_rx: batch_abort_rx.clone(),

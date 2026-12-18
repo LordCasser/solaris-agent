@@ -7,8 +7,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // CompletionMode defines how a conversation concludes a turn.
@@ -295,13 +295,41 @@ type CompactionOptions struct {
 	Effort                 string
 }
 
-// ContextOptions configures headroom, compaction, recall synthesis, and adaptive tool output limits.
+// RecallConfig configures pure local deterministic recall pagination and compaction anchor `<unit_spine>` bounds.
+type RecallConfig struct {
+	MaxPageBytes  *int `json:"maxPageBytes,omitempty"`
+	SpineMaxBytes *int `json:"spineMaxBytes,omitempty"`
+}
+
+// ContextOptions configures headroom, compaction, recall pagination/spine bounds, and adaptive tool output limits.
 type ContextOptions struct {
-	HeadroomTokens         *uint64
-	Compaction             *CompactionOptions
-	RecallSynthesis        *bool
-	ToolOutputContextRatio *float64
-	MaxToolOutputBytes     *int
+	HeadroomTokens         *uint64            `json:"headroomTokens,omitempty"`
+	Compaction             *CompactionOptions `json:"compaction,omitempty"`
+	Recall                 *RecallConfig      `json:"recall,omitempty"`
+	ToolOutputContextRatio *float64           `json:"toolOutputContextRatio,omitempty"`
+	MaxToolOutputBytes     *int               `json:"maxToolOutputBytes,omitempty"`
+}
+
+// EffectiveRecallMaxPageBytes returns the configured recall maxPageBytes or DefaultRecallMaxPageBytes (16,384).
+func (c *ContextOptions) EffectiveRecallMaxPageBytes() int {
+	if c != nil && c.Recall != nil && c.Recall.MaxPageBytes != nil {
+		m := *c.Recall.MaxPageBytes
+		if m >= MinRecallMaxPageBytes && m <= MaxRecallMaxPageBytes {
+			return m
+		}
+	}
+	return DefaultRecallMaxPageBytes
+}
+
+// EffectiveRecallSpineMaxBytes returns the configured recall spineMaxBytes or DefaultRecallSpineMaxBytes (2,048).
+func (c *ContextOptions) EffectiveRecallSpineMaxBytes() int {
+	if c != nil && c.Recall != nil && c.Recall.SpineMaxBytes != nil {
+		s := *c.Recall.SpineMaxBytes
+		if s >= 0 && s <= MaxRecallSpineMaxBytes {
+			return s
+		}
+	}
+	return DefaultRecallSpineMaxBytes
 }
 
 // EffectiveToolOutputContextRatio returns the configured ratio or DefaultToolOutputContextRatio.
@@ -456,6 +484,20 @@ func ValidateContextOptions(opts *ContextOptions, profileID string) error {
 		m := *opts.MaxToolOutputBytes
 		if m < MinConfiguredMaxToolOutputBytes || m > MaxToolOutputBytes {
 			return makeErr("context.maxToolOutputBytes")
+		}
+	}
+	if rec := opts.Recall; rec != nil {
+		if rec.MaxPageBytes != nil {
+			m := *rec.MaxPageBytes
+			if m < MinRecallMaxPageBytes || m > MaxRecallMaxPageBytes {
+				return makeErr("context.recall.maxPageBytes")
+			}
+		}
+		if rec.SpineMaxBytes != nil {
+			s := *rec.SpineMaxBytes
+			if s < 0 || s > MaxRecallSpineMaxBytes {
+				return makeErr("context.recall.spineMaxBytes")
+			}
 		}
 	}
 	if comp := opts.Compaction; comp != nil {
@@ -1055,9 +1097,14 @@ func cloneContextOptions(c *ContextOptions) *ContextOptions {
 	}
 	out := &ContextOptions{
 		HeadroomTokens:         cloneUint64Ptr(c.HeadroomTokens),
-		RecallSynthesis:        cloneBoolPtr(c.RecallSynthesis),
 		ToolOutputContextRatio: cloneFloat64Ptr(c.ToolOutputContextRatio),
 		MaxToolOutputBytes:     cloneIntPtr(c.MaxToolOutputBytes),
+	}
+	if c.Recall != nil {
+		out.Recall = &RecallConfig{
+			MaxPageBytes:  cloneIntPtr(c.Recall.MaxPageBytes),
+			SpineMaxBytes: cloneIntPtr(c.Recall.SpineMaxBytes),
+		}
 	}
 	if c.Compaction != nil {
 		out.Compaction = &CompactionOptions{

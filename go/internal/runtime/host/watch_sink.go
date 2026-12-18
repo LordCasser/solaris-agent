@@ -13,10 +13,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // WatchEventSink is the consumer-defined observation event boundary implemented by Layer 5
@@ -61,7 +61,6 @@ var validUsagePurposes = []string{
 	"sideband",
 	"probe",
 	"compaction",
-	"recall",
 }
 
 func newWatchCommitSnapshot(seq uint64) WatchCommitSnapshot {

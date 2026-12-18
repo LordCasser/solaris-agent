@@ -1183,7 +1183,6 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
   });
 
   let mainSteps = 0;
-  let recallSynthCount = 0;
   let failNextStream = false;
 
   const customProtocol: ProviderProtocol = {
@@ -1199,21 +1198,6 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
           text: JSON.stringify({
             spans: [{ action: 'compact', startUnitId: units[0], endUnitId: units.at(-1), summary: 'Compacted summary.', preservedRefs: null }],
           }),
-          stop: 'stop',
-        };
-        return;
-      }
-
-      // Recall synthesis prompt check
-      if (req.payload.tools === undefined && req.payload.toolChoice === undefined && lastText.includes('Historical evidence only.')) {
-        recallSynthCount += 1;
-        yield { type: 'usage', usage: { input: 33, output: 7 }, finalFields: ['input', 'output'] };
-        if (recallSynthCount === 2) {
-          throw new ModelError('transport', true);
-        }
-        yield {
-          type: 'result',
-          text: JSON.stringify({ status: 'answered', answer: 'found alpha', citations: [] }),
           stop: 'stop',
         };
         return;
@@ -1306,7 +1290,6 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
         instructions: 'Main',
         models: { default: 'prov/m1' },
         tools: ['echo'],
-        context: { recall: { synthesis: true } },
         delegation: { allowedProfiles: ['worker'], maxDepth: 2, maxOpenChildren: 2 },
         limits: { modelRetry: { maxAttempts: 1 } },
       }),
@@ -1343,7 +1326,7 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
   await main.probe({ prompt: 'PROBE_CHECK' });
   await main.sideband({ kind: 'custom', directivePrompt: 'EMPTY_USAGE_SIDEBAND' });
 
-  // 3. Compaction (purpose='compaction') + recall_context synthesis success & failure (purpose='recall')
+  // 3. Compaction (purpose='compaction') + pure local recall_context (0 synthesis LLM calls)
   const cmp = await main.compact();
   assert.equal(cmp.compacted, true);
   await main.submit('TRIGGER_RECALL_1');
@@ -1388,14 +1371,10 @@ test('v0.12.0 Pillar D: 16th WatchEvent type=usage across turn/sideband/probe/co
   assert.equal(compactionUsage.length, 1);
   assert.equal(compactionUsage[0]!.usage.cacheRead, 0, 'zero-valued cacheRead must be preserved');
 
-  const recallUsage = usageEvs.filter(e => e.purpose === 'recall');
-  assert.equal(recallUsage.length, 2, 'both succeeded and failed recall_context synthesis attempts must emit usage');
-  assert.equal(recallUsage[0]!.status, 'succeeded');
-  assert.equal(recallUsage[1]!.status, 'failed', 'failed recall_context must commit failedAttempt instead of leaking pending');
-
-  // Verify zero stuck pending attempts after failed recall synthesis!
+  // v2.0.0: recall_context is pure local deterministic search/read and never emits LLM usage or pending attempts.
+  assert.equal(session.usage().byPurpose.some(p => (p.purpose as string) === 'recall'), false);
   const recReport = await session.recover();
-  assert.equal(recReport.settledAttempts, 0, 'failed recall_context attempt must already be settled (zero leaked pending attempts)');
+  assert.equal(recReport.settledAttempts, 0, 'no leaked pending attempts');
 
   // Verify conversationId-filtered watcher received ONLY child1 usage events!
   const childUsageEvs = childEvents.filter((e): e is UsageWatchEvent => e.type === 'usage');

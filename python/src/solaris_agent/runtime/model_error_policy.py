@@ -11,8 +11,8 @@ Single source of truth for:
   functions before touching disk, locks, MCP, or ``SkillLoader``.
 - ``compute_default_model_error_decision(...)`` &
   ``evaluate_model_error_policy(...)``: unified lock-free evaluation shared
-  across all 5 sampling purposes (``turn``, ``sideband``, ``probe``,
-  ``compaction``, ``recall``), enforcing fail-closed callback isolation and
+  across all 4 sampling purposes (``turn``, ``sideband``, ``probe``,
+  ``compaction``), enforcing fail-closed callback isolation and
   unbypassable SDK safety ceilings.
 """
 
@@ -29,7 +29,8 @@ from ..util.json_copy import freeze_readonly_value
 
 DEFAULT_MODEL_ERROR_POLICY: Literal["default"] = "default"
 
-ModelErrorPurpose = Literal["turn", "sideband", "probe", "compaction", "recall"]
+ModelErrorPurpose = Literal["turn", "sideband", "probe", "compaction"]
+MODEL_ERROR_PURPOSES: tuple[ModelErrorPurpose, ...] = ("turn", "sideband", "probe", "compaction")
 ModelProtocol = Literal["chat-completions", "openai-responses", "anthropic-messages"]
 DefaultModelErrorAction = Literal["retry", "compact_and_retry", "fail"]
 ModelErrorAction = Literal["default", "retry", "compact_and_retry", "fail"]
@@ -507,6 +508,7 @@ def evaluate_model_error_policy(
 
 __all__ = [
     "DEFAULT_MODEL_ERROR_POLICY",
+    "MODEL_ERROR_PURPOSES",
     "DefaultModelErrorAction",
     "DefaultModelErrorDecision",
     "ModelErrorAction",

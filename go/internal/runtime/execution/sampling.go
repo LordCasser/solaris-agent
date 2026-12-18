@@ -9,19 +9,19 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/errorpolicy"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/sideband"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // stepSamplingKind classifies the result of Phases 2-3 (`BlockingCompact` + `Sampling`).
@@ -35,13 +35,14 @@ const (
 )
 
 type stepSamplingOutcome struct {
-	kind             stepSamplingKind
-	reqRef           string
-	batchEntries     []BatchEntry
-	replyText        string
-	replyModel       string
-	replyBindingHash string
-	replyBlocks      []map[string]any
+	kind                 stepSamplingKind
+	reqRef               string
+	batchEntries         []BatchEntry
+	remainingInputTokens int64
+	replyText            string
+	replyModel           string
+	replyBindingHash     string
+	replyBlocks          []map[string]any
 }
 
 type deltaTracker struct {
@@ -930,6 +931,8 @@ overflowLoop:
 			}
 			if e.IsOversized {
 				callRec["argumentsOversized"] = true
+			}
+			if e.IsOversized || e.RawArtifactRef != "" {
 				callRec["argumentsBytes"] = len(e.RawArguments)
 			}
 			if schedulingEnabled {
@@ -1013,11 +1016,12 @@ overflowLoop:
 
 	if len(batchEntries) > 0 {
 		return stepSamplingOutcome{
-			kind:             stepSamplingToolBatch,
-			reqRef:           reqRef,
-			batchEntries:     batchEntries,
-			replyModel:       finalBuilt.ModelKey,
-			replyBindingHash: finalBuilt.ModelBindingHash,
+			kind:                 stepSamplingToolBatch,
+			reqRef:               reqRef,
+			batchEntries:         batchEntries,
+			remainingInputTokens: finalBuilt.Budget.RemainingInputTokens,
+			replyModel:           finalBuilt.ModelKey,
+			replyBindingHash:     finalBuilt.ModelBindingHash,
 		}, nil
 	}
 	return stepSamplingOutcome{

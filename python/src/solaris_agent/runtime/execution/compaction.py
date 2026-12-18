@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ...definitions.config_options import is_reasoning_effort
+from ...definitions.profile import DEFAULT_RECALL_SPINE_MAX_BYTES, resolve_recall_options
 from ...errors import ModelError, ServiceError
 from ...records.conversation import message_key
 from ...surface.binding_fallback import (
@@ -110,16 +111,24 @@ class ConversationCompactor:
         selected_covered_seq: int | None = None
         selected_suffix_entries: list[dict[str, Any]] = []
         original_view_snapshot: dict[str, Any] | None = None
+        captured_spine_max_bytes: int = DEFAULT_RECALL_SPINE_MAX_BYTES
 
         def _build_directive(snap_ctx: dict[str, Any]) -> str | dict[str, Any] | None:
             nonlocal started_emitted, settle_status, settle_reason
             nonlocal selected_covered_seq, selected_suffix_entries, original_view_snapshot
+            nonlocal captured_spine_max_bytes
             conv = snap_ctx["conv"]
             if conv["lifecycle"] == "closed" or host.is_closing(conversation_id):
                 return None
+            profile = snap_ctx["profile"]
+            _, captured_spine_max_bytes = resolve_recall_options(getattr(profile, "context", None))
             closed_msgs = snap_ctx["closed_msgs"]
             existing_view = snap_ctx["comp_view"]
-            units, _, _ = build_logical_units(closed_msgs, existing_view)
+            units, _, _ = build_logical_units(
+                closed_msgs,
+                existing_view,
+                spine_max_bytes=captured_spine_max_bytes,
+            )
             started_emitted = True
             host.emit_watch({
                 "type": "compaction_started",
@@ -132,7 +141,6 @@ class ConversationCompactor:
                 settle_status = "noop"
                 settle_reason = "no-units"
                 return None
-            profile = snap_ctx["profile"]
             comp_cfg = (profile.context or {}).get("compaction") or {}
             effective_prompt = prompt if prompt is not None else comp_cfg.get("prompt")
             available_budget = int(snap_ctx["budget"]["availableInputTokens"])
@@ -223,6 +231,7 @@ class ConversationCompactor:
                 covered_through_seq=selected_covered_seq,
                 preserved_suffix_entries=selected_suffix_entries or None,
                 original_existing_view=original_view_snapshot,
+                spine_max_bytes=captured_spine_max_bytes,
             )
             if view is not None:
                 committed_view = view

@@ -280,7 +280,6 @@ export async function executeToolBatch(
           ...(update.error === undefined ? {} : { error: update.error }),
           ...(update.discovery === undefined ? {} : { discovery: update.discovery }),
           ...(update.producerCallRef === undefined ? {} : { producerCallRef: update.producerCallRef }),
-          ...(update.recallRequestRef === undefined ? {} : { recallRequestRef: update.recallRequestRef }),
           ...(update.interactionId === undefined
             ? (existing?.interactionId === undefined ? {} : { interactionId: existing.interactionId })
             : { interactionId: update.interactionId }),
@@ -369,6 +368,7 @@ export async function executeToolBatch(
       return;
     }
 
+    const recallBatchCount = batchEntries.filter(e => e.def?.system === 'recall' || e.name === 'recall_context').length;
     const builtinEnv: BuiltinAdmissionEnv = {
       ctx,
       cid,
@@ -377,6 +377,7 @@ export async function executeToolBatch(
       responseRef,
       batchProfile,
       batchSize: batchEntries.length,
+      recallBatchCount,
       capabilities,
       schedulingTurn,
       schedulingEnabled,

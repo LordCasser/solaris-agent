@@ -1139,7 +1139,6 @@ test('v0.14.0 live multi-protocol HTTP router: 3 protocols, steer switching + re
     delegation: { allowedProfiles: ['claude_worker'], maxDepth: 2, maxOpenChildren: 2 },
     context: {
       compaction: { model: 'router/claude-msg' },
-      recall: { synthesis: true },
     },
   });
 
@@ -1304,25 +1303,26 @@ test('v0.14.0 live multi-protocol HTTP router: 3 protocols, steer switching + re
   assert.equal(recorded[countBeforeCompact]!.pathname, '/anth/v1/messages');
   assert.equal(recorded[countBeforeCompact]!.headers['x-api-key'], 'sec-anthropic');
 
-  // Purpose 5: recall synthesis (`recall_context({ query })` while bound to `router/gpt-resp`)
+  // Pure local recall_context (`recall_context({ query })` while bound to `router/gpt-resp`, zero synthesis model calls)
   const countBeforeRecall = recorded.length;
   await main.submit('Recall the beacon code from compacted history.');
   await main.whenIdle();
   const recallReqs = recorded.slice(countBeforeRecall);
-  // Step 1 (oai tool call recall_context) + recall synthesis (oai) + Step 2 (oai final) = 3 requests
-  assert.equal(recallReqs.length, 3);
+  // Step 1 (oai tool call recall_context) + Step 2 (oai final) = 2 requests (ZERO recall synthesis model call!)
+  assert.equal(recallReqs.length, 2);
   for (const r of recallReqs) {
     assert.equal(r.pathname, '/oai/v1/responses');
     assert.equal(r.headers.authorization, 'Bearer sec-openai');
     assert.equal(r.headers['x-route'], 'openai');
   }
 
-  // Verify ALL 5 purposes recorded in session usage and all 3 distinct credentialRefs resolved!
+  // Verify ALL 4 model purposes recorded in session usage and all 3 distinct credentialRefs resolved!
   const usage = session.usage();
   const purposes = new Set(usage.byPurpose.map(p => p.purpose));
-  for (const expected of ['turn', 'sideband', 'probe', 'compaction', 'recall'] as const) {
+  for (const expected of ['turn', 'sideband', 'probe', 'compaction'] as const) {
     assert.equal(purposes.has(expected), true, `expected purpose ${expected} in session usage`);
   }
+  assert.equal(purposes.has('recall' as never), false);
   assert.ok(resolvedRefs.includes('cred-chat'));
   assert.ok(resolvedRefs.includes('cred-openai'));
   assert.ok(resolvedRefs.includes('cred-anthropic'));

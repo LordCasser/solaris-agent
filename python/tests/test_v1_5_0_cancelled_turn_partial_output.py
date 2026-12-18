@@ -120,7 +120,7 @@ def test_exports_constants_and_l1_purity() -> None:
     assert MAX_PARTIAL_OUTPUT_TEXT_BYTES == 65_536
     assert MAX_PARTIAL_OUTPUT_REASONING_BYTES == 32_768
     assert MAX_PARTIAL_OUTPUT_BLOCKS == 64
-    assert SESSION_SCHEMA_VERSION == 7
+    assert SESSION_SCHEMA_VERSION == 8
 
     for sym in (
         "MAX_PARTIAL_OUTPUT_TEXT_BYTES",
@@ -430,9 +430,9 @@ def test_single_step_cancel_partial_output_parity_and_context_isolation(tmp_path
             assert [m["role"] for m in msgs] == ["user"]
             assert msgs[0]["index"] == 0
 
-            # 5. implementationHash v7 invariant before/after cancel with partialOutput
+            # 5. implementationHash v8 invariant before/after cancel with partialOutput
             impl_after = session.implementation_info()
-            assert IMPLEMENTATION_DESCRIPTOR_VERSION == 7
+            assert IMPLEMENTATION_DESCRIPTOR_VERSION == 8
             assert impl_after["boundHash"] == impl_before["boundHash"]
             assert impl_after["availableHash"] == impl_before["availableHash"]
             assert impl_after["compatible"] is True

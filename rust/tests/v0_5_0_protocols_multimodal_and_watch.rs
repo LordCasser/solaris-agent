@@ -964,7 +964,6 @@ async fn compaction_focus_preemption_compact_budget_anchor_allow_ask_user_and_cl
             tools_mode: None,
             ..Default::default()
         }),
-        recall_synthesis: None,
         ..Default::default()
     });
 
@@ -1265,7 +1264,6 @@ async fn round2_anthropic_thinking_auto_downgrade_on_post_event_compaction_and_c
             tools_mode: None,
             ..Default::default()
         }),
-        recall_synthesis: None,
         ..Default::default()
     });
 
@@ -1578,7 +1576,6 @@ async fn round2_confused_deputy_spawn_metadata_artifact_refs_wake_never_observe_
             tools_mode: None,
             ..Default::default()
         }),
-        recall_synthesis: None,
         ..Default::default()
     });
 

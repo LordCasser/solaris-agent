@@ -435,7 +435,7 @@ test('v0.20.0 G3: cancel keeps persistent child usable, terminate frees maxOpenC
     retention: 'persistent',
   });
 
-  // v7 implementationHash internal descriptor encodes maxOpenChildren under "maxActiveChildren" for v0.19.0 compatibility!
+  // v8 implementationHash internal descriptor encodes delegation.maxOpenChildren natively!
   const desc = sessionImplementationDescriptor({
     rootProfileId: 'root',
     seedProfileIds: ['root'],
@@ -444,11 +444,12 @@ test('v0.20.0 G3: cancel keeps persistent child usable, terminate frees maxOpenC
     modelCatalog: new Map([['prov/fast', { model: 'prov/fast', provider: DEFAULT_PROVIDER, entry: DEFAULT_PROVIDER.models[0]! }]]),
     coreTools: new Map(),
   });
+  assert.equal(desc.version, 8);
   const rootDesc = (desc.profiles as Array<Record<string, unknown>>).find(p => p.id === 'root')!;
   assert.equal(
-    (rootDesc.delegation as Record<string, unknown>).maxActiveChildren,
+    (rootDesc.delegation as Record<string, unknown>).maxOpenChildren,
     1,
-    'internal v7 hash descriptor MUST retain maxActiveChildren key to keep v0.19.0 v7 volumes 100% compatible',
+    'internal v8 hash descriptor MUST encode maxOpenChildren natively',
   );
 
   let spawnAttempted = false;
@@ -970,9 +971,9 @@ test('v0.20.0 Pillar 3.1: protocol-aware estimateInputTokens reflects Responses 
   }
 });
 
-test('v0.20.0 Pillar 3.2: O(turn delegations) index v7 (journal-dense-v7) does 0 historical delegation preads & OverlayRecords.delegationsForTurn stays exact', async t => {
-  assert.equal(INDEX_VERSION, 7);
-  assert.equal(VALIDATION_FAMILY, 'journal-dense-v7');
+test('v0.20.0 Pillar 3.2: O(turn delegations) index v8 (journal-dense-v8) does 0 historical delegation preads & OverlayRecords.delegationsForTurn stays exact', async t => {
+  assert.equal(INDEX_VERSION, 8);
+  assert.equal(VALIDATION_FAMILY, 'journal-dense-v8');
 
   const dataDir = tempDataDir(t, 'solaris-v020-del-idx-');
   const server = await createAgentServer({

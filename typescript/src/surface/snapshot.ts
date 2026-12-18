@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import {
   DEFAULT_BACKGROUND_TRIGGER_RATIO,
   DEFAULT_BLOCKING_LIMIT_RATIO,
+  DEFAULT_RECALL_MAX_PAGE_BYTES,
+  DEFAULT_RECALL_SPINE_MAX_BYTES,
   DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
   MAX_TOOL_OUTPUT_BYTES,
   resolveModelRetryPolicy,
@@ -781,10 +783,14 @@ function surfaceProfileCanonical(profile: ProfileDefinition): Record<string, unk
   const canonicalContext: Record<string, unknown> = {
     toolOutputContextRatio: profile.context?.toolOutputContextRatio ?? DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
     maxToolOutputBytes: profile.context?.maxToolOutputBytes ?? MAX_TOOL_OUTPUT_BYTES,
+    recall: {
+      maxPageBytes: profile.context?.recall?.maxPageBytes ?? DEFAULT_RECALL_MAX_PAGE_BYTES,
+      spineMaxBytes: profile.context?.recall?.spineMaxBytes ?? DEFAULT_RECALL_SPINE_MAX_BYTES,
+    },
   };
   if (profile.context !== undefined) {
     for (const [k, v] of Object.entries(profile.context)) {
-      if (k === 'toolOutputContextRatio' || k === 'maxToolOutputBytes' || v === undefined) continue;
+      if (k === 'toolOutputContextRatio' || k === 'maxToolOutputBytes' || k === 'recall' || v === undefined) continue;
       if (k === 'compaction' && profile.context.compaction !== undefined) {
         const c = profile.context.compaction;
         canonicalContext.compaction = {

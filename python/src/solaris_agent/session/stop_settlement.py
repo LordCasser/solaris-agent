@@ -37,7 +37,7 @@ from ..util.json_copy import clone
 from ..util.time import now
 from .directive_validate import canonical_directive_fingerprint
 
-_STOP_ATTEMPT_PURPOSES: frozenset[str] = frozenset({"turn", "compaction", "recall"})
+_STOP_ATTEMPT_PURPOSES: frozenset[str] = frozenset({"turn", "compaction"})
 
 
 def collect_conversation_stop_settlement_locked(
@@ -137,7 +137,7 @@ def collect_conversation_stop_settlement_locked(
             running_turns.append(t)
             had_business_settlement = True
 
-    # Settle orphaned pending attempts ONLY for turn/compaction/recall (never read-only sideband/probe).
+    # Settle orphaned pending attempts ONLY for turn/compaction (never read-only sideband/probe).
     if sec is not None:
         for att_key, att_meta in list(sec.attempts_latest.items()):
             if att_meta.get("status") != "pending":

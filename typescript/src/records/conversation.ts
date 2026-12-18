@@ -23,7 +23,7 @@ import {
 
 export type { StoredMessage, StoredToolCallEntry, StagedRuntimeEventRecord };
 
-export const SESSION_SCHEMA_VERSION = 7;
+export const SESSION_SCHEMA_VERSION = 8;
 export const MAX_CONVERSATION_METADATA_BYTES = 16 * 1024;
 export const SESSION_META_KEY = 'session:meta';
 export const SESSION_OVERRIDES_KEY = 'session:overrides';
@@ -206,25 +206,28 @@ export type CompactionUnitRange = {
 
 export type CompactionViewEntry =
   | {
-      readonly action: 'keep';
-      readonly fromUnitId: string;
-      readonly toUnitId: string;
+      readonly kind: 'keep';
+      readonly startUnitId: string;
+      readonly endUnitId: string;
       readonly startMsgIndex: number;
       readonly endMsgIndex: number;
-      readonly unitRanges?: readonly CompactionUnitRange[];
+      /** Leaf atomic `u_<N>` ranges only, strictly ascending by `startMsgIndex` and non-overlapping. */
+      readonly unitRanges: readonly CompactionUnitRange[];
     }
   | {
-      readonly action: 'compact';
-      readonly fromUnitId: string;
-      readonly toUnitId: string;
-      /** Unique monotonic ContextUnit ID assigned to this compacted summary anchor for subsequent generations. */
-      readonly summaryUnitId?: string;
+      readonly kind: 'compact';
+      /** Unique monotonic `c_<N>` ContextUnit ID assigned to this compacted summary anchor. */
+      readonly summaryId: string;
+      readonly startUnitId: string;
+      readonly endUnitId: string;
       readonly startMsgIndex: number;
       readonly endMsgIndex: number;
       readonly summary: string;
       readonly preservedRefs?: readonly string[];
-      /** Exact per-unit message boundaries folded into this span (including nested generations) for precise recall. */
-      readonly unitRanges?: readonly CompactionUnitRange[];
+      /** Leaf atomic `u_<N>` ranges only, strictly ascending by `startMsgIndex` and non-overlapping. */
+      readonly unitRanges: readonly CompactionUnitRange[];
+      /** Absorbed ancestor `c_<N>` summary ranges from multi-generation compaction; omitted when empty. */
+      readonly summaryRanges?: readonly CompactionUnitRange[];
     };
 
 export type CompactionViewRecord = {
@@ -823,7 +826,7 @@ export function loadActiveWindowMessages(
   if (activeView === null) return loadConversationMessages(records, cid);
   const keepSpans: Array<{ start: number; end: number }> = [];
   for (const entry of activeView.entries) {
-    if (entry.action === 'keep') {
+    if (entry.kind === 'keep') {
       keepSpans.push({ start: entry.startMsgIndex, end: entry.endMsgIndex });
     }
   }

@@ -3,10 +3,10 @@ package solarisagent
 import (
 	"context"
 
-	internalerrors "github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
-	"github.com/LordCasser/solaris-agent/go/internal/session"
+	internalerrors "github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/sideband"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/session"
 )
 
 // ==================== Translated Public DTOs ====================

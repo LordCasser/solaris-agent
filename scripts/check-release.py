@@ -8,8 +8,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "solaris-agent"
-GO_CORE_MODULE = "github.com/LordCasser/solaris-agent/go"
-GO_MCP_MODULE = "github.com/LordCasser/solaris-agent/go/mcp"
+GO_CORE_MODULE_BASE = "github.com/LordCasser/solaris-agent/go"
+GO_MCP_MODULE_BASE = "github.com/LordCasser/solaris-agent/go/mcp"
 GO_MIN_VERSION = (1, 24)
 LICENSE_DIRS = ("typescript", "python", "rust", "go", "go/mcp")
 SEMVER = r"[0-9]+\.[0-9]+\.[0-9]+"
@@ -73,9 +73,16 @@ def _parse_go_mod_requires(cleaned):
     return requires
 
 
-def _check_go_modules():
+def _go_module_paths(spec_major):
+    if spec_major >= 2:
+        return f"{GO_CORE_MODULE_BASE}/v{spec_major}", f"{GO_MCP_MODULE_BASE}/v{spec_major}"
+    return GO_CORE_MODULE_BASE, GO_MCP_MODULE_BASE
+
+
+def _check_go_modules(spec_major):
+    go_core_module, go_mcp_module = _go_module_paths(spec_major)
     core_mod_text = load_text("go/go.mod")
-    _parse_go_mod_header("go/go.mod", core_mod_text, GO_CORE_MODULE)
+    _parse_go_mod_header("go/go.mod", core_mod_text, go_core_module)
     assert "modelcontextprotocol" not in core_mod_text.casefold(), (
         "go/go.mod: core Go module must not mention modelcontextprotocol"
     )
@@ -83,17 +90,17 @@ def _check_go_modules():
     assert core_sum.strip(), "go/go.sum: file is empty"
 
     mcp_mod_text = load_text("go/mcp/go.mod")
-    mcp_cleaned = _parse_go_mod_header("go/mcp/go.mod", mcp_mod_text, GO_MCP_MODULE)
+    mcp_cleaned = _parse_go_mod_header("go/mcp/go.mod", mcp_mod_text, go_mcp_module)
     assert re.search(r"^\s*replace(?:\s|\()", mcp_cleaned, re.M) is None, (
         "go/mcp/go.mod: must not contain any replace directive"
     )
-    core_reqs = [ver for mod, ver in _parse_go_mod_requires(mcp_cleaned) if mod == GO_CORE_MODULE]
+    core_reqs = [ver for mod, ver in _parse_go_mod_requires(mcp_cleaned) if mod == go_core_module]
     assert len(core_reqs) == 1, (
-        f"go/mcp/go.mod: expected exactly one require for {GO_CORE_MODULE}, found {len(core_reqs)}"
+        f"go/mcp/go.mod: expected exactly one require for {go_core_module}, found {len(core_reqs)}"
     )
     match = re.fullmatch(rf"v({SEMVER})", core_reqs[0])
     assert match is not None, (
-        f"go/mcp/go.mod: {GO_CORE_MODULE} require {core_reqs[0]!r} must match vX.Y.Z"
+        f"go/mcp/go.mod: {go_core_module} require {core_reqs[0]!r} must match vX.Y.Z"
     )
     mcp_sum = load_text("go/mcp/go.sum")
     assert mcp_sum.strip(), "go/mcp/go.sum: file is empty"
@@ -102,12 +109,12 @@ def _check_go_modules():
     go_work = load_text("go/go.work")
     work_cleaned = _strip_go_mod_comments(go_work)
     work_replaces = re.findall(
-        rf"^\s*replace\s+{re.escape(GO_CORE_MODULE)}\s+v({SEMVER})\s+=>\s+\.\s*$",
+        rf"^\s*replace\s+{re.escape(go_core_module)}\s+v({SEMVER})\s+=>\s+\.\s*$",
         work_cleaned,
         re.M,
     )
     assert work_replaces == [go_version], (
-        f"go/go.work: expected replace {GO_CORE_MODULE} v{go_version} => ., found {work_replaces!r}"
+        f"go/go.work: expected replace {go_core_module} v{go_version} => ., found {work_replaces!r}"
     )
     return go_version
 
@@ -216,7 +223,7 @@ def check(tag=None):
     for manifest, name in names.items():
         assert name == PACKAGE, f"{manifest}: package name {name!r} must be {PACKAGE!r}"
 
-    go_version = _check_go_modules()
+    go_version = _check_go_modules(spec_major)
 
     version_sources = {
         "typescript": ("typescript/package.json", required_text(npm, "version", "typescript/package.json")),

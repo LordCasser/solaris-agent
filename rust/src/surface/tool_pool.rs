@@ -620,6 +620,7 @@ pub(crate) struct AssembledTools {
     /// Full evaluated `SessionToolEntry` list (mounted system tools + all registered tools).
     pub session_entries: Vec<SessionToolEntry>,
     pub has_submit_output: bool,
+    pub has_recall_context: bool,
     pub has_search_tools: bool,
     pub can_spawn: bool,
     pub can_configure: bool,

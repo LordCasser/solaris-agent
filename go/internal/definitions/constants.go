@@ -77,6 +77,15 @@ const (
 	DefaultToolGroup = "default"
 )
 
+// Recall pagination and compaction anchor `<unit_spine>` sizing constants (`Profile.Context.Recall`).
+const (
+	DefaultRecallMaxPageBytes  = 16_384
+	MinRecallMaxPageBytes      = 2_048
+	MaxRecallMaxPageBytes      = 65_536
+	DefaultRecallSpineMaxBytes = 2_048
+	MaxRecallSpineMaxBytes     = 8_192
+)
+
 // Layer7NoticeNames lists transient trailing runtime event notices folded by protocol adapters.
 var Layer7NoticeNames = []string{
 	"task_board_notice",

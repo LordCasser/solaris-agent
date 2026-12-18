@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ==================== Test Fixtures ====================
@@ -1234,7 +1234,7 @@ func TestImplementationHashV7DriftVsZeroDriftExclusions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ComputeImplementationHash A: %v", err)
 	}
-	if infoA.Version != 7 || len(infoA.Hash) != 64 {
+	if infoA.Version != ImplementationDescriptorVersion || len(infoA.Hash) != 64 {
 		t.Fatalf("unexpected ImplementationInfo: %+v", infoA)
 	}
 
@@ -1246,21 +1246,21 @@ func TestImplementationHashV7DriftVsZeroDriftExclusions(t *testing.T) {
 		t.Fatalf("ComputeImplementationHash B: %v", err)
 	}
 	if infoA.Hash != infoB.Hash {
-		t.Fatalf("zero-drift changes altered v7 implementationHash: %s != %s", infoA.Hash, infoB.Hash)
+		t.Fatalf("zero-drift changes altered v8 implementationHash: %s != %s", infoA.Hash, infoB.Hash)
 	}
 
 	// Structural drift 1: changing core tool parameters MUST change hash!
 	snapDriftParam := buildSnap("instr A", strPtr("ws A"), "desc A", "usage A", "number", 3, false, false, false, false)
 	infoParam, _ := ComputeImplementationHash(snapDriftParam, seed)
 	if infoParam.Hash == infoA.Hash {
-		t.Fatalf("changing core tool parameter schema MUST change v7 implementationHash")
+		t.Fatalf("changing core tool parameter schema MUST change v8 implementationHash")
 	}
 
-	// Structural drift 2: changing Delegation.MaxOpenChildren (encoded as internal v7 key "maxActiveChildren") MUST change hash!
+	// Structural drift 2: changing Delegation.MaxOpenChildren (encoded as internal v8 key "maxOpenChildren") MUST change hash!
 	snapDriftChildren := buildSnap("instr A", strPtr("ws A"), "desc A", "usage A", "string", 5, false, false, false, false)
 	infoChildren, _ := ComputeImplementationHash(snapDriftChildren, seed)
 	if infoChildren.Hash == infoA.Hash {
-		t.Fatalf("changing Delegation.MaxOpenChildren MUST change v7 implementationHash")
+		t.Fatalf("changing Delegation.MaxOpenChildren MUST change v8 implementationHash")
 	}
 }
 

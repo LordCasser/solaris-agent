@@ -1,4 +1,4 @@
-/** Deterministic per-session structural implementation descriptor & SHA-256 hash (`version: 7`) + active-branch referential integrity checks. */
+/** Deterministic per-session structural implementation descriptor & SHA-256 hash (`version: 8`) + active-branch referential integrity checks. */
 import { createHash } from 'node:crypto';
 import type { ReasoningEffort } from '../definitions/configOptions.js';
 import type { ProfileDefinition } from '../definitions/profile.js';
@@ -27,7 +27,7 @@ function asciiCompare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Active-branch seeds used to compute structural implementation hash (`version: 7`). */
+/** Active-branch seeds used to compute structural implementation hash (`version: 8`). */
 export type ActiveBranchImplementationSeeds = {
   readonly rootProfileId: string;
   readonly seedProfileIds: readonly string[];
@@ -99,7 +99,7 @@ export function extractActiveBranchImplementationSeeds(
   };
 }
 
-/** Structural-only profile descriptor (v7): strips soft text, knowledge, limits, context, unused allowed models/profiles,
+/** Structural-only profile descriptor (v8): strips soft text, knowledge, limits, context, unused allowed models/profiles,
  *  instructionPresets, settlePresets/maxSettleBounces, and humanInteraction soft timeouts. */
 function structuralProfileDescriptor(profile: ProfileDefinition): Record<string, unknown> {
   return {
@@ -128,8 +128,7 @@ function structuralProfileDescriptor(profile: ProfileDefinition): Record<string,
       : {
           delegation: {
             maxDepth: profile.delegation.maxDepth,
-            // Internal v7 hash descriptor key stays `maxActiveChildren` for v0.19.0 v7 volume compatibility.
-            maxActiveChildren: profile.delegation.maxOpenChildren,
+            maxOpenChildren: profile.delegation.maxOpenChildren,
             ...(profile.delegation.defaultRetention === undefined
               ? {}
               : { defaultRetention: profile.delegation.defaultRetention }),
@@ -180,7 +179,7 @@ function structuralProfileDescriptor(profile: ProfileDefinition): Record<string,
   };
 }
 
-/** Structural-only core tool descriptor (v7): strips soft `description` and `usagePrompt`. */
+/** Structural-only core tool descriptor (v8): strips soft `description` and `usagePrompt`. */
 function structuralToolDescriptor(tool: ToolDefinition): Record<string, unknown> {
   const bg = declaredToolBackground(tool.background);
   return {
@@ -199,7 +198,7 @@ function structuralToolDescriptor(tool: ToolDefinition): Record<string, unknown>
   };
 }
 
-/** Compute structural implementation descriptor (`version: 7`) strictly over active-branch `seedProfileIds` and `boundModels`.
+/** Compute structural implementation descriptor (`version: 8`) strictly over active-branch `seedProfileIds` and `boundModels`.
  *  Excludes soft text, knowledge/skills, limits, context, unused models/profiles/presets, and dynamic `toolGroups`. */
 export function sessionImplementationDescriptor(params: {
   readonly rootProfileId: string;
@@ -244,7 +243,7 @@ export function sessionImplementationDescriptor(params: {
     .map(structuralToolDescriptor);
 
   return {
-    version: 7,
+    version: 8,
     rootProfileId,
     ...(missingProfiles.length === 0 ? {} : { missingProfiles }),
     boundModels,

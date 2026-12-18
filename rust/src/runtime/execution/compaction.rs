@@ -299,8 +299,8 @@ impl ConversationCompactor {
             .and_then(|o| o.focus)
             .filter(|f| !f.trim().is_empty());
 
-        let Some((model_opt, resolved_tools_mode)) =
-            session.with_state(|st| -> Result<Option<(Option<String>, SidebandToolsMode)>> {
+        let Some((model_opt, resolved_tools_mode, spine_max_bytes)) =
+            session.with_state(|st| -> Result<Option<(Option<String>, SidebandToolsMode, usize)>> {
                 let Some(conv) = st.get_conversation(conversation_id) else {
                     return Ok(None);
                 };
@@ -319,7 +319,8 @@ impl ConversationCompactor {
                 let tm = manual_tools_mode
                     .or_else(|| comp_cfg.and_then(|c| c.tools_mode))
                     .unwrap_or(SidebandToolsMode::Inherit);
-                Ok(Some((chosen_model, tm)))
+                let smb = profile.effective_recall_spine_max_bytes();
+                Ok(Some((chosen_model, tm, smb)))
             })?
         else {
             return Ok(None);
@@ -383,7 +384,8 @@ impl ConversationCompactor {
                 if cap.target_closed || cap.conv["lifecycle"].as_str() == Some("closed") {
                     return None;
                 }
-                let (units, _, _) = build_logical_units(cap.closed_msgs, cap.comp_view);
+                let cap_spine = cap.profile.effective_recall_spine_max_bytes();
+                let (units, _, _) = build_logical_units(cap.closed_msgs, cap.comp_view, cap_spine);
                 *snap_seq_cb.lock().unwrap() = Some(cap.snapshot_seq);
                 let mut started_ev = json!({
                     "type": "compaction_started",
@@ -412,6 +414,7 @@ impl ConversationCompactor {
                     cap.closed_msgs,
                     cap.comp_view,
                     cap.staged_events,
+                    cap_spine,
                 );
                 let full_est = (cap.estimate_wire_tokens)(&full_projected, &full_directive)
                     .unwrap_or(u64::MAX);
@@ -505,6 +508,7 @@ impl ConversationCompactor {
                     &now(),
                     prefix_meta.map(|(k, _)| k),
                     prefix_meta.map(|(_, seq)| seq),
+                    spine_max_bytes,
                 ) {
                     Ok(view) => {
                         *outcome_inner.lock().unwrap() =
@@ -781,7 +785,7 @@ impl ConversationCompactor {
                     conversation_id,
                     comp_view.as_ref(),
                 )?;
-                let (units, _, _) = build_logical_units(&msgs, comp_view.as_ref());
+                let (units, _, _) = build_logical_units(&msgs, comp_view.as_ref(), 0);
                 Ok(!units.is_empty())
             })
             .unwrap_or(false);

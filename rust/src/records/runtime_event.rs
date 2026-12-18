@@ -1,10 +1,12 @@
 //! Native runtime event (`role: "event"`) canonical 12-kind catalog, validation,
-//! materialization, and builders (Schema v7, Layer 1).
+//! materialization, and builders (Schema v8, Layer 1).
 //!
 //! All model-visible information MUST be encoded in `content` (and optional `parts`);
 //! `meta` is strictly for indexing/audit and is never serialized onto the LLM wire.
 //! `role: "event"` records MUST NEVER carry `synthetic`, `toolCalls`, `callId`, `callRef`,
 //! `name`, or `isError`.
+
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
@@ -310,39 +312,373 @@ pub(crate) fn materialize_staged_events_into_changes(
     count
 }
 
-/// Build the single transient `role: "event"` (`event: "compacted_context_anchor"`) message.
+/// Escape dynamic XML text nodes (`&`, `<`, `>`).
+pub(crate) fn xml_escape_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape dynamic XML attribute values (`&`, `<`, `>`, `"`).
+pub(crate) fn xml_escape_attr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Collapse runs of ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\x0B'`, `'\x0C'`, `'\r'`)
+/// to a single `' '` and trim leading/trailing ASCII whitespace.
+pub(crate) fn collapse_ascii_ws(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_ws = true;
+    for ch in input.chars() {
+        if matches!(ch, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r') {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            out.push(ch);
+            in_ws = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// UTF-8 safe prefix truncation: if `s.len() <= max_bytes` returns `s` verbatim;
+/// otherwise truncates to the largest UTF-8 char boundary `<= max_bytes - 3` and appends `"..."`.
+pub(crate) fn truncate_utf8_with_ellipsis(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    if max_bytes <= 3 {
+        let mut end = max_bytes.min(s.len());
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_owned();
+    }
+    let limit = max_bytes - 3;
+    let mut end = limit.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+fn extract_spine_msg_text(msg: &Value) -> String {
+    if let Some(c) = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return c.to_owned();
+    }
+    if let Some(parts) = msg.get("parts").and_then(Value::as_array) {
+        let mut texts = Vec::new();
+        let mut has_image = false;
+        for p in parts {
+            match p.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    if let Some(t) = p.get("text").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        texts.push(t);
+                    }
+                }
+                Some("image") => {
+                    has_image = true;
+                }
+                _ => {}
+            }
+        }
+        if !texts.is_empty() {
+            return texts.join(" ");
+        }
+        if has_image {
+            return "[image]".to_owned();
+        }
+    }
+    String::new()
+}
+
+fn format_leaf_spine_line(unit_id: &str, u_msgs: &[&Value]) -> Option<String> {
+    let first = *u_msgs.first()?;
+    let role = first["role"].as_str().unwrap_or_default();
+    if u_msgs.len() == 1 && role == "user" {
+        let collapsed = collapse_ascii_ws(&extract_spine_msg_text(first));
+        let trunc = truncate_utf8_with_ellipsis(&collapsed, 96);
+        return Some(format!(
+            "{} [user] \"{}\"",
+            xml_escape_text(unit_id),
+            xml_escape_text(&trunc)
+        ));
+    }
+    if u_msgs.len() == 1 && role == "event" {
+        let ev = first["event"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("runtime_event");
+        let collapsed = collapse_ascii_ws(&extract_spine_msg_text(first));
+        if collapsed.is_empty() {
+            return Some(format!(
+                "{} [event:{}]",
+                xml_escape_text(unit_id),
+                xml_escape_text(ev)
+            ));
+        }
+        let trunc = truncate_utf8_with_ellipsis(&collapsed, 72);
+        return Some(format!(
+            "{} [event:{}] \"{}\"",
+            xml_escape_text(unit_id),
+            xml_escape_text(ev),
+            xml_escape_text(&trunc)
+        ));
+    }
+    if role == "assistant"
+        && let Some(tcs) = first["toolCalls"].as_array()
+        && !tcs.is_empty()
+    {
+        let mut receipt_err_by_key: HashMap<&str, bool> = HashMap::new();
+        for m in &u_msgs[1..] {
+            if m["role"].as_str() == Some("tool") {
+                let is_err = m["isError"].as_bool() == Some(true);
+                if let Some(cr) = m["callRef"].as_str().filter(|s| !s.is_empty()) {
+                    receipt_err_by_key.insert(cr, is_err);
+                }
+                if let Some(cid) = m["callId"].as_str().filter(|s| !s.is_empty()) {
+                    receipt_err_by_key.insert(cid, is_err);
+                }
+            }
+        }
+        let mut raw_sigs: Vec<String> = Vec::with_capacity(tcs.len());
+        for tc in tcs {
+            let name = tc["name"].as_str().unwrap_or("tool");
+            let is_err = tc["callRef"]
+                .as_str()
+                .and_then(|k| receipt_err_by_key.get(k).copied())
+                .or_else(|| {
+                    tc["id"]
+                        .as_str()
+                        .and_then(|k| receipt_err_by_key.get(k).copied())
+                })
+                .unwrap_or(false);
+            if is_err {
+                raw_sigs.push(format!("{name}(err)"));
+            } else {
+                raw_sigs.push(name.to_owned());
+            }
+        }
+        let mut collapsed_sigs: Vec<String> = Vec::with_capacity(raw_sigs.len());
+        let mut idx = 0usize;
+        while idx < raw_sigs.len() {
+            let sig = &raw_sigs[idx];
+            let mut count = 1usize;
+            while idx + count < raw_sigs.len() && &raw_sigs[idx + count] == sig {
+                count += 1;
+            }
+            if count > 1 {
+                collapsed_sigs.push(format!("{sig}x{count}"));
+            } else {
+                collapsed_sigs.push(sig.clone());
+            }
+            idx += count;
+        }
+        let tools_str = truncate_utf8_with_ellipsis(&collapsed_sigs.join(", "), 80);
+        let lead_collapsed = collapse_ascii_ws(&extract_spine_msg_text(first));
+        if !lead_collapsed.is_empty() {
+            let lead = truncate_utf8_with_ellipsis(&lead_collapsed, 48);
+            return Some(format!(
+                "{} [tools: {}] \"{}\"",
+                xml_escape_text(unit_id),
+                xml_escape_text(&tools_str),
+                xml_escape_text(&lead)
+            ));
+        }
+        return Some(format!(
+            "{} [tools: {}]",
+            xml_escape_text(unit_id),
+            xml_escape_text(&tools_str)
+        ));
+    }
+    if role == "assistant" {
+        let collapsed = collapse_ascii_ws(&extract_spine_msg_text(first));
+        let trunc = truncate_utf8_with_ellipsis(&collapsed, 96);
+        return Some(format!(
+            "{} [assistant] \"{}\"",
+            xml_escape_text(unit_id),
+            xml_escape_text(&trunc)
+        ));
+    }
+    let collapsed = collapse_ascii_ws(&extract_spine_msg_text(first));
+    let trunc = truncate_utf8_with_ellipsis(&collapsed, 96);
+    Some(format!(
+        "{} [{}] \"{}\"",
+        xml_escape_text(unit_id),
+        xml_escape_text(role),
+        xml_escape_text(&trunc)
+    ))
+}
+
+/// Build the single transient `role: "event"` (`event: "compacted_context_anchor"`) message
+/// with XML-escaped `<compacted_context>` and proportionally capped projection-time `<unit_spine>`.
 pub(crate) fn build_compacted_context_anchor_event(
-    summary_id: &str,
-    start_unit_id: &str,
-    end_unit_id: &str,
-    summary: &str,
-    preserved_refs: &[String],
-    covered_unit_ids: &[String],
+    entry: &Value,
+    msg_by_idx: &BTreeMap<u64, &Value>,
+    spine_max_bytes: usize,
 ) -> Value {
-    let content = json!({
-        "scope": "replaced_history_only",
-        "summaryId": summary_id,
-        "coveredRange": {
-            "startUnitId": start_unit_id,
-            "endUnitId": end_unit_id,
-            "coveredUnits": covered_unit_ids,
-        },
-        "preservedRefs": preserved_refs,
-        "summary": summary,
-        "continuationNote": "Continue from this compacted summary. Call recall_context with summaryId/unitId if exact verbatim historical details are needed.",
-        "recallHint": {
-            "tool": "recall_context",
-            "summaryId": summary_id,
-            "coveredUnits": covered_unit_ids,
-        },
-    })
-    .to_string();
+    let summary_id = entry["summaryId"].as_str().unwrap_or_default();
+    let start_unit_id = entry["startUnitId"].as_str().unwrap_or_default();
+    let end_unit_id = entry["endUnitId"].as_str().unwrap_or_default();
+    let start_msg_index = entry["startMsgIndex"].as_u64().unwrap_or(0);
+    let end_msg_index = entry["endMsgIndex"].as_u64().unwrap_or(start_msg_index);
+    let summary = entry["summary"].as_str().unwrap_or_default();
+    let preserved_refs: Vec<String> = entry["preservedRefs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+
+    let header = format!(
+        "<compacted_context unit=\"{}\" units=\"{}..{}\" messages=\"{}..{}\" scope=\"replaced_history_only\">\n<summary>\n{}\n</summary>\n",
+        xml_escape_attr(summary_id),
+        xml_escape_attr(start_unit_id),
+        xml_escape_attr(end_unit_id),
+        start_msg_index,
+        end_msg_index,
+        xml_escape_text(summary),
+    );
+    let refs_part = if preserved_refs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<preserved_refs>{}</preserved_refs>\n",
+            xml_escape_text(&preserved_refs.join(", "))
+        )
+    };
+    let footer = "Use recall_context({ query }) to search compacted history, or recall_context({ startUnitId, endUnitId? }) to inspect specific units.\n</compacted_context>";
+    let base_anchor = format!("{header}{refs_part}{footer}");
+
+    let mut leaf_count = 0usize;
+    let mut spine_lines: Vec<String> = Vec::new();
+    if let Some(arr) = entry["unitRanges"].as_array() {
+        leaf_count = arr.len();
+        if spine_max_bytes > 0 {
+            for r in arr {
+                let Some(uid) = r["unitId"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let (Some(rs), Some(re)) = (r["startMsgIndex"].as_u64(), r["endMsgIndex"].as_u64())
+                else {
+                    continue;
+                };
+                let u_msgs: Vec<&Value> = (rs..=re)
+                    .filter_map(|idx| msg_by_idx.get(&idx).copied())
+                    .collect();
+                if let Some(line) = format_leaf_spine_line(uid, &u_msgs) {
+                    spine_lines.push(line);
+                }
+            }
+        }
+    }
+
+    let content = if spine_max_bytes == 0 || spine_lines.is_empty() {
+        base_anchor
+    } else {
+        let raw_slice: Vec<&Value> = (start_msg_index..=end_msg_index)
+            .filter_map(|idx| msg_by_idx.get(&idx).copied())
+            .collect();
+        let replaced_raw_bytes = serde_json::to_vec(&raw_slice).map_or(0, |b| b.len());
+        let base_anchor_bytes = base_anchor.len();
+        let effective_spine_bytes =
+            spine_max_bytes.min(replaced_raw_bytes.saturating_sub(base_anchor_bytes) * 30 / 100);
+        if effective_spine_bytes < 160 {
+            base_anchor
+        } else {
+            let n = spine_lines.len();
+            let open_tag = format!("<unit_spine count=\"{n}\">\n");
+            let close_tag = "\n</unit_spine>\n";
+            let full_spine = format!("{open_tag}{}{close_tag}", spine_lines.join("\n"));
+            if full_spine.len() <= effective_spine_bytes {
+                format!("{header}{refs_part}{full_spine}{footer}")
+            } else {
+                let build_sampled = |hc: usize, tc: usize| -> String {
+                    let omitted = n - hc - tc;
+                    let mut body: Vec<&str> = Vec::with_capacity(hc + tc + 1);
+                    for l in &spine_lines[..hc] {
+                        body.push(l.as_str());
+                    }
+                    let omit_line = if omitted > 0 {
+                        Some(format!(
+                            "... ({omitted} units omitted; use recall_context({{ query }}) to search) ..."
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(ref ol) = omit_line {
+                        body.push(ol.as_str());
+                    }
+                    for l in &spine_lines[n - tc..] {
+                        body.push(l.as_str());
+                    }
+                    format!("{open_tag}{}{close_tag}", body.join("\n"))
+                };
+                let mut head_count = 0usize;
+                let mut tail_count = 0usize;
+                while head_count + tail_count < n {
+                    let prefer_tail = tail_count * 2 <= head_count * 3;
+                    let (first_hc, first_tc, second_hc, second_tc) = if prefer_tail {
+                        (head_count, tail_count + 1, head_count + 1, tail_count)
+                    } else {
+                        (head_count + 1, tail_count, head_count, tail_count + 1)
+                    };
+                    if build_sampled(first_hc, first_tc).len() <= effective_spine_bytes {
+                        head_count = first_hc;
+                        tail_count = first_tc;
+                    } else if build_sampled(second_hc, second_tc).len() <= effective_spine_bytes {
+                        head_count = second_hc;
+                        tail_count = second_tc;
+                    } else {
+                        break;
+                    }
+                }
+                if head_count == 0 && tail_count == 0 {
+                    base_anchor
+                } else {
+                    let sampled = build_sampled(head_count, tail_count);
+                    format!("{header}{refs_part}{sampled}{footer}")
+                }
+            }
+        }
+    };
+
     let meta = json!({
         "scope": "replaced_history_only",
         "summaryId": summary_id,
         "startUnitId": start_unit_id,
         "endUnitId": end_unit_id,
-        "coveredUnits": covered_unit_ids,
+        "startMsgIndex": start_msg_index,
+        "endMsgIndex": end_msg_index,
+        "unitCount": leaf_count,
         "preservedRefs": preserved_refs,
     });
     build_runtime_event_message(
@@ -681,5 +1017,130 @@ mod tests {
         for forbidden in ["synthetic", "toolCalls", "callId", "callRef", "name", "isError"] {
             assert!(msg.get(forbidden).is_none(), "forbidden key {forbidden} present");
         }
+    }
+
+    #[test]
+    fn compacted_context_anchor_escapes_xml_formats_spine_and_enforces_proportional_and_sampling_caps() {
+        let msgs = vec![
+            json!({
+                "index": 0,
+                "role": "user",
+                "content": "Fix </compacted_context> & <summary> \"bug\"\nwith \x0B  spaces  ".to_owned() + &"x".repeat(400)
+            }),
+            json!({
+                "index": 1,
+                "role": "assistant",
+                "content": "Checking <files> & running\ttools",
+                "toolCalls": [
+                    {"id": "tc1", "callRef": "c1", "name": "read_file", "arguments": "{}"},
+                    {"id": "tc2", "callRef": "c2", "name": "read_file", "arguments": "{}"},
+                    {"id": "tc3", "callRef": "c3", "name": "run_cmd", "arguments": "{}"},
+                ]
+            }),
+            json!({"index": 2, "role": "tool", "callId": "tc1", "callRef": "c1", "name": "read_file", "content": "ok ".repeat(150), "isError": false}),
+            json!({"index": 3, "role": "tool", "callId": "tc2", "callRef": "c2", "name": "read_file", "content": "ok ".repeat(150), "isError": false}),
+            json!({"index": 4, "role": "tool", "callId": "tc3", "callRef": "c3", "name": "run_cmd", "content": "err ".repeat(150), "isError": true}),
+            json!({"index": 5, "role": "event", "event": "route_handoff", "content": "Switched to <model_b>"}),
+            json!({"index": 6, "role": "assistant", "content": "Resolved & verified <all>".to_owned() + &"y".repeat(200)}),
+        ];
+        let msg_by_idx: BTreeMap<u64, &Value> = msgs.iter().map(|m| (m["index"].as_u64().unwrap(), m)).collect();
+        let entry = json!({
+            "kind": "compact",
+            "summaryId": "c_1",
+            "startUnitId": "u_1",
+            "endUnitId": "u_4",
+            "startMsgIndex": 0,
+            "endMsgIndex": 6,
+            "summary": "Fixed <deadlock> & closed </summary>",
+            "preservedRefs": ["ref<1>", "ref&2"],
+            "unitRanges": [
+                {"unitId": "u_1", "startMsgIndex": 0, "endMsgIndex": 0},
+                {"unitId": "u_2", "startMsgIndex": 1, "endMsgIndex": 4},
+                {"unitId": "u_3", "startMsgIndex": 5, "endMsgIndex": 5},
+                {"unitId": "u_4", "startMsgIndex": 6, "endMsgIndex": 6},
+            ]
+        });
+
+        let anchor = build_compacted_context_anchor_event(&entry, &msg_by_idx, 2_048);
+        assert_eq!(anchor["role"], "event");
+        assert_eq!(anchor["event"], "compacted_context_anchor");
+        let text = anchor["content"].as_str().unwrap();
+        assert!(text.starts_with("<compacted_context unit=\"c_1\" units=\"u_1..u_4\" messages=\"0..6\" scope=\"replaced_history_only\">\n"));
+        // Dynamic summary & preservedRefs strictly XML-escaped (zero unescaped closing tags)
+        assert!(text.contains("Fixed &lt;deadlock&gt; &amp; closed &lt;/summary&gt;"));
+        assert!(text.contains("<preserved_refs>ref&lt;1&gt;, ref&amp;2</preserved_refs>"));
+        assert_eq!(text.matches("</compacted_context>").count(), 1);
+        // Spine lines match all 4 leaf shapes
+        assert!(text.contains("<unit_spine count=\"4\">\n"));
+        assert!(text.contains("u_1 [user] \"Fix &lt;/compacted_context&gt; &amp; &lt;summary&gt; \"bug\" with spaces "));
+        assert!(text.contains("u_2 [tools: read_filex2, run_cmd(err)] \"Checking &lt;files&gt; &amp; running tools\""));
+        assert!(text.contains("u_3 [event:route_handoff] \"Switched to &lt;model_b&gt;\""));
+        assert!(text.contains("u_4 [assistant] \"Resolved &amp; verified &lt;all&gt;"));
+
+        // spine_max_bytes == 0 omits <unit_spine> completely
+        let no_spine = build_compacted_context_anchor_event(&entry, &msg_by_idx, 0);
+        assert!(!no_spine["content"].as_str().unwrap().contains("<unit_spine"));
+
+        // Small raw payload where 30% net savings < 160 B omits <unit_spine>
+        let tiny_msgs = vec![
+            json!({"index": 0, "role": "user", "content": "hi"}),
+            json!({"index": 1, "role": "assistant", "content": "hello"}),
+        ];
+        let tiny_map: BTreeMap<u64, &Value> = tiny_msgs.iter().map(|m| (m["index"].as_u64().unwrap(), m)).collect();
+        let tiny_entry = json!({
+            "kind": "compact",
+            "summaryId": "c_1",
+            "startUnitId": "u_1",
+            "endUnitId": "u_2",
+            "startMsgIndex": 0,
+            "endMsgIndex": 1,
+            "summary": "Brief greeting",
+            "preservedRefs": [],
+            "unitRanges": [
+                {"unitId": "u_1", "startMsgIndex": 0, "endMsgIndex": 0},
+                {"unitId": "u_2", "startMsgIndex": 1, "endMsgIndex": 1},
+            ]
+        });
+        let tiny_anchor = build_compacted_context_anchor_event(&tiny_entry, &tiny_map, 2_048);
+        let tiny_txt = tiny_anchor["content"].as_str().unwrap();
+        assert!(!tiny_txt.contains("<unit_spine"));
+        assert!(!tiny_txt.contains("<preserved_refs>"));
+
+        // 40%/60% greedy head/tail sampling when many units exceed spine_max_bytes
+        let mut many_msgs = Vec::new();
+        let mut many_ranges = Vec::new();
+        for i in 0..30u64 {
+            many_msgs.push(json!({
+                "index": i,
+                "role": "user",
+                "content": format!("Unit {i:02} {}", "payload-token ".repeat(40))
+            }));
+            many_ranges.push(json!({
+                "unitId": format!("u_{}", i + 1),
+                "startMsgIndex": i,
+                "endMsgIndex": i
+            }));
+        }
+        let many_map: BTreeMap<u64, &Value> = many_msgs.iter().map(|m| (m["index"].as_u64().unwrap(), m)).collect();
+        let many_entry = json!({
+            "kind": "compact",
+            "summaryId": "c_1",
+            "startUnitId": "u_1",
+            "endUnitId": "u_30",
+            "startMsgIndex": 0,
+            "endMsgIndex": 29,
+            "summary": "Thirty units compacted.",
+            "preservedRefs": [],
+            "unitRanges": many_ranges,
+        });
+        let sampled_anchor = build_compacted_context_anchor_event(&many_entry, &many_map, 800);
+        let stxt = sampled_anchor["content"].as_str().unwrap();
+        assert!(stxt.contains("<unit_spine count=\"30\">\n"));
+        assert!(stxt.contains("units omitted; use recall_context({ query }) to search) ..."));
+        assert!(stxt.contains("u_1 [user]"));
+        assert!(stxt.contains("u_30 [user]"));
+        let spine_start = stxt.find("<unit_spine ").unwrap();
+        let spine_end = stxt.find("</unit_spine>\n").unwrap() + "</unit_spine>\n".len();
+        assert!(spine_end - spine_start <= 800, "sampled spine must respect cap");
     }
 }

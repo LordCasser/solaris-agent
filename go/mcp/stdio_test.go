@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
-	solarismcp "github.com/LordCasser/solaris-agent/go/mcp"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
+	solarismcp "github.com/LordCasser/solaris-agent/go/mcp/v2"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

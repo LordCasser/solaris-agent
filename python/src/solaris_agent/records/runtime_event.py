@@ -14,8 +14,9 @@ Replaces legacy paired ``synthetic: True`` tool exchanges in Schema v7:
 import json
 from typing import Any
 
+from ..definitions.profile import DEFAULT_RECALL_SPINE_MAX_BYTES
 from ..errors import ServiceError
-from ..util.json_copy import clone
+from ..util.json_copy import clone, sanitize_utf8, utf8_codepoint_prefix
 from ..util.time import now
 from .conversation import message_change
 
@@ -233,38 +234,308 @@ def build_transient_event(
     return msg
 
 
-def build_compaction_anchor_event(
+def xml_escape_text(s: str) -> str:
+    """Escape XML dynamic text nodes (``&``, ``<``, ``>``)."""
+    return sanitize_utf8(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def xml_escape_attr(s: str) -> str:
+    """Escape XML attribute values (``&``, ``<``, ``>``, ``\"``)."""
+    return (
+        sanitize_utf8(s)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def collapse_ascii_ws(s: str) -> str:
+    """Collapse runs of ASCII whitespace (space, tab, LF, VT, FF, CR) to single spaces and trim."""
+    out: list[str] = []
+    in_ws = False
+    for ch in s:
+        if ch in (" ", "\t", "\n", "\v", "\f", "\r"):
+            if out and not in_ws:
+                out.append(" ")
+                in_ws = True
+        else:
+            out.append(ch)
+            in_ws = False
+    if out and out[-1] == " ":
+        out.pop()
+    return "".join(out)
+
+
+def truncate_utf8_with_ellipsis(s: str, max_bytes: int) -> str:
+    """UTF-8 codepoint-safe prefix truncation with ``...`` suffix (strictly ``<= max_bytes`` bytes)."""
+    clean = sanitize_utf8(s)
+    if max_bytes <= 0 or not clean:
+        return ""
+    if len(clean.encode("utf-8")) <= max_bytes:
+        return clean
+    if max_bytes <= 3:
+        return utf8_codepoint_prefix(clean, max_bytes)
+    return utf8_codepoint_prefix(clean, max_bytes - 3) + "..."
+
+
+def _message_display_text(msg: dict[str, Any]) -> str:
+    content = msg.get("content")
+    if isinstance(content, str) and content:
+        return content
+    parts = msg.get("parts")
+    if isinstance(parts, list) and parts:
+        texts = [
+            p["text"]
+            for p in parts
+            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"]
+        ]
+        if texts:
+            return "\n".join(texts)
+        if any(isinstance(p, dict) and p.get("type") == "image" for p in parts):
+            return "[image]"
+    return ""
+
+
+def _render_spine_line(uid: str, u_msgs: list[dict[str, Any]]) -> str:
+    first = u_msgs[0]
+    role = first.get("role")
+    esc_uid = xml_escape_text(uid)
+
+    if len(u_msgs) == 1 and role == "user":
+        text = truncate_utf8_with_ellipsis(collapse_ascii_ws(_message_display_text(first)), 96)
+        return f'{esc_uid} [user] "{xml_escape_text(text)}"'
+
+    if len(u_msgs) == 1 and role == "event":
+        ev_name = str(first.get("event") or "runtime_event")
+        raw_text = collapse_ascii_ws(_message_display_text(first))
+        if raw_text:
+            trunc72 = truncate_utf8_with_ellipsis(raw_text, 72)
+            return f'{esc_uid} [event:{xml_escape_text(ev_name)}] "{xml_escape_text(trunc72)}"'
+        return f"{esc_uid} [event:{xml_escape_text(ev_name)}]"
+
+    if role == "assistant" and first.get("toolCalls"):
+        err_by_ref: dict[str, bool] = {}
+        err_by_id: dict[str, bool] = {}
+        for rm in u_msgs[1:]:
+            if rm.get("role") == "tool":
+                is_err = bool(rm.get("isError", False))
+                cref = rm.get("callRef")
+                cid = rm.get("callId")
+                if isinstance(cref, str) and cref:
+                    err_by_ref[cref] = is_err
+                if isinstance(cid, str) and cid:
+                    err_by_id[cid] = is_err
+
+        sigs: list[str] = []
+        for tc in first["toolCalls"]:
+            if not isinstance(tc, dict):
+                continue
+            tname = str(tc.get("name") or "tool")
+            cref = tc.get("callRef")
+            cid = tc.get("id")
+            failed = False
+            if isinstance(cref, str) and cref in err_by_ref:
+                failed = err_by_ref[cref]
+            elif isinstance(cid, str) and cid in err_by_id:
+                failed = err_by_id[cid]
+            sigs.append(f"{tname}(err)" if failed else tname)
+
+        collapsed: list[str] = []
+        i = 0
+        while i < len(sigs):
+            sig = sigs[i]
+            j = i + 1
+            while j < len(sigs) and sigs[j] == sig:
+                j += 1
+            count = j - i
+            collapsed.append(f"{sig}x{count}" if count > 1 else sig)
+            i = j
+
+        tools_str = truncate_utf8_with_ellipsis(", ".join(collapsed), 80)
+        lead_raw = collapse_ascii_ws(str(first.get("content") or ""))
+        if lead_raw:
+            lead = truncate_utf8_with_ellipsis(lead_raw, 48)
+            return f'{esc_uid} [tools: {xml_escape_text(tools_str)}] "{xml_escape_text(lead)}"'
+        return f"{esc_uid} [tools: {xml_escape_text(tools_str)}]"
+
+    if role == "assistant":
+        text = truncate_utf8_with_ellipsis(collapse_ascii_ws(_message_display_text(first)), 96)
+        return f'{esc_uid} [assistant] "{xml_escape_text(text)}"'
+
+    text = truncate_utf8_with_ellipsis(collapse_ascii_ws(_message_display_text(first)), 96)
+    return f'{esc_uid} [{xml_escape_text(str(role or "msg"))}] "{xml_escape_text(text)}"'
+
+
+def _build_spine_block(lines: list[str], effective_spine_bytes: int) -> str | None:
+    if not lines or effective_spine_bytes < 160:
+        return None
+    n = len(lines)
+    open_tag = f'<unit_spine count="{n}">'
+    close_tag = "</unit_spine>"
+
+    full_block = f"{open_tag}\n" + "\n".join(lines) + f"\n{close_tag}\n"
+    if len(full_block.encode("utf-8")) <= effective_spine_bytes:
+        return full_block
+
+    head: list[str] = []
+    tail_rev: list[str] = []
+
+    def _omission_line(omitted: int) -> str:
+        return f"... ({omitted} units omitted; use recall_context({{ query }}) to search) ..."
+
+    def _candidate_fits(cand_head: list[str], cand_tail_rev: list[str]) -> bool:
+        omitted = n - len(cand_head) - len(cand_tail_rev)
+        if omitted <= 0:
+            return False
+        body_lines = [*cand_head, _omission_line(omitted), *reversed(cand_tail_rev)]
+        block = f"{open_tag}\n" + "\n".join(body_lines) + f"\n{close_tag}\n"
+        return len(block.encode("utf-8")) <= effective_spine_bytes
+
+    while len(head) + len(tail_rev) + 1 < n:
+        pick_tail = len(tail_rev) * 2 <= len(head) * 3
+        first_side = "tail" if pick_tail else "head"
+        second_side = "head" if pick_tail else "tail"
+        added = False
+        for side in (first_side, second_side):
+            if side == "tail":
+                next_line = lines[n - 1 - len(tail_rev)]
+                cand_tail = [*tail_rev, next_line]
+                if _candidate_fits(head, cand_tail):
+                    tail_rev = cand_tail
+                    added = True
+                    break
+            else:
+                next_line = lines[len(head)]
+                cand_head = [*head, next_line]
+                if _candidate_fits(cand_head, tail_rev):
+                    head = cand_head
+                    added = True
+                    break
+        if not added:
+            break
+
+    if not head and not tail_rev:
+        return None
+
+    omitted = n - len(head) - len(tail_rev)
+    body_lines = [*head, _omission_line(omitted), *reversed(tail_rev)]
+    block = f"{open_tag}\n" + "\n".join(body_lines) + f"\n{close_tag}\n"
+    if len(block.encode("utf-8")) > effective_spine_bytes:
+        return None
+    return block
+
+
+def format_compacted_context_anchor(
+    entry: dict[str, Any],
+    raw_messages: list[dict[str, Any]] | dict[int, dict[str, Any]] | None = None,
     *,
-    summary_id: str,
-    start_unit_id: str,
-    end_unit_id: str,
-    summary: str,
-    preserved_refs: list[str] | tuple[str, ...] = (),
-    covered_unit_ids: list[str] | tuple[str, ...] = (),
+    spine_max_bytes: int = DEFAULT_RECALL_SPINE_MAX_BYTES,
+) -> str:
+    """Render deterministic XML-escaped ``<compacted_context>`` anchor with proportionally capped ``<unit_spine>``."""
+    summary_id = str(entry["summaryId"])
+    start_unit_id = str(entry["startUnitId"])
+    end_unit_id = str(entry["endUnitId"])
+    start_msg_index = int(entry["startMsgIndex"])
+    end_msg_index = int(entry["endMsgIndex"])
+    summary = str(entry.get("summary") or "")
+    preserved_refs = [str(r) for r in (entry.get("preservedRefs") or ()) if isinstance(r, str) and r]
+
+    header = (
+        f'<compacted_context unit="{xml_escape_attr(summary_id)}" '
+        f'units="{xml_escape_attr(start_unit_id)}..{xml_escape_attr(end_unit_id)}" '
+        f'messages="{start_msg_index}..{end_msg_index}" '
+        f'scope="replaced_history_only">'
+    )
+    summary_block = f"<summary>\n{xml_escape_text(summary)}\n</summary>"
+    refs_line = (
+        f"<preserved_refs>{xml_escape_text(', '.join(preserved_refs))}</preserved_refs>"
+        if preserved_refs
+        else None
+    )
+    footer = (
+        "Use recall_context({ query }) to search compacted history, "
+        "or recall_context({ startUnitId, endUnitId? }) to inspect specific units.\n"
+        "</compacted_context>"
+    )
+
+    prefix_parts = [header, summary_block]
+    if refs_line is not None:
+        prefix_parts.append(refs_line)
+    prefix_text = "\n".join(prefix_parts)
+    base_anchor = f"{prefix_text}\n{footer}"
+
+    if spine_max_bytes <= 0 or not raw_messages:
+        return base_anchor
+
+    if isinstance(raw_messages, dict):
+        msg_by_index = raw_messages
+    else:
+        msg_by_index = {m["index"]: m for m in raw_messages if isinstance(m, dict) and "index" in m}
+
+    raw_slice = [
+        msg_by_index[idx]
+        for idx in range(start_msg_index, end_msg_index + 1)
+        if idx in msg_by_index
+    ]
+    if not raw_slice:
+        return base_anchor
+
+    replaced_raw_bytes = len(
+        json.dumps(raw_slice, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    base_anchor_bytes = len(base_anchor.encode("utf-8"))
+    effective_spine_bytes = min(
+        spine_max_bytes,
+        int(max(0, replaced_raw_bytes - base_anchor_bytes) * 30 // 100),
+    )
+    if effective_spine_bytes < 160:
+        return base_anchor
+
+    unit_ranges = entry.get("unitRanges") or ()
+    lines: list[str] = []
+    if isinstance(unit_ranges, list):
+        for ur in unit_ranges:
+            if not isinstance(ur, dict):
+                continue
+            uid = ur.get("unitId")
+            s_idx = ur.get("startMsgIndex")
+            e_idx = ur.get("endMsgIndex")
+            if not isinstance(uid, str) or type(s_idx) is not int or type(e_idx) is not int:
+                continue
+            u_msgs = [msg_by_index[idx] for idx in range(s_idx, e_idx + 1) if idx in msg_by_index]
+            if not u_msgs:
+                continue
+            lines.append(_render_spine_line(uid, u_msgs))
+
+    spine_block = _build_spine_block(lines, effective_spine_bytes)
+    if spine_block is None:
+        return base_anchor
+    return f"{prefix_text}\n{spine_block}{footer}"
+
+
+def build_compaction_anchor_event(
+    entry: dict[str, Any],
+    raw_messages: list[dict[str, Any]] | dict[int, dict[str, Any]] | None = None,
+    *,
+    spine_max_bytes: int = DEFAULT_RECALL_SPINE_MAX_BYTES,
 ) -> dict[str, Any]:
-    """Build a single transient ``role: 'event'`` compaction anchor with ``scope: 'replaced_history_only'``."""
-    payload = {
-        "summaryId": summary_id,
-        "scope": "replaced_history_only",
-        "startUnitId": start_unit_id,
-        "endUnitId": end_unit_id,
-        "coveredRange": f"{start_unit_id}..{end_unit_id}",
-        "coveredUnits": list(covered_unit_ids),
-        "preservedRefs": list(preserved_refs),
-        "summary": summary,
-        "recallHint": (
-            f"Call recall_context with startUnitId='{start_unit_id}' "
-            f"and endUnitId='{end_unit_id}' to recover verbatim details."
-        ),
-    }
+    """Build a single transient ``role: 'event'`` compaction anchor with XML ``<compacted_context>`` and ``<unit_spine>``."""
+    content = format_compacted_context_anchor(
+        entry,
+        raw_messages,
+        spine_max_bytes=spine_max_bytes,
+    )
     return build_transient_event(
         event=EVENT_COMPACTED_CONTEXT_ANCHOR,
-        content=_compact_json(payload),
+        content=content,
         meta={
-            "summaryId": summary_id,
+            "summaryId": str(entry["summaryId"]),
             "scope": "replaced_history_only",
-            "startUnitId": start_unit_id,
-            "endUnitId": end_unit_id,
+            "startUnitId": str(entry["startUnitId"]),
+            "endUnitId": str(entry["endUnitId"]),
+            "startMsgIndex": int(entry["startMsgIndex"]),
+            "endMsgIndex": int(entry["endMsgIndex"]),
         },
     )
 

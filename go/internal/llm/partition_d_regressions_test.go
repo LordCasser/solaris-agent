@@ -15,14 +15,14 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/anthropic"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/chat"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/estimate"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/responses"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/anthropic"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/chat"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/estimate"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/responses"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
 )
 
 // ==================== D-P1-1: Queued SSE events drained on (n > 0, readErr != nil) ====================

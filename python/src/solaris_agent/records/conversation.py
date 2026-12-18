@@ -1,7 +1,7 @@
 """Orthogonal Conversation, Turn, Message, PendingDirective, Inbox, Overrides, and SessionMeta records.
 
 All keys follow the cross-language orthogonal namespace:
-  - ``session:meta`` (``schemaVersion = 7``)
+  - ``session:meta`` (``schemaVersion = 8``)
   - ``session:overrides`` (Layer 2 branch-scoped durable session overrides)
   - ``conversation:<cid>`` (with neutral ``toolPool``)
   - ``conv:<cid>:msg:<index>``
@@ -22,7 +22,7 @@ from ..definitions.tool import TOOL_NAME, is_reserved_tool_name, is_valid_group_
 from ..errors import ServiceError
 from ..util.json_copy import clone
 
-SESSION_SCHEMA_VERSION = 7
+SESSION_SCHEMA_VERSION = 8
 SESSION_META_KEY = "session:meta"
 SESSION_OVERRIDES_KEY = "session:overrides"
 CONVERSATION_PREFIX = "conversation:"
@@ -348,7 +348,7 @@ def load_session_overrides(records: dict[str, Any]) -> dict[str, dict[str, str]]
 
 
 def check_session_schema_version(records: dict[str, Any]) -> None:
-    """Validate ``session:meta.schemaVersion == 6`` strictly BEFORE parsing any ``conversation:*`` record."""
+    """Validate ``session:meta.schemaVersion == 8`` strictly BEFORE parsing any ``conversation:*`` record."""
     meta = records.get(SESSION_META_KEY)
     if not isinstance(meta, dict):
         raise ServiceError("corrupt-session", 503)
@@ -470,9 +470,11 @@ def load_active_window_messages(
     records: dict[str, Any],
     cid: str,
     compaction_view: dict[str, Any] | None,
+    *,
+    include_compacted: bool = False,
 ) -> list[dict[str, Any]]:
-    """Load only messages needed for active model context (kept spans + uncompacted tail)."""
-    if not isinstance(compaction_view, dict):
+    """Load messages needed for active model context (including compacted spans when ``include_compacted=True`` for ``<unit_spine>``)."""
+    if not isinstance(compaction_view, dict) or include_compacted:
         return load_conversation_messages(records, cid)
     covered_through = compaction_view.get("coveredThroughMsgIndex", -1)
     needed_indices: set[int] = set()

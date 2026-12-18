@@ -92,6 +92,7 @@ pub(super) enum StepSamplingOutcome {
     ToolBatch {
         req_ref: String,
         batch_entries: Vec<BatchEntry>,
+        remaining_input_tokens: i64,
     },
     Reply {
         text: String,
@@ -289,9 +290,13 @@ impl ConversationTurnDriver {
                     has_compact,
                     has_bg,
                 );
-                let raw_msgs = st
-                    .journal
-                    .load_conversation_active_window_messages(&self.cid, live_comp.as_ref())?;
+                let spine_max_bytes = profile.effective_recall_spine_max_bytes();
+                let raw_msgs = if live_comp.is_some() && spine_max_bytes > 0 {
+                    st.journal.load_conversation_messages(&self.cid)?
+                } else {
+                    st.journal
+                        .load_conversation_active_window_messages(&self.cid, live_comp.as_ref())?
+                };
                 let loaded_ids: Vec<String> = active_binding["loadedSkills"]
                     .as_array()
                     .into_iter()
@@ -335,6 +340,7 @@ impl ConversationTurnDriver {
                     model_supports_image(&model_entry),
                     Some(&model_key),
                     Some(&active_binding_hash),
+                    spine_max_bytes,
                 )?;
                 let layer7_notices = build_layer7_notices(
                     &st.journal,
@@ -1437,9 +1443,12 @@ impl ConversationTurnDriver {
         self.clear_active_and_cancelled_partial_output();
 
         if !batch_entries.is_empty() {
+            let remaining_input_tokens =
+                (budget.available_input_tokens as i64).saturating_sub(step_built.est_tokens as i64);
             Ok(StepSamplingOutcome::ToolBatch {
                 req_ref,
                 batch_entries,
+                remaining_input_tokens,
             })
         } else {
             Ok(StepSamplingOutcome::Reply {

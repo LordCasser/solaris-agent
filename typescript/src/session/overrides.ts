@@ -206,7 +206,10 @@ export function listSessionTools(
           cid,
           id => ctx.firstCommitSeq(id),
         ),
-        hasCompactedHistory: ctx.activeCompactionViewOf(cid) !== null,
+        hasCompactedHistory: (() => {
+          const v = ctx.activeCompactionViewOf(cid);
+          return v !== null && v.entries.some(e => e.kind === 'compact');
+        })(),
         hasAnyDescendants: ctx.registry.hasAnyDescendants(cid),
         hasActiveBackgroundTasks: ctx.backgroundTasks.hasActiveForConversation(cid),
         hasInboxArtifacts: hasConversationInboxArtifacts(branchRecords, cid),

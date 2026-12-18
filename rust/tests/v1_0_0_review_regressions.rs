@@ -316,7 +316,7 @@ async fn item9_reparent_rejects_subtree_with_closed_descendant_and_zero_mutation
 /// descendant's `depth`/`remainingDepth` identically and restore `is_point_ready == true`.
 #[tokio::test]
 async fn item10_wide_reparent_chunked_barrier_and_crash_recovery_convergence() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 7);
+    assert_eq!(SESSION_SCHEMA_VERSION, 8);
 
     let dir = TempDir::new().unwrap();
     let mut p_worker = ProfileOptions::new("worker", "Wide tree worker", "prov/fast");

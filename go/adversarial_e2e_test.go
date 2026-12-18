@@ -19,7 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
 )
 
 // ==================== Local Deterministic Protocol Helpers ====================
@@ -4051,10 +4051,6 @@ func TestV1_1_0_UpstreamErrorDiagnosticsAndOverflowParity(t *testing.T) {
 				}
 			}
 			switch {
-			case strings.Contains(lastContent, "TURN1_SEED"):
-				sseReply(w, "Seeded turn 1 history.")
-			case strings.Contains(lastContent, "TURN2_SEED"):
-				sseReply(w, "Seeded turn 2 history.")
 			case strings.Contains(lastContent, "TRIGGER_INVALID_REQUEST_OVERFLOW"):
 				if overflowInjected.CompareAndSwap(false, true) {
 					w.Header().Set("Content-Type", "application/json")
@@ -4067,6 +4063,10 @@ func TestV1_1_0_UpstreamErrorDiagnosticsAndOverflowParity(t *testing.T) {
 					return
 				}
 				sseReply(w, "Recovered after invalid_request overflow compaction!")
+			case strings.Contains(lastContent, "TURN2_SEED"):
+				sseReply(w, "Seeded turn 2 history.")
+			case strings.Contains(lastContent, "TURN1_SEED"):
+				sseReply(w, "Seeded turn 1 history.")
 			default:
 				w.WriteHeader(http.StatusInternalServerError)
 			}

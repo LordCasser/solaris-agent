@@ -1371,7 +1371,7 @@ test('v1.2.0 S13: AgentServerOptions.watch is excluded from implementationHash v
     },
   };
 
-  assert.equal(SESSION_SCHEMA_VERSION, 7);
+  assert.equal(SESSION_SCHEMA_VERSION, 8);
 
   const server1 = await createAgentServer({
     dataDir: dir,

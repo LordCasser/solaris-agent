@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // v150GatedStream yields initial events immediately, signals `readyCh` once every initial event
@@ -1459,8 +1459,8 @@ func TestV150_ForkRewindStagedEventsAndImplHashInvariance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("View before: %v", err)
 	}
-	if viewBefore.SchemaVersion != 7 {
-		t.Fatalf("SchemaVersion = %d, want 7", viewBefore.SchemaVersion)
+	if viewBefore.SchemaVersion != solarisagent.SessionSchemaVersion {
+		t.Fatalf("SchemaVersion = %d, want %d", viewBefore.SchemaVersion, solarisagent.SessionSchemaVersion)
 	}
 	boundHashBefore, _ := viewBefore.Implementation["boundHash"].(string)
 	if boundHashBefore == "" {

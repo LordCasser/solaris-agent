@@ -518,6 +518,9 @@ def extract_call_meta(key: str, val: dict[str, Any], change_index: int) -> dict[
         if isinstance(cont.get("artifactRef"), str) and cont["artifactRef"]:
             cont_art_ref = cont["artifactRef"]
             entry["continuationArtifactRef"] = cont_art_ref
+        cont_bytes = _safe_nonneg_int(cont.get("bytes"))
+        if cont_bytes is not None:
+            entry["continuationBytes"] = cont_bytes
 
     ev = val.get("evidence")
     ev_art_ref: str | None = None
@@ -526,13 +529,24 @@ def extract_call_meta(key: str, val: dict[str, Any], change_index: int) -> dict[
         entry["evidenceArtifactRef"] = ev_art_ref
 
     raw_args = val.get("rawArguments")
-    arg_ref = _extract_artifact_ref_stub(
-        raw_args,
-        alt_key="argumentsRef",
-        min_bytes=_INLINE_ARGUMENT_BYTES,
-    )
-    if arg_ref is not None:
-        entry["argsArtifactRef"] = arg_ref
+    if val.get("argumentsOversized") is True:
+        entry["argumentsOversized"] = True
+        ov_bytes = _safe_nonneg_int(val.get("argumentsBytes"))
+        if ov_bytes is not None:
+            entry["argumentsBytes"] = ov_bytes
+    else:
+        arg_ref = _extract_artifact_ref_stub(
+            raw_args,
+            alt_key="argumentsRef",
+            min_bytes=_INLINE_ARGUMENT_BYTES,
+        )
+        if arg_ref is not None:
+            entry["argsArtifactRef"] = arg_ref
+            arg_bytes = _safe_nonneg_int(raw_args.get("bytes")) if isinstance(raw_args, dict) else None
+            if arg_bytes is not None:
+                entry["argumentsBytes"] = arg_bytes
+        elif isinstance(raw_args, str):
+            entry["argumentsBytes"] = len(raw_args.encode("utf-8"))
 
     prepared = val.get("prepared")
     prep_ref = _extract_artifact_ref_stub(

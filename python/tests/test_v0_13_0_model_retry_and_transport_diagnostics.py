@@ -137,12 +137,12 @@ async def _start_raw_http_server(
 
 
 def test_v0_13_0_version_invariants_and_model_retry_schema(tmp_path: Path) -> None:
-    assert __version__ == "1.5.0"
-    assert SESSION_SCHEMA_VERSION == 7
-    assert INDEX_VERSION == 9
+    assert __version__ == "2.0.0"
+    assert SESSION_SCHEMA_VERSION == 8
+    assert INDEX_VERSION == 10
 
     pyproject = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "1.5.0"' in pyproject
+    assert 'version = "2.0.0"' in pyproject
     assert "dependencies = []" in pyproject
 
     # Valid camelCase & snake_case normalization
@@ -1414,11 +1414,11 @@ def test_sideband_probe_compaction_recall_retry_and_sleep_cancel_guard(tmp_path:
             id="main",
             instructions="I",
             models={"default": "prov/fast"},
-            context={"compaction": {}, "recall": {"synthesis": True}},
+            context={"compaction": {}},
             limits={"modelRetry": {"maxAttempts": 3, "initialDelayMs": 0, "maxDelayMs": 0}},
         )
 
-        # Clean exact scripted test for sideband, probe, compaction, and recall!
+        # Clean exact scripted test for sideband, probe, and compaction retries (recall_context is pure local, 0 LLM calls)!
         proto2 = ScriptedRetryProto([
             {"text": "u0-reply"},
             {"text": "u1-reply"},
@@ -1431,10 +1431,8 @@ def test_sideband_probe_compaction_recall_retry_and_sleep_cancel_guard(tmp_path:
             # compaction retry
             ModelError("incomplete-stream", retryable=True, details={"elapsedMs": 9}),
             {"text": comp_plan},
-            # Turn 3 triggers recall_context synthesis retry
-            {"text": "", "stop": "tools", "toolCalls": [{"id": "rc1", "name": "recall_context", "arguments": json.dumps({"startUnitId": "u_1", "endUnitId": "u_2", "question": "what was in u_1?"})}]},
-            ModelError("transport", retryable=True, details={"transport": {"source": "send-exception", "elapsedMs": 4}}),
-            {"text": "recalled-answer"},
+            # Turn 3 triggers pure local recall_context (0 extra LLM calls)
+            {"text": "", "stop": "tools", "toolCalls": [{"id": "rc1", "name": "recall_context", "arguments": json.dumps({"startUnitId": "u_1", "endUnitId": "u_2"})}]},
             {"text": "turn3-done"},
         ])
         srv2 = create_agent_server(
@@ -1471,7 +1469,7 @@ def test_sideband_probe_compaction_recall_retry_and_sleep_cancel_guard(tmp_path:
             await w.aclose()
             ar_evs = [e for e in evs if e.get("type") == "attempt_retry"]
             purposes = [e["purpose"] for e in ar_evs]
-            assert purposes == ["sideband", "probe", "compaction", "recall"]
+            assert purposes == ["sideband", "probe", "compaction"]
             for ev in ar_evs:
                 # Non-turn purposes MUST omit turnId (never None!) and have hadDelta == False
                 assert "turnId" not in ev

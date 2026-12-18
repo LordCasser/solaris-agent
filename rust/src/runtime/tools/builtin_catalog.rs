@@ -64,14 +64,59 @@ pub(crate) fn build_read_artifact_tool() -> ToolDefinition {
 pub(crate) fn build_recall_context_tool() -> ToolDefinition {
     builtin_stub(
         "recall_context",
-        "Recover verbatim or synthesized details from previously compacted context units.",
+        "Inspect compacted conversation history deterministically in three mutually exclusive modes: \
+         (1) Search compacted units with { query, cursor?, limit? }; \
+         (2) Read closed unit range with { startUnitId, endUnitId?, detail?, limit? }; \
+         (3) Read exact UTF-8 byte slice of a message or tool-call arguments with { messageIndex, callId?, offset?, limit? }.",
         json!({
             "type": "object",
-            "required": ["startUnitId", "endUnitId"],
+            "additionalProperties": false,
             "properties": {
-                "startUnitId": {"type": "string", "minLength": 1},
-                "endUnitId": {"type": "string", "minLength": 1},
-                "question": {"type": "string"},
+                "query": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Search keywords, code identifiers, or '*' to list compacted units (Search mode). Mutually exclusive with startUnitId and messageIndex."
+                },
+                "cursor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Opaque pagination cursor returned by a previous Search mode response (valid with query only)."
+                },
+                "startUnitId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Starting unit ID (u_<N> or c_<N>) to read (Range mode). Mutually exclusive with query and messageIndex."
+                },
+                "endUnitId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional ending unit ID (u_<N> or c_<N>); defaults to startUnitId (valid with startUnitId only)."
+                },
+                "detail": {
+                    "type": "string",
+                    "enum": ["compact", "full"],
+                    "description": "Payload detail level in Range mode: 'compact' (default, folds large tool outputs/messages with resumeOffset) or 'full'."
+                },
+                "messageIndex": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "0-based physical message index on the active branch to slice losslessly (MessageSlice mode). Mutually exclusive with query and startUnitId."
+                },
+                "callId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional tool call ID on an assistant message to slice its authoritative rawArguments (valid with messageIndex only)."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "0-based UTF-8 byte offset to start reading from (valid with messageIndex only; defaults to 0)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum hits (Search: default 8, max 20), units (Range: default 8, max 20), or UTF-8 bytes (MessageSlice: clamped to effective page budget)."
+                }
             }
         }),
         "recall",

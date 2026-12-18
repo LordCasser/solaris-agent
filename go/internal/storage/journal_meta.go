@@ -4,7 +4,7 @@ import (
 	"maps"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
 )
 
 // CalibrationSlot is the pure O(1) physical storage calibration sample for one

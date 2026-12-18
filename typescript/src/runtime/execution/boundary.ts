@@ -2,6 +2,7 @@
 import {
   DEFAULT_BACKGROUND_TRIGGER_RATIO,
   DEFAULT_BLOCKING_LIMIT_RATIO,
+  DEFAULT_RECALL_SPINE_MAX_BYTES,
   resolveEffectiveMaxSessionTokens,
   type ProfileDefinition,
 } from '../../definitions/profile.js';
@@ -249,7 +250,7 @@ export function assembleDriverCapabilities(
     workspaceInstructions: surface.workspaceInstructions,
     admittedDeferredTools: admittedOrdered,
     includeDeferredToolCatalog,
-    hasCompactedHistory: activeView !== null,
+    hasCompactedHistory: activeView !== null && activeView.entries.some(e => e.kind === 'compact'),
     hasAnyDescendants: ctx.host.hasAnyDescendants(),
     hasActiveBackgroundTasks: ctx.host.backgroundTasks.hasActiveForConversation(ctx.host.conversationId),
     hasInboxArtifacts: hasTransferredArtifacts(ctx.host.records, ctx.host.conversationId),
@@ -267,7 +268,10 @@ export function captureDriverSidebandSnapshot(
   if (conv === undefined) {
     throw new ServiceError('conversation-not-found', 404, { conversationId: ctx.host.conversationId });
   }
-  const caps = assembleDriverCapabilities(ctx, conv, undefined, includeDeferredToolCatalog);
+  const surface = ctx.effectiveTurnSurface();
+  const profile = ctx.activeProfile(surface);
+  const spineMaxBytes = profile.context?.recall?.spineMaxBytes ?? DEFAULT_RECALL_SPINE_MAX_BYTES;
+  const caps = assembleDriverCapabilities(ctx, conv, surface, includeDeferredToolCatalog);
   const activeView = ctx.host.getActiveCompactionView(conv.conversationId);
   const rawMessages = loadActiveWindowMessages(ctx.host.records, conv.conversationId, activeView);
   const maxClosedIndex = latestClosedMessageIndex(ctx.host.records, conv.conversationId, rawMessages);
@@ -276,6 +280,10 @@ export function captureDriverSidebandSnapshot(
     closedRaw,
     activeView,
     idx => ctx.host.firstCommitSeq(`conv:${conv.conversationId}:msg:${idx}`) ?? (idx + 1),
+    {
+      spineMaxBytes,
+      spineSource: { conversationId: conv.conversationId, records: ctx.host.records },
+    },
   );
   const closedMessages: StoredMessage[] = [];
   for (const unit of derived.units) {
@@ -319,7 +327,10 @@ export function computeDriverContextBudget(ctx: DriverExecutionContext): Context
   const caps = ctx.assembleCapabilities(conv, surface);
   const activeView = ctx.host.getActiveCompactionView(conv.conversationId);
   const rawMessages = loadActiveWindowMessages(ctx.host.records, conv.conversationId, activeView);
-  const projected = projectEffectiveMessages(rawMessages, activeView);
+  const projected = projectEffectiveMessages(rawMessages, activeView, {
+    spineMaxBytes: profile.context?.recall?.spineMaxBytes ?? DEFAULT_RECALL_SPINE_MAX_BYTES,
+    spineSource: { conversationId: conv.conversationId, records: ctx.host.records },
+  });
   const logical = buildConversationMessages(projected);
   const messages: ModelMessage[] = [
     { role: 'system', content: caps.systemPrefix },
@@ -818,7 +829,7 @@ export async function executeBoundaryCommit(
         if (activeView === null) return true;
         if (idx > activeView.coveredThroughMsgIndex) return true;
         return activeView.entries.some(
-          entry => entry.action === 'keep' && idx >= entry.startMsgIndex && idx <= entry.endMsgIndex,
+          entry => entry.kind === 'keep' && idx >= entry.startMsgIndex && idx <= entry.endMsgIndex,
         );
       };
       const readMsg = (idx: number): StoredMessage | undefined => {
@@ -940,7 +951,10 @@ export async function prepareFrozenRequest(
     const capabilities = ctx.assembleCapabilities(latestConv, surface);
     const activeView = ctx.host.getActiveCompactionView(cid);
     const rawMessages = loadActiveWindowMessages(ctx.host.records, cid, activeView);
-    const projected = projectEffectiveMessages(rawMessages, activeView);
+    const projected = projectEffectiveMessages(rawMessages, activeView, {
+      spineMaxBytes: latestProfile.context?.recall?.spineMaxBytes ?? DEFAULT_RECALL_SPINE_MAX_BYTES,
+      spineSource: { conversationId: cid, records: ctx.host.records },
+    });
     const logical = buildConversationMessages(projected);
     const messages: ModelMessage[] = [
       { role: 'system', content: capabilities.systemPrefix },

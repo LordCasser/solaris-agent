@@ -17,16 +17,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/errorpolicy"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/errorpolicy"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ==================== Test Infrastructure ====================
@@ -1034,10 +1034,10 @@ func TestSidebandCommitCompactionViewAndSetConversationMeta(t *testing.T) {
 				CoveredThroughMsgIndex: 3,
 				Entries: []records.CompactionViewEntry{
 					{
-						Action:        "compact",
-						FromUnitID:    "u_1",
-						ToUnitID:      "u_4",
-						SummaryUnitID: "c_1",
+						Kind:          "compact",
+						StartUnitID:   "u_1",
+						EndUnitID:     "u_4",
+						SummaryID:     "c_1",
 						StartMsgIndex: 0,
 						EndMsgIndex:   3,
 						Summary:       "Compacted turns 1 and 2.",
@@ -1179,10 +1179,19 @@ func TestSidebandAbortIfOverBudget(t *testing.T) {
 		return nil
 	})
 
+	// Legacy "recall" sideband purpose MUST be rejected in v2.0.0.
+	if _, recErr := RunSideband(t.Context(), core, SidebandOptions{
+		ConversationID: "main",
+		Purpose:        "recall",
+		Prompt:         "legacy recall",
+	}); recErr == nil {
+		t.Fatal("expected legacy sideband Purpose=\"recall\" to be rejected in v2.0.0")
+	}
+
 	// Huge prompt far exceeding tiny contextTokens (512 - 256 - headroom -> avail = 128).
 	res, err := RunSideband(t.Context(), core, SidebandOptions{
 		ConversationID:    "main",
-		Purpose:           "recall",
+		Purpose:           "sideband",
 		Prompt:            strings.Repeat("over-budget-content ", 200),
 		AbortIfOverBudget: true,
 	})
@@ -1266,7 +1275,7 @@ func TestSidebandAbortIfOverBudget(t *testing.T) {
 	borderlinePrompt := strings.Repeat("token-text-padding ", 1_000) // ~19_000 bytes -> ~6333 raw tokens
 	resCal, err := RunSideband(t.Context(), coreCal, SidebandOptions{
 		ConversationID:    "main",
-		Purpose:           "recall",
+		Purpose:           "sideband",
 		Prompt:            borderlinePrompt,
 		AbortIfOverBudget: true,
 	})
@@ -1915,7 +1924,7 @@ func TestSidebandSessionShutdownCleanupAndMultiGenCompaction(t *testing.T) {
 				CoveredThroughSeq:      out.SnapshotSeq,
 				CoveredThroughMsgIndex: 1,
 				Entries: []records.CompactionViewEntry{
-					{Action: "compact", FromUnitID: "u_1", ToUnitID: "u_2", SummaryUnitID: "c_1", StartMsgIndex: 0, EndMsgIndex: 1, Summary: "gen1"},
+					{Kind: "compact", StartUnitID: "u_1", EndUnitID: "u_2", SummaryID: "c_1", StartMsgIndex: 0, EndMsgIndex: 1, Summary: "gen1"},
 				},
 			}); err != nil {
 				return err
@@ -1927,7 +1936,7 @@ func TestSidebandSessionShutdownCleanupAndMultiGenCompaction(t *testing.T) {
 				CoveredThroughSeq:      out.SnapshotSeq + 1,
 				CoveredThroughMsgIndex: 3,
 				Entries: []records.CompactionViewEntry{
-					{Action: "compact", FromUnitID: "c_1", ToUnitID: "u_4", SummaryUnitID: "c_2", StartMsgIndex: 0, EndMsgIndex: 3, Summary: "gen2"},
+					{Kind: "compact", StartUnitID: "c_1", EndUnitID: "u_4", SummaryID: "c_2", StartMsgIndex: 0, EndMsgIndex: 3, Summary: "gen2"},
 				},
 			})
 		},
@@ -2452,10 +2461,10 @@ func TestB_P1_29_And_P2_5_AtomicStage3CommitRollbackAndCommitSeq(t *testing.T) {
 					CoveredThroughMsgIndex: 1,
 					Entries: []records.CompactionViewEntry{
 						{
-							Action:        "compact",
-							FromUnitID:    "u_1",
-							ToUnitID:      "u_2",
-							SummaryUnitID: "c_1",
+							Kind:          "compact",
+							StartUnitID:   "u_1",
+							EndUnitID:     "u_2",
+							SummaryID:     "c_1",
 							StartMsgIndex: 0,
 							EndMsgIndex:   1,
 							Summary:       "atomic summary",

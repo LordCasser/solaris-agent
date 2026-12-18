@@ -1399,7 +1399,7 @@ def test_recall_presend_budget_fallback_and_sideband_on_complete_throw(tmp_path:
                     "toolCalls": [{
                         "id": "rc_1",
                         "name": "recall_context",
-                        "arguments": json.dumps({"startUnitId": "u_1", "endUnitId": "u_2", "question": "Summarize?"}),
+                        "arguments": json.dumps({"startUnitId": "u_1", "endUnitId": "u_2"}),
                     }],
                 }
             return {"text": "done", "stop": "stop"}
@@ -1419,7 +1419,7 @@ def test_recall_presend_budget_fallback_and_sideband_on_complete_throw(tmp_path:
             id="main",
             instructions="recall",
             models={"default": "prov/big", "allowed": ["prov/big", "prov/small"]},
-            context={"compaction": {}, "recall": {"synthesis": True}},
+            context={"compaction": {}},
         )
         proto = MockProtocol(script)
         srv = create_agent_server(data_dir=tmp_path, providers=[prov], profiles=[prof], protocol=proto)
@@ -1438,12 +1438,12 @@ def test_recall_presend_budget_fallback_and_sideband_on_complete_throw(tmp_path:
             await sess.submit("trigger-recall")
             await sess.when_idle()
 
-            # Zero recall LLM requests were sent; tool receipt fell back smoothly to verbatim / p1.!
+            # Zero recall LLM requests were sent; tool receipt returned bounded pure-local Range JSON!
             assert recall_calls["n"] == 0
             tool_msgs = [m for m in sess.messages("main") if m.get("role") == "tool" and m.get("name") == "recall_context"]
             assert len(tool_msgs) == 1
             parsed_rc = json.loads(tool_msgs[0]["content"])
-            assert parsed_rc["mode"] == "verbatim"
+            assert parsed_rc["mode"] == "range"
 
             # Sideband on_complete throwing exception MUST preserve committed request.result + attempt(succeeded)
             # AND keep point_ready() == True!

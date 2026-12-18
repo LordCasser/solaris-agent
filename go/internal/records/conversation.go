@@ -1,4 +1,4 @@
-// Package records defines Schema v7 orthogonal journal key spaces, durable record DTOs,
+// Package records defines Schema v8 orthogonal journal key spaces, durable record DTOs,
 // pure validation/projection helpers, and usage-statistics@1.0.0 aggregation (Layer 1).
 //
 // Layer 1 strictly forbids OS, network, process, or syscall I/O imports.
@@ -9,14 +9,14 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 const (
-	// SessionSchemaVersion is the persisted journal schema version (Schema v7).
-	SessionSchemaVersion uint64 = 7
+	// SessionSchemaVersion is the persisted journal schema version (Schema v8).
+	SessionSchemaVersion uint64 = 8
 	// RootConversationID is the canonical root conversation identifier.
 	RootConversationID = "main"
 	// MaxConversationMetadataBytes caps serialized conversation metadata (16 KiB).
@@ -178,7 +178,7 @@ func ParseConversationToolPool(v any) (*ConversationToolPool, error) {
 	}
 }
 
-// ConversationRecord is the durable `conversation:<cid>` record in Schema v7.
+// ConversationRecord is the durable `conversation:<cid>` record in Schema v8.
 type ConversationRecord struct {
 	ConversationID  string                    `json:"conversationId"`
 	ParentID        *string                   `json:"parentId"`
@@ -203,7 +203,7 @@ type ConversationRecord struct {
 	ClosedAt        string                    `json:"closedAt,omitempty"`
 }
 
-// SessionMetaRecord is the durable `session:meta` record in Schema v7.
+// SessionMetaRecord is the durable `session:meta` record in Schema v8.
 type SessionMetaRecord struct {
 	SessionID                string         `json:"sessionId"`
 	SchemaVersion            uint64         `json:"schemaVersion"`
@@ -413,7 +413,7 @@ func ParsePendingDirectiveKey(key string) (cid, reqID string, ok bool) {
 	return c, rid, true
 }
 
-// ValidateSessionSchemaVersion validates `session:meta.schemaVersion == SessionSchemaVersion` (7)
+// ValidateSessionSchemaVersion validates `session:meta.schemaVersion == SessionSchemaVersion` (8)
 // strictly BEFORE parsing any conversation record.
 func ValidateSessionSchemaVersion(meta map[string]any) error {
 	if meta == nil {

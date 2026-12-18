@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::definitions::ProfileDefinition;
 use crate::definitions::provider::model_binding_hash;
 use crate::runtime::context::messages::{assemble_system_prompt, build_model_messages_for_model};
-use crate::runtime::context::units::build_logical_units;
+use crate::runtime::context::units::{build_logical_units, serialize_unit_ranges};
 use crate::runtime::context::request::{
     append_layer7_notices, build_layer7_notices, build_wire_payload,
 };
@@ -275,7 +275,12 @@ pub(crate) fn project_context_budget(
         has_compact,
         has_active_bg_task,
     );
-    let raw_msgs = journal.load_conversation_active_window_messages(conversation_id, comp.as_ref())?;
+    let spine_max_bytes = profile.effective_recall_spine_max_bytes();
+    let raw_msgs = if comp.is_some() && spine_max_bytes > 0 {
+        journal.load_conversation_messages(conversation_id)?
+    } else {
+        journal.load_conversation_active_window_messages(conversation_id, comp.as_ref())?
+    };
     let loaded_ids: Vec<String> = active_binding["loadedSkills"]
         .as_array()
         .into_iter()
@@ -306,6 +311,7 @@ pub(crate) fn project_context_budget(
         model_supports_image(model_entry),
         Some(model_key),
         Some(&active_binding_hash),
+        spine_max_bytes,
     )?;
     // Single shared Layer 7 notice projection (`[task_board_notice, tool_changes_notice]`).
     let layer7_notices = build_layer7_notices(
@@ -393,9 +399,22 @@ pub(crate) fn project_conversation_context_full(
     )?;
     let commit_seq = journal.seq();
     let comp = load_compaction_view(journal.working_set(), conversation_id);
-    let msgs = journal.load_conversation_active_window_messages(conversation_id, comp.as_ref())?;
+    let spine_max_bytes = journal
+        .working_set()
+        .get(&crate::records::conversation::conversation_key(conversation_id))
+        .and_then(|c| c["profileKey"].as_str())
+        .and_then(|pk| surface.profiles().get(pk))
+        .map_or(
+            crate::definitions::DEFAULT_RECALL_SPINE_MAX_BYTES,
+            crate::definitions::ProfileDefinition::effective_recall_spine_max_bytes,
+        );
+    let msgs = if comp.is_some() && spine_max_bytes > 0 {
+        journal.load_conversation_messages(conversation_id)?
+    } else {
+        journal.load_conversation_active_window_messages(conversation_id, comp.as_ref())?
+    };
     let total_msg_count = journal.active_conversation_message_count(conversation_id);
-    let (units, _, _) = build_logical_units(&msgs, comp.as_ref());
+    let (units, _, _) = build_logical_units(&msgs, comp.as_ref(), spine_max_bytes);
     let closed_units: Vec<Value> = units
         .into_iter()
         .map(|u| {
@@ -404,15 +423,22 @@ pub(crate) fn project_conversation_context_full(
                 "kind": u.kind,
                 "startMsgIndex": u.start_msg_index,
                 "endMsgIndex": u.end_msg_index,
+                "unitRanges": serialize_unit_ranges(&u.leaf_ranges),
             });
             if let Some(sid) = u.summary_id {
                 item["summaryId"] = json!(sid);
             }
+            if let Some(su) = u.start_unit_id {
+                item["startUnitId"] = json!(su);
+            }
+            if let Some(eu) = u.end_unit_id {
+                item["endUnitId"] = json!(eu);
+            }
             if let Some(sum) = u.summary {
                 item["summary"] = json!(sum);
             }
-            if !u.covered_unit_ids.is_empty() {
-                item["coveredUnitIds"] = json!(u.covered_unit_ids);
+            if !u.summary_ranges.is_empty() {
+                item["summaryRanges"] = serialize_unit_ranges(&u.summary_ranges);
             }
             if !u.preserved_refs.is_empty() {
                 item["preservedRefs"] = json!(u.preserved_refs);

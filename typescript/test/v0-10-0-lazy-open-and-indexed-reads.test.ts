@@ -1390,7 +1390,7 @@ test('v0.10.0 T9: inspectSession lock-free under live writer, torn tail, 2-gen r
     () => srvB.inspectSession('LIVE_S1'),
     (err: unknown) => err instanceof ServiceError && err.code === 'session-not-found' && err.status === 404,
   );
-  // v5 session -> 409 session-schema-unsupported { found: 5, supported: 7 }
+  // v5 session -> 409 session-schema-unsupported { found: 5, supported: 8 }
   const v5Dir = join(dataDir, 'sessions', 'insp_v5');
   mkdirSync(v5Dir, { recursive: true });
   writeFileSync(
@@ -1408,7 +1408,7 @@ test('v0.10.0 T9: inspectSession lock-free under live writer, torn tail, 2-gen r
       && err.code === 'session-schema-unsupported'
       && err.status === 409
       && err.details?.found === 5
-      && err.details?.supported === 7,
+      && err.details?.supported === 8,
   );
   // Corrupt prefix -> 503 corrupt-session
   const badDir = join(dataDir, 'sessions', 'insp_bad');

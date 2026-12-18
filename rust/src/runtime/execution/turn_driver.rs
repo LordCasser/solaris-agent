@@ -879,7 +879,7 @@ impl ConversationTurnDriver {
                 }
             }
 
-            let (req_ref, batch_entries, reply_outcome) = match self
+            let (req_ref, batch_entries, remaining_input_tokens, reply_outcome) = match self
                 .execute_sampling_step(
                     turn_id,
                     request_id,
@@ -895,12 +895,13 @@ impl ConversationTurnDriver {
                 StepSamplingOutcome::ToolBatch {
                     req_ref,
                     batch_entries,
-                } => (req_ref, batch_entries, None),
+                    remaining_input_tokens,
+                } => (req_ref, batch_entries, remaining_input_tokens, None),
                 StepSamplingOutcome::Reply {
                     text,
                     model_key,
                     req_ref,
-                } => (req_ref, Vec::new(), Some((text, model_key))),
+                } => (req_ref, Vec::new(), 0i64, Some((text, model_key))),
             };
 
             // ==================== PHASE 4..7: Tool Batch Execution ====================
@@ -910,6 +911,7 @@ impl ConversationTurnDriver {
                     request_id,
                     &req_ref,
                     batch_entries,
+                    remaining_input_tokens,
                     scheduling_enabled,
                     &profile,
                     sched_turn,

@@ -1086,12 +1086,17 @@ export class Session {
     this.requireOpen();
     const cid = conversationId ?? this.registry.foregroundConversationId;
     const driver = this.ensureDriver(cid);
+    const conv = this.registry.peek(cid);
+    const profile = conv === undefined ? undefined : this.deps.getSurface().profiles.get(conv.profileKey);
     return projectContextView({
       conversationId: cid,
       commitSeq: this.journal.seq,
       budget: driver.currentContextBudget(),
       rawMessages: loadConversationMessages(this.branchRecords, cid),
       activeCompactionView: this.activeCompactionViewOf(cid),
+      ...(profile?.context?.recall?.spineMaxBytes === undefined
+        ? {}
+        : { spineMaxBytes: profile.context.recall.spineMaxBytes }),
     });
   }
 
@@ -1911,6 +1916,7 @@ export class Session {
         resolveCredential: ref => this.deps.resolveCredential(ref),
         ensureDriver: cid => this.ensureDriver(cid),
         currentBranchId: () => this.currentBranchId(),
+        getBranchRecords: () => this.branchRecords,
         activeCompactionViewOf: cid => this.activeCompactionViewOf(cid),
         commitInternal: changes => this.commitInternal(changes),
         onAttemptRetry: ev => {

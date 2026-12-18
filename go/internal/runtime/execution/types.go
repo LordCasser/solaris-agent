@@ -26,14 +26,14 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ==================== Turn Phases (11-Phase ReActLoop) ====================
@@ -561,10 +561,9 @@ type CallTerminalUpdate struct {
 	Evidence         *records.CallEvidence
 	Continuation     *records.CallContinuation
 	Error            map[string]any
-	Discovery        map[string]any
-	ProducerCallRef  string
-	RecallRequestRef string
-	InteractionID    string
+	Discovery       map[string]any
+	ProducerCallRef string
+	InteractionID   string
 	DispatchStarted  *bool
 	EffectUncertain  bool
 }

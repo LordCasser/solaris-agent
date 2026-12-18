@@ -5,10 +5,10 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // CanonicalBuiltinToolOrder is the exact 17-item Segment 2 built-in mounting order aligned across
@@ -685,6 +685,7 @@ type ToolPoolEvalResult struct {
 	SessionEntries           []SessionToolEntry
 	SkillDisclosure          SkillDisclosureProjection
 	HasSubmitOutput          bool
+	HasRecallContext         bool
 	HasSearchTools           bool
 	CanSpawn                 bool
 	CanConfigure             bool
@@ -1200,6 +1201,7 @@ func EvaluateConversationTools(input ToolPoolEvalInput) ToolPoolEvalResult {
 		SessionEntries:           sessionEntries,
 		SkillDisclosure:          skillDisc,
 		HasSubmitOutput:          hasSubmitOutput,
+		HasRecallContext:         input.HasCompactionView,
 		HasSearchTools:           hasSearchTools,
 		CanSpawn:                 canSpawn,
 		CanConfigure:             canConfigure,

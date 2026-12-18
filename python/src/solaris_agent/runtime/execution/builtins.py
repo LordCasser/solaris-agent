@@ -858,6 +858,8 @@ def schedule_builtin_call(batch_ctx: Any, entry: dict[str, Any], tdef: Any, raw_
                 pinned_core=batch_ctx.pinned_core,
                 effective_output_limit=batch_ctx.effective_output_limit,
                 batch_size=batch_ctx.batch_size,
+                recall_batch_count=batch_ctx.recall_batch_count,
+                remaining_input_tokens=batch_ctx.remaining_input_tokens,
             )
             if not driver._cancel_event.is_set():
                 await batch_ctx.commit_call_terminal(
@@ -936,6 +938,8 @@ async def execute_builtin_tool(
     pinned_core: HostSurfaceSnapshot | None = None,
     effective_output_limit: int = DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES,
     batch_size: int = 1,
+    recall_batch_count: int = 1,
+    remaining_input_tokens: int | None = None,
 ) -> tuple[str, dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
     host = driver.host
     cid = driver.cid
@@ -973,13 +977,19 @@ async def execute_builtin_tool(
 
     if system_role == "recall":
         parsed = parse_recall_arguments(raw_parsed)
-        res = await run_recall_context(parsed, host=host, conversation_id=cid)
+        res, encoded = run_recall_context(
+            parsed,
+            host=host,
+            conversation_id=cid,
+            effective_output_limit=effective_output_limit,
+            batch_size=batch_size,
+            recall_batch_count=recall_batch_count,
+            remaining_input_tokens=remaining_input_tokens,
+        )
         receipt, ev, cont = format_recall_receipt(
             res,
+            encoded,
             artifacts_dir=host.artifacts_dir,
-            session_id=host.session_id,
-            call_ref=call_ref,
-            effective_output_limit=effective_output_limit,
         )
         return receipt, ev, None, cont
 

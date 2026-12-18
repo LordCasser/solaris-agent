@@ -551,15 +551,6 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
                     "createdAt": stamp,
                 }),
                 attempt_change({
-                    "requestRef": "req_orphan_recall",
-                    "number": 1,
-                    "status": "pending",
-                    "conversationId": "P",
-                    "purpose": "recall",
-                    "model": "prov/fast",
-                    "createdAt": stamp,
-                }),
-                attempt_change({
                     "requestRef": "req_live_sideband",
                     "number": 1,
                     "status": "pending",
@@ -597,10 +588,9 @@ def test_convergent_subtree_close_penetrates_closed_intermediate_and_settles_all
             # Detached background task stopped & cancelled!
             assert bg_cancelled.is_set()
             assert sess.background_tasks.list_views("P") == []
-            # Orphaned turn/compaction/recall attempts settled to cancelled; sideband & probe UNTOUCHED!
+            # Orphaned turn/compaction attempts settled to cancelled; sideband & probe UNTOUCHED!
             assert sess._journal.records["attempt:req_orphan_turn:1"]["status"] == "cancelled"
             assert sess._journal.records["attempt:req_orphan_comp:1"]["status"] == "cancelled"
-            assert sess._journal.records["attempt:req_orphan_recall:1"]["status"] == "cancelled"
             assert sess._journal.records["attempt:req_live_sideband:1"]["status"] == "pending"
             assert sess._journal.records["attempt:req_live_probe:1"]["status"] == "pending"
             # Dirty close created a timeline safe point AND session is point_ready()!

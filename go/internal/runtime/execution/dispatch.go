@@ -10,18 +10,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/scheduler"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/tools"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/scheduler"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/tools"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 const (
@@ -39,10 +39,12 @@ type batchDispatchContext struct {
 	schedulingEnabled bool
 	profile           *definitions.ProfileDefinition
 	pinnedCore        *surface.HostSurfaceSnapshot
-	limits            definitions.ProfileLimits
-	batchSize         int
-	effectiveLimit    int
-	serialSet         map[string]struct{}
+	limits               definitions.ProfileLimits
+	batchSize            int
+	recallBatchCount     int
+	effectiveLimit       int
+	remainingInputTokens int64
+	serialSet            map[string]struct{}
 	batchAbortCh      <-chan struct{}
 	abortBatch        func()
 
@@ -227,7 +229,13 @@ func (b *batchDispatchContext) commitTerminal(entry BatchEntry, update CallTermi
 		}
 		if entry.IsOversized {
 			callRec["argumentsOversized"] = true
+		}
+		if entry.IsOversized || entry.RawArtifactRef != "" {
 			callRec["argumentsBytes"] = len(entry.RawArguments)
+		} else if existing != nil {
+			if ab, ok := existing["argumentsBytes"]; ok && ab != nil {
+				callRec["argumentsBytes"] = ab
+			}
 		}
 		if update.EffectUncertain {
 			callRec["effectUncertain"] = true
@@ -246,9 +254,6 @@ func (b *batchDispatchContext) commitTerminal(entry BatchEntry, update CallTermi
 		}
 		if update.ProducerCallRef != "" {
 			callRec["producerCallRef"] = update.ProducerCallRef
-		}
-		if update.RecallRequestRef != "" {
-			callRec["recallRequestRef"] = update.RecallRequestRef
 		}
 		iid := update.InteractionID
 		if iid == "" {
@@ -433,7 +438,7 @@ func (d *ConversationTurnDriver) CheckToolDispatchAllowedLocked(
 		SessionOverrides:  st.SessionOverridesLayer(),
 		MemoryOverrides:   *st.MemoryOverrides,
 		Journal:           st.Journal,
-		HasCompactionView: compView != nil,
+		HasCompactionView: rtcontext.HasCompactEntry(compView),
 		HasActiveBGTask:   hasBG,
 	}, toolName, expectedFingerprint)
 	if !res.Allowed || res.Def == nil {
@@ -466,6 +471,7 @@ func (d *ConversationTurnDriver) executeToolBatch(
 	requestID string,
 	responseRef string,
 	batchEntries []BatchEntry,
+	remainingInputTokens int64,
 	schedulingEnabled bool,
 	profile *definitions.ProfileDefinition,
 	schedTurn *scheduler.SchedulingTurn,
@@ -489,6 +495,12 @@ func (d *ConversationTurnDriver) executeToolBatch(
 	}
 
 	batchSize := max(1, len(batchEntries))
+	recallBatchCount := 0
+	for _, e := range batchEntries {
+		if e.Name == tools.RecallContextToolName {
+			recallBatchCount++
+		}
+	}
 	var (
 		limits         definitions.ProfileLimits
 		effectiveLimit int
@@ -523,10 +535,12 @@ func (d *ConversationTurnDriver) executeToolBatch(
 		schedulingEnabled: schedulingEnabled,
 		profile:           profile,
 		pinnedCore:        pinnedCore,
-		limits:            limits,
-		batchSize:         batchSize,
-		effectiveLimit:    effectiveLimit,
-		serialSet:         serialSet,
+		limits:               limits,
+		batchSize:            batchSize,
+		recallBatchCount:     recallBatchCount,
+		effectiveLimit:       effectiveLimit,
+		remainingInputTokens: remainingInputTokens,
+		serialSet:            serialSet,
 		batchAbortCh:      batchAbortCh,
 		abortBatch:        abortBatch,
 		terminal:          make(map[string]TerminalReceipt, len(batchEntries)),
@@ -975,7 +989,13 @@ func (d *ConversationTurnDriver) admitDomainTool(
 						}
 						if entry.IsOversized {
 							callRec["argumentsOversized"] = true
+						}
+						if entry.IsOversized || entry.RawArtifactRef != "" {
 							callRec["argumentsBytes"] = len(entry.RawArguments)
+						} else if existing != nil {
+							if ab, ok := existing["argumentsBytes"]; ok && ab != nil {
+								callRec["argumentsBytes"] = ab
+							}
 						}
 						if bctx.schedulingEnabled {
 							sched := cloneMap(mapField(existing, "schedule"))

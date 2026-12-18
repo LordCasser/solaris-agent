@@ -163,10 +163,10 @@ class ScriptProtocol:
 
 
 def test_p0_version_schema_v7_index_v9_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "1.5.0"
-    assert SESSION_SCHEMA_VERSION == 7
-    assert INDEX_VERSION == 9
-    assert VALIDATION_FAMILY == "journal-v7-meta"
+    assert __version__ == "2.0.0"
+    assert SESSION_SCHEMA_VERSION == 8
+    assert INDEX_VERSION == 10
+    assert VALIDATION_FAMILY == "journal-v8-meta"
     assert "conversation_delegate" in RESERVED_TOOL_NAMES
     assert len(PERSISTENT_RUNTIME_EVENT_KINDS) == 9
     assert len(TRANSIENT_RUNTIME_EVENT_KINDS) == 3
@@ -175,10 +175,10 @@ def test_p0_version_schema_v7_index_v9_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((py_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.5.0"
+    assert pyproject["project"]["version"] == "2.0.0"
     assert pyproject["project"]["dependencies"] == []
     uv_lock = (py_root / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "1.5.0"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "2.0.0"' in uv_lock
     assert not (py_root / "src" / "solaris_agent" / "records" / "synthetic.py").exists()
 
     # Verify strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward, 0 SCCs)
@@ -277,7 +277,7 @@ def test_p1_schema_v7_rejects_v6_and_v8_and_summaries_mark_unsupported(tmp_path:
             protocol=ScriptProtocol(lambda _r: {"text": "ok"}),
         )
         try:
-            for bad_ver, sid in ((6, "old-v6"), (8, "future-v8")):
+            for bad_ver, sid in ((6, "old-v6"), (7, "old-v7"), (9, "future-v9")):
                 paths = session_paths_of(tmp_path, srv.storage, sid)
                 paths.journal_path.parent.mkdir(parents=True, exist_ok=True)
                 paths.journal_path.write_text(
@@ -305,12 +305,13 @@ def test_p1_schema_v7_rejects_v6_and_v8_and_summaries_mark_unsupported(tmp_path:
                         await fn()
                     assert exc.value.code == "session-schema-unsupported"
                     assert exc.value.status == 409
-                    assert exc.value.details == {"found": bad_ver, "supported": 7}
+                    assert exc.value.details == {"found": bad_ver, "supported": 8}
 
             sums = await srv.list_session_summaries()
             by_id = {s["sessionId"]: s for s in sums}
             assert by_id["old-v6"]["status"] == "unsupported_schema"
-            assert by_id["future-v8"]["status"] == "unsupported_schema"
+            assert by_id["old-v7"]["status"] == "unsupported_schema"
+            assert by_id["future-v9"]["status"] == "unsupported_schema"
         finally:
             await srv.close()
 

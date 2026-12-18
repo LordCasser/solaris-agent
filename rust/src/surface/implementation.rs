@@ -1,4 +1,4 @@
-//! Structural per-session `implementationHash` (descriptor `version: 7`) over active-branch
+//! Structural per-session `implementationHash` (descriptor `version: 8`) over active-branch
 //! `seedProfileIds` and `boundModels`, plus precise active-branch referential integrity checks (Layer 3).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +27,7 @@ fn approval_policy_tag(pol: Option<&ApprovalPolicy>) -> &'static str {
     }
 }
 
-/// Pure structural descriptor of a single `ProfileDefinition` (descriptor `version: 7`).
+/// Pure structural descriptor of a single `ProfileDefinition` (descriptor `version: 8`).
 ///
 /// Explicitly strips soft text & additive catalogs:
 /// - `workspaceInstructions`, `instructions`, `instructionPresets`, `knowledge`, `limits`, `context`
@@ -110,11 +110,9 @@ fn structural_profile_descriptor(
     });
 
     let delegation = profile.delegation.as_ref().map(|d| {
-        // Keep internal v7 descriptor key `"maxActiveChildren"` so existing v0.19.0 v7 volumes
-        // open seamlessly with zero `409 implementation-incompatible`.
         json!({
             "maxDepth": d.max_depth,
-            "maxActiveChildren": d.max_open_children,
+            "maxOpenChildren": d.max_open_children,
             "defaultRetention": d.default_retention.map(|r| r.as_str()),
             "allowCommunication": d.allow_communication,
             "inheritSkills": d.inherit_skills.as_str(),
@@ -209,7 +207,7 @@ pub(crate) fn extract_active_branch_seeds(
     )
 }
 
-/// Compute structural per-session implementation hash (descriptor `version: 7`) over
+/// Compute structural per-session implementation hash (descriptor `version: 8`) over
 /// active-branch `seed_profile_ids` and `bound_models` (`{ p.models.default } ∪ active_bound_models`).
 pub(crate) fn compute_session_implementation_hash(
     root_profile_id: &str,
@@ -267,7 +265,7 @@ pub(crate) fn compute_session_implementation_hash(
     }
 
     let canonical = json!({
-        "version": 7,
+        "version": 8,
         "rootProfileId": root_profile_id,
         "missingProfiles": missing_profiles,
         "boundModels": bound_models,

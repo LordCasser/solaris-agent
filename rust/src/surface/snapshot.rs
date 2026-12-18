@@ -15,11 +15,12 @@ use crate::definitions::skill::{
     SkillDefinition, SkillSummary, is_valid_skill_id, is_valid_skill_pattern,
 };
 use crate::definitions::{
-    ApprovalPolicy, BoxFuture, CompletionPolicy, DEFAULT_BACKGROUND_TRIGGER_RATIO,
-    DEFAULT_BLOCKING_LIMIT_RATIO, DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND,
-    DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO, MAX_TOOL_OUTPUT_BYTES, ProfileDefinition, SidebandToolsMode,
-    ToolDefinition, ToolDelivery, is_reserved_tool_name, resolve_model_retry, valid_tool_group,
-    valid_tool_group_pattern, valid_tool_kind, validate_context_options, validate_model_retry,
+    ApprovalPolicy, BoxFuture, CompletionPolicy, ContextOptions, DEFAULT_BACKGROUND_TRIGGER_RATIO,
+    DEFAULT_BLOCKING_LIMIT_RATIO, DEFAULT_RECALL_MAX_PAGE_BYTES, DEFAULT_RECALL_SPINE_MAX_BYTES,
+    DEFAULT_TOOL_GROUP, DEFAULT_TOOL_KIND, DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO,
+    MAX_TOOL_OUTPUT_BYTES, ProfileDefinition, SidebandToolsMode, ToolDefinition, ToolDelivery,
+    is_reserved_tool_name, resolve_model_retry, valid_tool_group, valid_tool_group_pattern,
+    valid_tool_kind, validate_context_options, validate_model_retry,
 };
 use crate::errors::{Error, Result};
 use crate::surface::binding_fallback::{
@@ -846,6 +847,12 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
                 "effort": co.effort,
             })
         });
+        let eff_recall_max_page = c
+            .map(ContextOptions::effective_recall_max_page_bytes)
+            .unwrap_or(DEFAULT_RECALL_MAX_PAGE_BYTES);
+        let eff_recall_spine_max = c
+            .map(ContextOptions::effective_recall_spine_max_bytes)
+            .unwrap_or(DEFAULT_RECALL_SPINE_MAX_BYTES);
         let eff_ratio = c
             .and_then(|ctx| ctx.tool_output_context_ratio)
             .unwrap_or(DEFAULT_TOOL_OUTPUT_CONTEXT_RATIO);
@@ -855,7 +862,10 @@ fn profile_descriptor(profile: &ProfileDefinition) -> Value {
         json!({
             "headroomTokens": c.and_then(|ctx| ctx.headroom_tokens),
             "compaction": comp,
-            "recallSynthesis": c.and_then(|ctx| ctx.recall_synthesis),
+            "recall": {
+                "maxPageBytes": eff_recall_max_page,
+                "spineMaxBytes": eff_recall_spine_max,
+            },
             "toolOutputContextRatio": eff_ratio,
             "maxToolOutputBytes": eff_max,
         })

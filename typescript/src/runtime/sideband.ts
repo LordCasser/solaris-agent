@@ -37,7 +37,7 @@ import { clone, isJsonObject } from '../util/json.js';
 import { now } from '../util/time.js';
 import { foldToolHistoryToPlainText } from './context/messages.js';
 import { computeBudgetWithRaw, providerRequest, type FrozenRequest, type RequestPurpose } from './context/request.js';
-import type { ContextUnit } from './context/units.js';
+import type { ContextUnit, SpineMessageSource } from './context/units.js';
 import {
   DEFAULT_MODEL_ERROR_POLICY,
   evaluateModelErrorPolicy,
@@ -299,6 +299,8 @@ export type SidebandPort = {
   readonly modelRetry?: ModelRetryOptions;
   readonly modelErrorPolicy?: ModelErrorPolicy;
   readonly headroomTokens?: number;
+  getSpineMaxBytes?(): number;
+  getSpineSource?(): SpineMessageSource;
   captureSnapshot(includeDeferredToolCatalog?: boolean): SidebandSnapshot;
   resolveModel(
     overrideModel?: string,

@@ -717,3 +717,13 @@ TypeScript 实现 SHALL 在 `src/errors/modelError.ts`、`src/llm/{transportDiag
 #### Scenario: SSE provider_protocol_error、ModelError.raw 透传与五用途 modelErrorPolicy 端到端成立
 - **WHEN** 运行 `stream-error-frame.test.ts` 与 `v1-4-0-unified-model-error-handling.test.ts` 覆盖 Layer 1a 结构化 `provider_protocol_error` 归类与排除边界、Layer 1b 全路径 `UpstreamRawError`（含 vendor `metadata`、FastAPI `detail` 数组、HTML 502、畸形 SSE、代理 `cause` 脱敏与 HTTP 407 零读体）及 Layer 2 启动零副作用校验、指纹不变性、全五类用途深度冻结未剥离上下文、四类决策与延迟钳位、全硬上限、三类 fail-closed 隔离、封闭枚举不变性，并执行 `npm run check`、`npm test` 与 `npm run test:package`
 - **THEN** 全部测试与三项门禁零报错通过，6 层无环 DAG 与 0-SCC 静态守卫继续保持 100% 通过
+
+### Requirement: Schema v8 统一压缩视图、投影期 `<unit_spine>` 与纯本地确定性三模态 `recall_context`（v2.0.0）
+TypeScript 实现 SHALL 在 `src/records/conversation.ts`、`src/storage/journalIndex.ts`、`src/surface/{implementation,snapshot}.ts`、`src/definitions/profile.ts`、`src/runtime/context/{units,compactionPlan,recall,registry,messages}.ts`、`src/runtime/execution/builtins.ts`、`src/runtime/modelErrorPolicy.ts` 与 `src/index.ts` 中兑现 `v2.0.0` 根合同（链接根 [optimize-recall-context-and-pagination](../../../../openspec/changes/optimize-recall-context-and-pagination/design.md)，保持严格 6 层无环 DAG 与零新增运行时依赖）：
+1. **Schema v8 与 `implementationHash` v8**：`SESSION_SCHEMA_VERSION = 8`（拒绝 `< 8` 报 `409 session-schema-unsupported`）、衍生侧车索引递进至 `INDEX_VERSION = 8`（`journal-dense-v8`）、`implementationHash` 描述符升级至 `version: 8` 并将 `delegation` 内部键规范为 `"maxOpenChildren"`；`CompactionViewEntry` 统一使用 `kind: 'keep' | 'compact'`、`summaryId?`、`startUnitId`、`endUnitId`、有序叶数组 `unitRanges` 与可选 `summaryRanges`；
+2. **移除内部 LLM 召回合成与统一 `RecallOptions`**：删除 `src/runtime/context/synthesis.ts`、`ModelErrorPurpose`/`RequestPurpose` 中的 `'recall'` 与 `call.recallRequestRef`；`Profile.context.recall` 仅接受 `{ maxPageBytes?, spineMaxBytes? }` 并在包根导出 `DEFAULT_RECALL_MAX_PAGE_BYTES`、`MIN_RECALL_MAX_PAGE_BYTES`、`MAX_RECALL_MAX_PAGE_BYTES`、`DEFAULT_RECALL_SPINE_MAX_BYTES`、`MAX_RECALL_SPINE_MAX_BYTES`；
+3. **投影期 `<compacted_context>` + `<unit_spine>`、Layer 4a `<recall_context>` 与纯整数三模态召回引擎**：全量 XML 转义、净节省 30% 封顶、纯码点表分词（CJK `2-gram + unigram` + 标识符拆词）、`bigint` 纯 64 位整数 4 域 BM25F、`watermarkMsgIndex` 抗后台压缩游标、批次感知终态页预算（零二次 `p1.` 封装）、统一原始 UTF-8 坐标系（`Search`/`Range`/`MessageSlice`）与 4 级单步保底阀。
+
+#### Scenario: TypeScript v2.0.0 黄金向量与对抗回归通过全量校验
+- **WHEN** 运行 `test/v2-0-0-recall-spine-and-pagination.test.ts`、全套 `npm test`、`npm run check` 与 `npm run test:package`
+- **THEN** 全部测试、6 层无环 DAG 检查与源码外消费包校验均零错误通过

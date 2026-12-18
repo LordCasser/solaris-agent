@@ -1456,17 +1456,14 @@ async fn v140_layer2_all_five_purposes_and_panic_isolation_across_paths() {
             .to_string();
             ok_result_stream(text_reply(&plan))
         }
-        // 9: Turn 3 step 1 invokes `recall_context` with question over `c_1`
+        // 9: Turn 3 step 1 invokes pure-local `recall_context` over `c_1` (0 LLM calls!)
         9 => ok_result_stream(tool_reply(vec![json!({
             "id": "rc1",
             "name": "recall_context",
-            "arguments": r#"{"startUnitId":"c_1","endUnitId":"c_1","question":"what fact?"}"#
+            "arguments": r#"{"startUnitId":"c_1","endUnitId":"c_1"}"#
         })])),
-        // 10: Recall attempt 1 fails -> policy retries -> 11: Recall succeeds
-        10 => Err(Error::model("model-error", false)),
-        11 => ok_result_stream(text_reply("synthesized-fact-99")),
-        // 12: Turn 3 step 2 completes
-        _ => ok_result_stream(text_reply("done-all-5")),
+        // 10: Turn 3 step 2 completes (no recall sideband call in v2.0.0!)
+        _ => ok_result_stream(text_reply("done-all-4")),
     });
 
     let multi_proto_provider = json!({
@@ -1479,12 +1476,11 @@ async fn v140_layer2_all_five_purposes_and_panic_isolation_across_paths() {
         ]
     });
 
-    let mut p = ProfileOptions::new("main", "all-5", "prov/fast");
+    let mut p = ProfileOptions::new("main", "all-4", "prov/fast");
     p.limits.model_retry = Some(fast_retry(3));
     p.context = Some(ContextOptions {
         headroom_tokens: Some(1024),
         compaction: Some(CompactionOptions::default()),
-        recall_synthesis: Some(true),
         ..Default::default()
     });
     let mut opts = AgentServerOptions::new(
@@ -1531,12 +1527,12 @@ async fn v140_layer2_all_five_purposes_and_panic_isolation_across_paths() {
     sess.compact(None, Some(CompactOptions::with_focus("all")))
         .await
         .unwrap();
-    // 5. Recall
+    // Pure-local `recall_context` (must make 0 LLM calls and never trigger ModelErrorPolicy!)
     sess.submit("recall now", None, None).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
     assert_eq!(
         sess.turns(Some("main")).unwrap().last().unwrap()["output"],
-        json!("done-all-5")
+        json!("done-all-4")
     );
 
     let recorded = seen.lock().unwrap().clone();
@@ -1547,7 +1543,6 @@ async fn v140_layer2_all_five_purposes_and_panic_isolation_across_paths() {
             (ModelErrorPurpose::Sideband, false, "prov".into(), ModelProtocol::OpenaiResponses),
             (ModelErrorPurpose::Probe, false, "prov".into(), ModelProtocol::OpenaiResponses),
             (ModelErrorPurpose::Compaction, false, "prov".into(), ModelProtocol::OpenaiResponses),
-            (ModelErrorPurpose::Recall, false, "prov".into(), ModelProtocol::OpenaiResponses),
         ]
     );
     sess.close().await;
@@ -1648,18 +1643,16 @@ async fn v140_layer2_all_five_purposes_and_panic_isolation_across_paths() {
                 .to_string();
                 ok_result_stream(text_reply(&plan))
             }
-            // Turn 3 invokes `recall_context`
+            // Turn 3 invokes pure-local `recall_context` (0 LLM calls -> never hits ModelErrorPolicy!)
             3 => ok_result_stream(tool_reply(vec![json!({
-                "id": "rc_panic",
+                "id": "rc_local",
                 "name": "recall_context",
-                "arguments": r#"{"startUnitId":"c_1","endUnitId":"c_1","question":"what happened?"}"#
+                "arguments": r#"{"startUnitId":"c_1","endUnitId":"c_1"}"#
             })])),
-            // Recall synthesis hits transport error -> policy panics on `Recall`!
-            4 => Err(Error::model("transport", true)),
-            // Turn 3 completes normally receiving degraded verbatim receipt!
-            5 => ok_result_stream(text_reply("survived-recall-panic")),
+            // Turn 3 completes normally receiving local range receipt!
+            4 => ok_result_stream(text_reply("local-recall-succeeded")),
             // Turn 4 hits `context-overflow` -> triggers BlockingCompact -> compaction hits transport -> policy panics on `Compaction`!
-            6 => Err(Error::model("context-overflow", false)),
+            5 => Err(Error::model("context-overflow", false)),
             _ => Err(Error::model("transport", true)),
         });
 
@@ -1668,7 +1661,6 @@ async fn v140_layer2_all_five_purposes_and_panic_isolation_across_paths() {
         p_d.context = Some(ContextOptions {
             headroom_tokens: Some(1024),
             compaction: Some(CompactionOptions::default()),
-            recall_synthesis: Some(true),
             ..Default::default()
         });
         let mut opts_d = AgentServerOptions::new(
@@ -1677,8 +1669,8 @@ async fn v140_layer2_all_five_purposes_and_panic_isolation_across_paths() {
             vec![default_provider()],
         )
         .with_model_error_policy(ModelErrorPolicy::custom(|ctx| match ctx.purpose {
-            ModelErrorPurpose::Recall | ModelErrorPurpose::Compaction => {
-                panic!("boom in sub-call")
+            ModelErrorPurpose::Compaction => {
+                panic!("boom in compaction sub-call")
             }
             _ => ModelErrorDecision::use_default(),
         }));
@@ -1692,19 +1684,18 @@ async fn v140_layer2_all_five_purposes_and_panic_isolation_across_paths() {
         sess_d.when_idle(Some(Duration::from_secs(5))).await.unwrap();
         sess_d.compact(None, Some(CompactOptions::with_focus("all"))).await.unwrap();
 
-        // Recall panic degrades gracefully with `synthesisStatus: "unavailable"`, parent turn succeeds!
+        // Pure-local `recall_context` makes 0 LLM calls and succeeds directly in range mode!
         sess_d.submit("t3 recall", None, None).await.unwrap();
         sess_d.when_idle(Some(Duration::from_secs(5))).await.unwrap();
         assert_eq!(
             sess_d.turns(Some("main")).unwrap().last().unwrap()["output"],
-            json!("survived-recall-panic")
+            json!("local-recall-succeeded")
         );
         let facts = sess_d.tool_facts(Some("main"), None, None, 0).unwrap();
         let rc_fact = facts.iter().find(|f| f["name"] == "recall_context").unwrap();
         let rc_val = sess_d.tool_value(rc_fact["callRef"].as_str().unwrap()).unwrap().unwrap();
-        assert_eq!(rc_val["mode"], json!("verbatim"));
-        assert_eq!(rc_val["synthesized"], json!(false));
-        assert_eq!(rc_val["synthesisStatus"], json!("unavailable"));
+        assert_eq!(rc_val["mode"], json!("range"));
+        assert_eq!(rc_val["units"][0]["status"], json!("compacted"));
 
         // Compaction panic emits `compaction_settled(failed)` and NEVER masks upstream `context-overflow`!
         let mut wd = sess_d.watch(None).unwrap();

@@ -501,6 +501,7 @@ class ConversationTurnDriver:
                     model_entry=model_entry,
                     payload=payload,
                     raw_est=raw_est,
+                    effective_est=effective_est,
                     budget=budget,
                     assembled=assembled,
                     layer7_notices=layer7_notices,
@@ -527,6 +528,7 @@ class ConversationTurnDriver:
                         scheduling_enabled=scheduling_enabled,
                         profile=profile,
                         pinned_core=pinned_core,
+                        remaining_input_tokens=step_res.get("remaining_input_tokens"),
                     )
                     if self._cancel_event.is_set():
                         return

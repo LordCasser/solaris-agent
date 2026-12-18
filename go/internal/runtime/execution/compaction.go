@@ -7,14 +7,14 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	rtcontext "github.com/LordCasser/solaris-agent/go/internal/runtime/context"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/sideband"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	rtcontext "github.com/LordCasser/solaris-agent/go/v2/internal/runtime/context"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/sideband"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // CompactionTrigger identifies what initiated a compaction pass.
@@ -167,11 +167,12 @@ func (c *ConversationCompactor) TriggerBackground(core *host.SessionCore, cid st
 			return nil
 		}
 		compView := loadActiveCompactionView(st.Journal.WorkingSet(), cid)
-		msgs, err := st.Journal.LoadConversationActiveWindowMessages(cid, compactionViewToMap(compView))
+		msgs, err := st.Journal.LoadConversationMessages(cid)
 		if err != nil {
 			return err
 		}
-		units, _, _ := rtcontext.BuildLogicalUnits(toIndexedMessages(st.Journal, cid, msgs), compView)
+		spineMaxBytes := profile.Context.EffectiveRecallSpineMaxBytes()
+		units, _, _ := rtcontext.BuildLogicalUnitsWithSpine(toIndexedMessages(st.Journal, cid, msgs), compView, spineMaxBytes)
 		if len(units) == 0 {
 			return nil
 		}
@@ -750,8 +751,10 @@ func executeCompactionOnce(
 		selectedPrefix    []rtcontext.ContextUnit
 		selectedIsPrefix  bool
 		selectedSnapSeq   uint64
-		selectedBranchID  string
-		selectedParent    *records.CompactionViewRecord
+		selectedBranchID    string
+		selectedParent      *records.CompactionViewRecord
+		selectedRawMessages []map[string]any
+		selectedSpineMax    int
 
 		planOutcomeKind  string // "committed" | "noop" | "failed"
 		planReason       string
@@ -830,7 +833,8 @@ func executeCompactionOnce(
 			return out
 		}
 
-		fullProjected := rtcontext.ProjectEffectiveMessages(snap.ClosedMessages, snap.CompactionView, snap.StagedEvents)
+		spineMaxBytes := snap.Profile.Context.EffectiveRecallSpineMaxBytes()
+		fullProjected := rtcontext.ProjectEffectiveMessagesWithSpine(snap.ClosedMessages, snap.CompactionView, snap.StagedEvents, spineMaxBytes)
 		bestK, fitErr := rtcontext.FindLongestFittingPrefix(units, snap.AvailableInputBudget, func(prefix []rtcontext.ContextUnit) (uint64, error) {
 			var proj []map[string]any
 			if len(prefix) == len(units) {
@@ -884,6 +888,8 @@ func executeCompactionOnce(
 		selectedSnapSeq = effSnapSeq
 		selectedBranchID = snap.BranchID
 		selectedParent = snap.CompactionView
+		selectedRawMessages = snap.ClosedMessages
+		selectedSpineMax = spineMaxBytes
 		stateMu.Unlock()
 
 		// Emit compaction_started strictly outside SessionCore.mu (acquired as soon as RunSideband
@@ -908,6 +914,8 @@ func executeCompactionOnce(
 		snapSeq := selectedSnapSeq
 		branchID := selectedBranchID
 		parentView := selectedParent
+		rawMsgs := selectedRawMessages
+		spineMax := selectedSpineMax
 		stateMu.Unlock()
 
 		if branchID == "" {
@@ -927,6 +935,8 @@ func executeCompactionOnce(
 				IsPrefix:       isPrefix,
 				SnapshotSeq:    snapSeq,
 				CreatedAt:      util.NowISO(),
+				RawMessages:    rawMsgs,
+				SpineMaxBytes:  &spineMax,
 			},
 		)
 		if matErr != nil {

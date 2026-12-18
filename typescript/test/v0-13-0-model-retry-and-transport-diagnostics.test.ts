@@ -1444,16 +1444,7 @@ test('v0.13.0 P6: sideband, probe, compaction, and recall_context all retry (wit
         && req.payload.messages[0].content.includes('You synthesize concise answers strictly from compacted historical evidence.')
       ) {
         counts.recall += 1;
-        if (counts.recall === 1) {
-          // Stall to prove recall_context now honors streamIdleTimeoutMs AND retries!
-          await new Promise<void>(resolve => {
-            if (signal.aborted) { resolve(); return; }
-            signal.addEventListener('abort', () => resolve(), { once: true });
-          });
-          throw new Error('recall-stalled');
-        }
-        yield { type: 'result', text: JSON.stringify({ status: 'answered', answer: 'found ALPHA', citations: [] }), stop: 'stop' };
-        return;
+        throw new Error('unexpected recall synthesis call in v2.0.0');
       }
       counts.main += 1;
       if (lastContent.includes('RUN_RECALL') && counts.main === 3) {
@@ -1483,7 +1474,6 @@ test('v0.13.0 P6: sideband, probe, compaction, and recall_context all retry (wit
     instructions: 'Aux retry.',
     models: { default: 'prov/fast' },
     tools: ['echo'],
-    context: { recall: { synthesis: true } },
     limits: {
       streamIdleTimeoutMs: 60,
       modelRetry: { maxAttempts: 3, initialDelayMs: 0, maxDelayMs: 0 },
@@ -1530,10 +1520,10 @@ test('v0.13.0 P6: sideband, probe, compaction, and recall_context all retry (wit
   assert.equal(counts.sideband, 2);
   assert.equal(counts.probe, 2);
   assert.equal(counts.compaction, 2);
-  assert.equal(counts.recall, 2);
+  assert.equal(counts.recall, 0, 'v2.0.0 recall_context MUST make zero model calls');
 
-  // Verify ALL 4 non-turn purposes emitted attempt_retry with turnId OMITTED and hadDelta === false!
-  for (const purpose of ['sideband', 'probe', 'compaction', 'recall'] as const) {
+  // Verify ALL 3 non-turn purposes emitted attempt_retry with turnId OMITTED and hadDelta === false!
+  for (const purpose of ['sideband', 'probe', 'compaction'] as const) {
     const ev = retryEvents.find(e => e.purpose === purpose);
     assert.ok(ev !== undefined, `missing attempt_retry for purpose=${purpose}`);
     assert.equal(Object.hasOwn(ev, 'turnId'), false, `turnId MUST be omitted for purpose=${purpose}`);
@@ -1541,9 +1531,6 @@ test('v0.13.0 P6: sideband, probe, compaction, and recall_context all retry (wit
     assert.equal(ev.failedAttempt, 1);
     assert.equal(ev.nextAttempt, 2);
   }
-  const recallRetryEv = retryEvents.find(e => e.purpose === 'recall')!;
-  assert.equal(recallRetryEv.code, 'stream-idle-timeout');
-  assert.equal(recallRetryEv.details?.limit, 60);
 
   // Sideband cancellation DURING backoff sleep (updateSurface to 10_000ms backoff first!):
   await server.updateSurface({
@@ -1553,7 +1540,6 @@ test('v0.13.0 P6: sideband, probe, compaction, and recall_context all retry (wit
         instructions: 'Aux retry.',
         models: { default: 'prov/fast' },
         tools: ['echo'],
-        context: { recall: { synthesis: true } },
         limits: {
           streamIdleTimeoutMs: 60,
           modelRetry: { maxAttempts: 3, initialDelayMs: 10_000, maxDelayMs: 10_000 },

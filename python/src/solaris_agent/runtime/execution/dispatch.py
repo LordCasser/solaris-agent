@@ -67,6 +67,8 @@ class BatchContext:
         scheduling_turn: Any,
         batch_abort: asyncio.Event,
         batch_size: int = 1,
+        recall_batch_count: int = 1,
+        remaining_input_tokens: int | None = None,
     ) -> None:
         self.driver = driver
         self.turn_id = turn_id
@@ -78,6 +80,8 @@ class BatchContext:
         self.scheduling_turn = scheduling_turn
         self.batch_abort = batch_abort
         self.batch_size = max(1, batch_size)
+        self.recall_batch_count = max(1, recall_batch_count)
+        self.remaining_input_tokens = remaining_input_tokens
         eff_surface = pinned_core if pinned_core is not None else driver.host._surface
         providers = eff_surface.providers
         conv = driver.host.get_conversation(driver.cid)
@@ -475,6 +479,7 @@ async def execute_tool_batch(
     scheduling_enabled: bool,
     profile: Any,
     pinned_core: HostSurfaceSnapshot | None = None,
+    remaining_input_tokens: int | None = None,
 ) -> None:
     """Phases 4..7: BatchAdmit -> Lane dispatch & re-checks -> Coalescing -> PairReceipts."""
     driver.phase = "BatchAdmit"
@@ -482,6 +487,7 @@ async def execute_tool_batch(
     assert scheduling_turn is not None
     batch_abort = asyncio.Event()
     driver._batch_abort_event = batch_abort
+    recall_batch_count = max(1, sum(1 for e in batch_entries if e.get("name") == "recall_context"))
 
     batch_ctx = BatchContext(
         driver=driver,
@@ -494,6 +500,8 @@ async def execute_tool_batch(
         scheduling_turn=scheduling_turn,
         batch_abort=batch_abort,
         batch_size=len(batch_entries),
+        recall_batch_count=recall_batch_count,
+        remaining_input_tokens=remaining_input_tokens,
     )
     serial_set = set((profile.tool_scheduling or {}).get("serialTools") or [])
 

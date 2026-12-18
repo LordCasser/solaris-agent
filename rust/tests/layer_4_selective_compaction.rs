@@ -30,7 +30,6 @@ async fn layer_4_selective_compaction_recall_context_and_rewind_inheritance() {
             tools_mode: None,
             ..Default::default()
         }),
-        recall_synthesis: Some(false),
         ..Default::default()
     });
 
@@ -118,9 +117,11 @@ async fn layer_4_selective_compaction_recall_context_and_rewind_inheritance() {
     // Run manual selective compaction using prov/compact (outside allowed, no incompatible effort inherited!)
     let view = sess.compact(Some("main"), None).await.unwrap().unwrap();
     assert_eq!(view["generation"], json!(1));
+    assert_eq!(view["entries"][0]["kind"], json!("compact"));
+    assert!(view["entries"][0]["unitRanges"].is_array());
     assert_eq!(comp_models.lock().unwrap().as_slice(), &["compact"]);
 
-    // 0-LLM-call verbatim recall over compacted span c_1!
+    // 0-LLM-call local range recall over compacted span c_1!
     sess.submit("recall u1", None, None).await.unwrap();
     sess.when_idle(Some(Duration::from_secs(5))).await.unwrap();
     let rc_fact = sess
@@ -134,8 +135,8 @@ async fn layer_4_selective_compaction_recall_context_and_rewind_inheritance() {
         .tool_value(rc_fact["callRef"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    assert_eq!(rc_val["mode"], json!("verbatim"));
-    assert_eq!(rc_val["synthesized"], json!(false));
+    assert_eq!(rc_val["mode"], json!("range"));
+    assert_eq!(rc_val["units"][0]["status"], json!("compacted"));
     assert!(rc_val.to_string().contains("reply-1-ALPHA-99"));
 
     // Inverted physical range (u_2..c_1) MUST fail with invalid-arguments!

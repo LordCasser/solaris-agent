@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	modulePath     = "github.com/LordCasser/solaris-agent/go"
+	modulePath     = "github.com/LordCasser/solaris-agent/go/v2"
 	internalPrefix = modulePath + "/internal/"
 )
 

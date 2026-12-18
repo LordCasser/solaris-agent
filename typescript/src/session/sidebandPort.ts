@@ -1,5 +1,6 @@
 /** Conversation-scoped `SidebandPort` wiring with per-conversation in-flight tracking and zero-polling idle notification (Layer 5). */
 import { isReasoningEffort, type ReasoningEffort } from '../definitions/configOptions.js';
+import { DEFAULT_RECALL_SPINE_MAX_BYTES } from '../definitions/profile.js';
 import { ServiceError } from '../errors/serviceError.js';
 import type { ProviderProtocol } from '../llm/types.js';
 import type { CompactionViewRecord } from '../records/conversation.js';
@@ -35,6 +36,7 @@ export type SidebandPortContext = {
   resolveCredential(credentialRef: string): string | Promise<string>;
   ensureDriver(conversationId: string): ConversationTurnDriver;
   currentBranchId(): string;
+  getBranchRecords(): ReadonlyMap<string, unknown>;
   activeCompactionViewOf(conversationId: string): CompactionViewRecord | null;
   commitInternal(changes: readonly Change[]): number;
   onAttemptRetry?(event: AttemptRetryWatchEvent): void;
@@ -62,6 +64,15 @@ export function createSidebandPort(
     modelRetry: initialProfile.limits.modelRetry,
     ...(ctx.modelErrorPolicy === undefined ? {} : { modelErrorPolicy: ctx.modelErrorPolicy }),
     headroomTokens: initialProfile.context?.headroomTokens,
+    getSpineMaxBytes: () => {
+      const liveConv = ctx.registry.peek(conversationId) ?? conv;
+      const liveProfile = ctx.getSurface().profiles.get(liveConv.profileKey) ?? initialProfile;
+      return liveProfile.context?.recall?.spineMaxBytes ?? DEFAULT_RECALL_SPINE_MAX_BYTES;
+    },
+    getSpineSource: () => ({
+      conversationId,
+      records: ctx.getBranchRecords(),
+    }),
     captureSnapshot: includeDeferredToolCatalog =>
       ctx.ensureDriver(conversationId).captureSidebandSnapshot(includeDeferredToolCatalog),
     resolveModel: (overrideModel, overrideMaxOut, overrideEffort, kind, explicitFlags) => {

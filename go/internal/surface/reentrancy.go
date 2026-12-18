@@ -1,7 +1,7 @@
 // Package surface implements the immutable versioned HostSurfaceSnapshot, hybrid zero-unsafe
 // commit-lock reentrancy guard, generation-cached ModelDefaultsSnapshot, open BindingFallbackPolicy,
 // YAML-backed agentskills.io parser & live SkillLoader, neutral 3-layer ToolPool algebra, and
-// structural version-7 implementationHash engine (Layer 3).
+// structural version-8 implementationHash engine (Layer 3).
 //
 // Layer 3 strictly forbids importing internal/storage, internal/llm/*, internal/runtime/*, or L5.
 package surface
@@ -13,7 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
 )
 
 type commitLockCtxKey struct{}

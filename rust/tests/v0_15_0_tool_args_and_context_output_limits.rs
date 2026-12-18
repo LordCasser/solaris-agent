@@ -1453,14 +1453,13 @@ async fn v0150_pillar2_load_skill_and_recall_context_dynamic_overflow() {
         srv.close().await;
     }
 
-    // Part B: `recall_context` large verbatim overflow (> 100 KiB on 64K model, effectiveLimit = 26_214)
+    // Part B: `recall_context` large payload (> 100 KiB on 64K model) -> terminal self-bounded Range (`<= 16_384` default)
+    // with ZERO `p1.` secondary wrapping (`continuation: None`), followed by lossless `MessageSlice` reconstruction!
     let recall_dir = dir.path().join("recall_overflow");
     let big_user_blob = format!("ARCHIVED_PAYLOAD_{}", "Q".repeat(60_000));
     let big_reply_blob = format!("ARCHIVED_REPLY_{}", "W".repeat(55_000));
-    let reconstructed_recall = Arc::new(Mutex::new(String::new()));
-    let rr_c = Arc::clone(&reconstructed_recall);
-    let recall_p1 = Arc::new(Mutex::new(String::new()));
-    let rp1_c = Arc::clone(&recall_p1);
+    let reconstructed_user = Arc::new(Mutex::new(String::new()));
+    let ru_c = Arc::clone(&reconstructed_user);
 
     let r_proto = MockProtocol::from_fn(move |req| {
         let payload = &req["payload"];
@@ -1498,45 +1497,47 @@ async fn v0150_pillar2_load_skill_and_recall_context_dynamic_overflow() {
             }
             let raw = rc_msg.unwrap()["content"].as_str().unwrap();
             assert!(
-                serialized_inner_json_bytes(raw) <= 26_214,
-                "recall_context overflow preview MUST be <= 26_214 serialized bytes, got {}",
+                serialized_inner_json_bytes(raw) <= solaris_agent::DEFAULT_RECALL_MAX_PAGE_BYTES,
+                "recall_context terminal page MUST be <= DEFAULT_RECALL_MAX_PAGE_BYTES, got {}",
                 serialized_inner_json_bytes(raw)
             );
             let env: Value = serde_json::from_str(raw).unwrap();
-            assert_eq!(env["mode"], json!("verbatim"));
-            assert_eq!(env["startUnitId"], json!("c_1"));
-            assert_eq!(env["endUnitId"], json!("c_1"));
-            assert_eq!(env["startMsgIndex"], json!(0));
-            assert_eq!(env["endMsgIndex"], json!(1));
-            assert_eq!(env["truncated"], json!(true));
-            assert!(env["totalBytes"].as_u64().unwrap() > 100_000);
-            assert!(env["hint"].as_str().unwrap().contains("\"limit\":26214"));
+            assert_eq!(env["mode"], json!("range"));
+            assert!(env.get("startUnitId").is_none());
+            assert!(env.get("endUnitId").is_none());
+            assert_eq!(env["detail"], json!("compact"));
+            assert_eq!(env["remainingUnits"], json!(0));
+            assert_eq!(env["units"][0]["summaryId"], json!("c_1"));
+            assert_eq!(env["units"][0]["messages"][0]["truncated"], json!(true));
+            assert_eq!(env["units"][0]["messages"][0]["totalBytes"], json!(60_017));
+            assert!(env["units"][0]["messages"][0]["resumeOffset"].as_u64().is_some());
 
-            let ra_msgs: Vec<&Value> = msgs
+            let ms_msgs: Vec<&Value> = msgs
                 .iter()
-                .filter(|m| m["role"] == "tool" && m["callId"].as_str().unwrap_or("").starts_with("ra_"))
+                .filter(|m| m["role"] == "tool" && m["callId"].as_str().unwrap_or("").starts_with("ms_"))
                 .collect();
-            if ra_msgs.is_empty() {
-                let p1 = env["artifactRef"].as_str().unwrap().to_owned();
-                let next_off = env["nextOffset"].as_u64().unwrap();
-                *rp1_c.lock().unwrap() = p1.clone();
-                *rr_c.lock().unwrap() = env["preview"].as_str().unwrap().to_owned();
+            if ms_msgs.is_empty() {
                 return Ok(tool_reply(vec![json!({
-                    "id": "ra_0",
-                    "name": "read_artifact",
-                    "arguments": json!({"artifactRef": p1, "offset": next_off}).to_string()
+                    "id": "ms_0",
+                    "name": "recall_context",
+                    "arguments": json!({"messageIndex": 0, "offset": 0}).to_string()
                 })]));
             }
-            let pg: Value = serde_json::from_str(ra_msgs.last().unwrap()["content"].as_str().unwrap()).unwrap();
-            rr_c.lock().unwrap().push_str(pg["text"].as_str().unwrap());
+            let last_ms_raw = ms_msgs.last().unwrap()["content"].as_str().unwrap();
+            assert!(
+                serialized_inner_json_bytes(last_ms_raw) <= solaris_agent::DEFAULT_RECALL_MAX_PAGE_BYTES,
+                "MessageSlice page MUST be <= DEFAULT_RECALL_MAX_PAGE_BYTES"
+            );
+            let pg: Value = serde_json::from_str(last_ms_raw).unwrap();
+            assert_eq!(pg["mode"], json!("message_slice"));
+            ru_c.lock().unwrap().push_str(pg["text"].as_str().unwrap());
             if !pg["done"].as_bool().unwrap() {
-                let idx = ra_msgs.len();
-                let p1 = rp1_c.lock().unwrap().clone();
+                let idx = ms_msgs.len();
                 let off = pg["nextOffset"].as_u64().unwrap();
                 return Ok(tool_reply(vec![json!({
-                    "id": format!("ra_{idx}"),
-                    "name": "read_artifact",
-                    "arguments": json!({"artifactRef": p1, "offset": off}).to_string()
+                    "id": format!("ms_{idx}"),
+                    "name": "recall_context",
+                    "arguments": json!({"messageIndex": 0, "offset": off}).to_string()
                 })]));
             }
             return Ok(text_reply("recall-reconstructed"));
@@ -1555,7 +1556,6 @@ async fn v0150_pillar2_load_skill_and_recall_context_dynamic_overflow() {
             tools_mode: None,
             ..Default::default()
         }),
-        recall_synthesis: Some(false),
         ..Default::default()
     });
     let mut r_opts = AgentServerOptions::new(&recall_dir, vec![define_profile(p_rec).unwrap()], vec![prov]);
@@ -1574,16 +1574,18 @@ async fn v0150_pillar2_load_skill_and_recall_context_dynamic_overflow() {
     r_sess.submit("RECALL_NOW", None, None).await.unwrap();
     r_sess.when_idle(Some(Duration::from_secs(10))).await.unwrap();
 
-    let full_recall: Value = serde_json::from_str(&reconstructed_recall.lock().unwrap())
-        .expect("reconstructed recall payload must be valid JSON");
-    assert_eq!(full_recall["mode"], json!("verbatim"));
-    assert_eq!(full_recall["messages"][0]["content"], json!(big_user_blob));
-    assert!(full_recall["messages"][1]["content"].as_str().unwrap().starts_with("ARCHIVED_REPLY_"));
+    assert_eq!(
+        *reconstructed_user.lock().unwrap(),
+        big_user_blob,
+        "lossless MessageSlice pagination MUST reconstruct full 60 KiB user message byte-for-byte"
+    );
 
     let rc_facts = r_sess.tool_facts(Some("main"), None, None, 0).unwrap();
-    let rc_fact = rc_facts.iter().find(|f| f["name"] == "recall_context").unwrap();
-    assert!(rc_fact.get("artifactRef").and_then(Value::as_str).is_some(), "recall_context > 16 KiB evidence MUST offload via store_evidence");
-    assert!(rc_fact.pointer("/continuation/p1").and_then(Value::as_str).is_some());
+    let rc_fact = rc_facts.iter().find(|f| f["callId"] == "rc1").unwrap();
+    assert!(
+        rc_fact.get("continuation").is_none(),
+        "v2.0.0 terminal self-bounded recall_context MUST NOT produce secondary p1. continuation"
+    );
     assert_all_journal_lines_under_1mib(&recall_dir.join("sessions/s-recall/journal.jsonl"));
 
     r_sess.close().await;

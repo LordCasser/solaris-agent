@@ -291,8 +291,8 @@ test('v0.8.0 P0-1: tool taxonomy, core/dynamic strict partition, kind inference,
 // 2. Schema v5 & 409 session-schema-unsupported (NEVER 503 corrupt-session)
 // ============================================================================
 
-test('v0.8.0 / v0.19.0 P0-2: schema v7 rejects v4, v5, v6, and v8 journals with 409 session-schema-unsupported on openSession, cold forkSession, and unopened deleteSession', async t => {
-  assert.equal(SESSION_SCHEMA_VERSION, 7);
+test('v0.8.0 / v2.0.0 P0-2: schema v8 rejects v4, v5, v6, v7, and v9 journals with 409 session-schema-unsupported on openSession, cold forkSession, and unopened deleteSession', async t => {
+  assert.equal(SESSION_SCHEMA_VERSION, 8);
   const dataDir = tempDataDir(t, 'solaris-v080-schema-');
   const server = await createAgentServer({
     dataDir,
@@ -303,11 +303,11 @@ test('v0.8.0 / v0.19.0 P0-2: schema v7 rejects v4, v5, v6, and v8 journals with 
   });
   t.after(() => server.close());
 
-  const session = await server.createSession({ sessionId: 'v7-seed' });
-  assert.equal(session.view().schemaVersion, 7);
+  const session = await server.createSession({ sessionId: 'v8-seed' });
+  assert.equal(session.view().schemaVersion, 8);
   await session.close();
 
-  const seedJournalPath = join(dataDir, 'sessions', 'v7-seed', 'journal.jsonl');
+  const seedJournalPath = join(dataDir, 'sessions', 'v8-seed', 'journal.jsonl');
   const seedRaw = readFileSync(seedJournalPath, 'utf8');
 
   const writeMutatedJournal = (sid: string, targetVersion: number, useLegacyBirthTools: boolean): void => {
@@ -333,15 +333,16 @@ test('v0.8.0 / v0.19.0 P0-2: schema v7 rejects v4, v5, v6, and v8 journals with 
   writeMutatedJournal('legacy-v4', 4, true);
   writeMutatedJournal('legacy-v5', 5, false);
   writeMutatedJournal('legacy-v6', 6, false);
-  writeMutatedJournal('future-v8', 8, false);
+  writeMutatedJournal('legacy-v7', 7, false);
+  writeMutatedJournal('future-v9', 9, false);
 
-  for (const [sid, expectedFound] of [['legacy-v4', 4], ['legacy-v5', 5], ['legacy-v6', 6], ['future-v8', 8]] as const) {
+  for (const [sid, expectedFound] of [['legacy-v4', 4], ['legacy-v5', 5], ['legacy-v6', 6], ['legacy-v7', 7], ['future-v9', 9]] as const) {
     const checkErr = (e: unknown): boolean =>
       e instanceof ServiceError
       && e.code === 'session-schema-unsupported'
       && e.status === 409
       && (e.details as Record<string, unknown>)?.found === expectedFound
-      && (e.details as Record<string, unknown>)?.supported === 7;
+      && (e.details as Record<string, unknown>)?.supported === 8;
 
     await assert.rejects(() => server.openSession(sid), checkErr);
     await assert.rejects(() => server.forkSession(sid, { newSessionId: `${sid}-fork` }), checkErr);
@@ -2039,18 +2040,18 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
 
   await assert.rejects(
     () => server.openSession('S_ZERO_SIDE_EFFECT_V4'),
-    (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 4 && e.details?.supported === 7,
+    (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 4 && e.details?.supported === 8,
   );
   // Zero disk side effects: `index/manifest.json` MUST NOT have been created!
   assert.equal(existsSync(manifestPath), false);
 
-  // 2) Synthetic v8 journal with an extended future `request.result` record shape (which Journal's
+  // 2) Synthetic v9 journal with an extended future `request.result` record shape (which Journal's
   //    `response.ts` codec would otherwise reject as `503 corrupt-session`!).
-  const v8Dir = join(dataDir, 'sessions', 'S_FUTURE_V8_EXT');
-  mkdirSync(v8Dir, { recursive: true });
-  const v8JournalPath = join(v8Dir, 'journal.jsonl');
-  const v8ManifestPath = join(v8Dir, 'index', 'manifest.json');
-  const v8Lines = [
+  const v9Dir = join(dataDir, 'sessions', 'S_FUTURE_V9_EXT');
+  mkdirSync(v9Dir, { recursive: true });
+  const v9JournalPath = join(v9Dir, 'journal.jsonl');
+  const v9ManifestPath = join(v9Dir, 'index', 'manifest.json');
+  const v9Lines = [
     JSON.stringify({
       version: 1,
       seq: 1,
@@ -2058,8 +2059,8 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
         {
           id: 'session:meta',
           value: {
-            sessionId: 'S_FUTURE_V8_EXT',
-            schemaVersion: 8,
+            sessionId: 'S_FUTURE_V9_EXT',
+            schemaVersion: 9,
             rootConversationId: 'main',
             foregroundConversationId: 'main',
             createdAt: new Date().toISOString(),
@@ -2076,8 +2077,8 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
           value: {
             id: 'req_future_1',
             result: {
-              // Future v8 responseRef format unrecognized by v7 `response.ts` codec
-              responseRef: 'future_v8_non_hex_codec_ref',
+              // Future v9 responseRef format unrecognized by v8 `response.ts` codec
+              responseRef: 'future_v9_non_hex_codec_ref',
               futureExtraField: { nested: true },
             },
           },
@@ -2085,19 +2086,19 @@ test('v0.8.0 Review R1-4 (P1-3): pre-Journal first-line check rejects v4 with ze
       ],
     }),
   ];
-  writeFileSync(v8JournalPath, `${v8Lines.join('\n')}\n`, 'utf8');
+  writeFileSync(v9JournalPath, `${v9Lines.join('\n')}\n`, 'utf8');
 
   for (const op of [
-    () => server.openSession('S_FUTURE_V8_EXT'),
-    () => server.forkSession('S_FUTURE_V8_EXT'),
-    () => server.deleteSession('S_FUTURE_V8_EXT'),
+    () => server.openSession('S_FUTURE_V9_EXT'),
+    () => server.forkSession('S_FUTURE_V9_EXT'),
+    () => server.deleteSession('S_FUTURE_V9_EXT'),
   ]) {
     await assert.rejects(
       op,
-      (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 8 && e.details?.supported === 7,
+      (e: unknown) => e instanceof ServiceError && e.code === 'session-schema-unsupported' && e.status === 409 && e.details?.found === 9 && e.details?.supported === 8,
     );
   }
-  assert.equal(existsSync(v8ManifestPath), false);
+  assert.equal(existsSync(v9ManifestPath), false);
 });
 
 test('v0.8.0 Review R1-5 (P2-3, P2-5c, streaming schema-change): sideband.onComplete allows updateSurface/setOverrides without deadlock, mid-stream schema change fails tool-changed with zero parse execution, and hot-swapped parse closure runs after Point 1', async t => {

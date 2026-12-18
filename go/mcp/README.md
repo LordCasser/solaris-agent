@@ -1,10 +1,10 @@
 # `mcp/` — 可选 Go stdio MCP 客户端子模块 (`package solarismcp`)
 
-本目录是 Solaris Go SDK 的独立可选 Go 子模块（`github.com/LordCasser/solaris-agent/go/mcp`），用于在宿主需要接入外部 stdio Model Context Protocol (MCP) 工具服务器时按需引入官方 [`github.com/modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk)（`v1.4.0`）。
+本目录是 Solaris Go SDK 的独立可选 Go 子模块（`github.com/LordCasser/solaris-agent/go/mcp/v2`），用于在宿主需要接入外部 stdio Model Context Protocol (MCP) 工具服务器时按需引入官方 [`github.com/modelcontextprotocol/go-sdk`](https://github.com/modelcontextprotocol/go-sdk)（`v1.4.0`）。
 
 ## 架构位置与职责边界
 
-- **严格零内部依赖**：本子模块仅导入公开根包 [`github.com/LordCasser/solaris-agent/go`](../README.md)（`package solarisagent`）、官方 `github.com/modelcontextprotocol/go-sdk/mcp` 与 Go 标准库，严禁导入 `go/internal/...`（由 [`internal/dag_test.go`](../internal/dag_test.go) 自动化守卫）。
+- **严格零内部依赖**：本子模块仅导入公开根包 [`github.com/LordCasser/solaris-agent/go/v2`](../README.md)（`package solarisagent`）、官方 `github.com/modelcontextprotocol/go-sdk/mcp` 与 Go 标准库，严禁导入 `go/internal/...`（由 [`internal/dag_test.go`](../internal/dag_test.go) 自动化守卫）。
 - **核心隔离**：核心模块 `go/go.mod` 不包含任何 MCP SDK 依赖；未配置 `Connection` 且未注入 `Connector` 的 `MCPToolSource` 在 `CreateAgentServer` 中返回 `400 unsupported-capability { capability: "mcp" }`。
 - **有界关闭与防孤儿进程**：`MCPConnection.Close` 强制执行有界优雅退出（默认 `250ms`）并在超时或上下文取消时立即强杀子进程，防止残留孤儿进程。
 

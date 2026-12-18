@@ -12,9 +12,9 @@ import (
 	"math/rand/v2"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ModelErrorPolicyMode selects how runtime classified ModelErrors are decided.
@@ -36,7 +36,7 @@ const (
 	ModelErrorActionFail            ModelErrorAction = "fail"
 )
 
-// ModelErrorPurpose identifies which of the 5 sampling purposes encountered the ModelError.
+// ModelErrorPurpose identifies which of the 4 sampling purposes encountered the ModelError.
 type ModelErrorPurpose string
 
 const (
@@ -44,7 +44,6 @@ const (
 	ModelErrorPurposeSideband   ModelErrorPurpose = "sideband"
 	ModelErrorPurposeProbe      ModelErrorPurpose = "probe"
 	ModelErrorPurposeCompaction ModelErrorPurpose = "compaction"
-	ModelErrorPurposeRecall     ModelErrorPurpose = "recall"
 )
 
 // ModelProtocol identifies the effective wire protocol of the failed sampling attempt.

@@ -8,7 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // OverrideState distinguishes omitted (Unspecified), explicit null (Clear), and explicit value (Set).

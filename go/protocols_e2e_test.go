@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
 )
 
 // ==================== Shared Test Helpers (Public API Only) ====================
@@ -302,6 +302,57 @@ func TestProtocolE2EChatCompletionsFullLoopRetryAndOverflowCompaction(t *testing
 		}
 
 		switch {
+		case lastRole == "user" && strings.Contains(lastContent, "TURN3_OVERFLOW"):
+			if !overflowOnce.Swap(true) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"This model's maximum context length is 32000 tokens."}}`))
+				return
+			}
+			// Verify fresh retried request carries compacted context anchor text!
+			rawBody := mustJSON(t, body)
+			reply := "Recovered after BlockingCompact!"
+			if !strings.Contains(rawBody, "Compacted summary.") {
+				reply = "MISSING_COMPACTION_ANCHOR"
+			}
+			writeSSEHeaders(w)
+			writeSSEData(w, "", mustJSON(t, map[string]any{
+				"choices": []map[string]any{
+					{"index": 0, "delta": map[string]any{"content": reply}, "finish_reason": "stop"},
+				},
+			}))
+			writeSSEData(w, "", mustJSON(t, map[string]any{
+				"choices": []map[string]any{},
+				"usage": map[string]any{
+					"prompt_tokens":     95,
+					"completion_tokens": 12,
+				},
+			}))
+			writeSSEData(w, "", "[DONE]")
+
+		case lastRole == "user" && strings.Contains(lastContent, "TURN2_RETRY"):
+			if !turn2FailedOnce.Swap(true) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow down"}}`))
+				return
+			}
+			writeSSEHeaders(w)
+			writeSSEData(w, "", mustJSON(t, map[string]any{
+				"choices": []map[string]any{
+					{"index": 0, "delta": map[string]any{"content": "Recovered after 429 retry."}, "finish_reason": "stop"},
+				},
+			}))
+			writeSSEData(w, "", mustJSON(t, map[string]any{
+				"choices": []map[string]any{},
+				"usage": map[string]any{
+					"prompt_tokens":     210,
+					"completion_tokens": 14,
+				},
+			}))
+			writeSSEData(w, "", "[DONE]")
+
 		case lastRole == "user" && strings.Contains(lastContent, "TURN1_TOOL"):
 			writeSSEHeaders(w)
 			writeSSEData(w, "", mustJSON(t, map[string]any{
@@ -370,57 +421,6 @@ func TestProtocolE2EChatCompletionsFullLoopRetryAndOverflowCompaction(t *testing
 				"usage": map[string]any{
 					"prompt_tokens":     180,
 					"completion_tokens": 18,
-				},
-			}))
-			writeSSEData(w, "", "[DONE]")
-
-		case lastRole == "user" && strings.Contains(lastContent, "TURN2_RETRY"):
-			if !turn2FailedOnce.Swap(true) {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Retry-After", "1")
-				w.WriteHeader(http.StatusTooManyRequests)
-				_, _ = w.Write([]byte(`{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"slow down"}}`))
-				return
-			}
-			writeSSEHeaders(w)
-			writeSSEData(w, "", mustJSON(t, map[string]any{
-				"choices": []map[string]any{
-					{"index": 0, "delta": map[string]any{"content": "Recovered after 429 retry."}, "finish_reason": "stop"},
-				},
-			}))
-			writeSSEData(w, "", mustJSON(t, map[string]any{
-				"choices": []map[string]any{},
-				"usage": map[string]any{
-					"prompt_tokens":     210,
-					"completion_tokens": 14,
-				},
-			}))
-			writeSSEData(w, "", "[DONE]")
-
-		case lastRole == "user" && strings.Contains(lastContent, "TURN3_OVERFLOW"):
-			if !overflowOnce.Swap(true) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = w.Write([]byte(`{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"This model's maximum context length is 32000 tokens."}}`))
-				return
-			}
-			// Verify fresh retried request carries compacted context anchor text!
-			rawBody := mustJSON(t, body)
-			reply := "Recovered after BlockingCompact!"
-			if !strings.Contains(rawBody, "Compacted summary.") {
-				reply = "MISSING_COMPACTION_ANCHOR"
-			}
-			writeSSEHeaders(w)
-			writeSSEData(w, "", mustJSON(t, map[string]any{
-				"choices": []map[string]any{
-					{"index": 0, "delta": map[string]any{"content": reply}, "finish_reason": "stop"},
-				},
-			}))
-			writeSSEData(w, "", mustJSON(t, map[string]any{
-				"choices": []map[string]any{},
-				"usage": map[string]any{
-					"prompt_tokens":     95,
-					"completion_tokens": 12,
 				},
 			}))
 			writeSSEData(w, "", "[DONE]")

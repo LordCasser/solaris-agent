@@ -1,6 +1,6 @@
 //! Unified, synchronous, runtime-only model error policy (`AgentServerOptions::model_error_policy`).
 //!
-//! Governs all 5 sampling purposes (`turn`, `sideband`, `probe`, `compaction`, `recall`) with
+//! Governs all 4 sampling purposes (`turn`, `sideband`, `probe`, `compaction`) with
 //! zero-cost strong enums (`Copy`, `const fn`, `Duration`), borrowed read-only context
 //! (`&ModelErrorContext`) preserving unstripped `details` + orthogonal [`UpstreamRawError`],
 //! `std::panic::catch_unwind` fail-closed isolation (`400 invalid-model-error-policy`),
@@ -18,14 +18,13 @@ use crate::definitions::ResolvedModelRetry;
 use crate::errors::{Error, UpstreamRawError};
 use crate::llm::attempt::{compute_retry_delay_ms, is_retryable_model_error};
 
-/// Closed 5-variant sampling purpose delivered to [`ModelErrorPolicy`] callbacks.
+/// Closed 4-variant sampling purpose delivered to [`ModelErrorPolicy`] callbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModelErrorPurpose {
     Turn,
     Sideband,
     Probe,
     Compaction,
-    Recall,
 }
 
 impl ModelErrorPurpose {
@@ -35,7 +34,6 @@ impl ModelErrorPurpose {
             Self::Sideband => "sideband",
             Self::Probe => "probe",
             Self::Compaction => "compaction",
-            Self::Recall => "recall",
         }
     }
 
@@ -45,7 +43,6 @@ impl ModelErrorPurpose {
             "sideband" => Self::Sideband,
             "probe" => Self::Probe,
             "compaction" => Self::Compaction,
-            "recall" => Self::Recall,
             _ => Self::Sideband,
         }
     }
@@ -243,7 +240,7 @@ pub type ModelErrorPolicyFn = Arc<dyn Fn(&ModelErrorContext) -> ModelErrorDecisi
 
 /// Server-level model error handling policy (`AgentServerOptions::model_error_policy`).
 ///
-/// Purely runtime-only: excluded from `session:meta`, `implementationHash` v7, and `update_surface`.
+/// Purely runtime-only: excluded from `session:meta`, `implementationHash` v8, and `update_surface`.
 #[derive(Clone, Default)]
 pub enum ModelErrorPolicy {
     /// Built-in default rules with zero callback allocation overhead.

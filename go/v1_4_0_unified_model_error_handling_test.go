@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
 )
 
 func u32p(v uint32) *uint32 { return &v }
@@ -1075,7 +1075,6 @@ func TestV140_Layer2_AllFiveSamplingPurposes(t *testing.T) {
 			"sideband":   true,
 			"probe":      true,
 			"compaction": true,
-			"recall":     true,
 		}
 		recallToolTriggered atomic.Bool
 	)
@@ -1095,8 +1094,6 @@ func TestV140_Layer2_AllFiveSamplingPurposes(t *testing.T) {
 				kind = "sideband"
 			case strings.Contains(lastContent, "PROBE-MARKER"):
 				kind = "probe"
-			case strings.Contains(lastContent, "Recall synthesis request over archived messages"):
-				kind = "recall"
 			case strings.Contains(lastContent, "COMPACT-FOCUS-MARKER") || strings.Contains(lastContent, "CompactionPlanSchema"):
 				kind = "compaction"
 			}
@@ -1132,7 +1129,7 @@ func TestV140_Layer2_AllFiveSamplingPurposes(t *testing.T) {
 							ToolCall: &solarisagent.ModelToolCall{
 								ID:        "tc-recall-1",
 								Name:      "recall_context",
-								Arguments: `{"startUnitId":"u_1","endUnitId":"u_1","question":"summarize archived entry"}`,
+								Arguments: `{"startUnitId":"u_1","endUnitId":"u_1"}`,
 							},
 						},
 						{
@@ -1159,8 +1156,7 @@ func TestV140_Layer2_AllFiveSamplingPurposes(t *testing.T) {
 	profile := v140Profile(t, func(o *solarisagent.ProfileOptions) {
 		o.Limits.ModelRetry = &solarisagent.ModelRetryOptions{MaxAttempts: u32p(2), InitialDelayMS: u64p(5), MaxDelayMS: u64p(20)}
 		o.Context = &solarisagent.ContextOptions{
-			RecallSynthesis: boolp(true),
-			Compaction:      &solarisagent.CompactionOptions{},
+			Compaction: &solarisagent.CompactionOptions{},
 		}
 	})
 
@@ -1221,7 +1217,6 @@ func TestV140_Layer2_AllFiveSamplingPurposes(t *testing.T) {
 		solarisagent.ModelErrorPurposeSideband,
 		solarisagent.ModelErrorPurposeProbe,
 		solarisagent.ModelErrorPurposeCompaction,
-		solarisagent.ModelErrorPurposeRecall,
 	} {
 		mc, ok := seenByP[p]
 		if !ok {
@@ -1759,7 +1754,7 @@ func TestV140_Layer2_HardCeilingsAndPreemption(t *testing.T) {
 
 // ============================================================================
 // 8. Layer 2 Fail-Closed Policy Errors (Panic, Go Error, Invalid Decision incl.
-//    Negative Sub-ms Duration) + Persistence + Turns() + Recall/Compaction Degrade
+//    Negative Sub-ms Duration) + Persistence + Turns() + Compaction Degrade
 // ============================================================================
 
 func TestV140_Layer2_FailClosedPolicyErrorsAndGracefulSubcallDegradation(t *testing.T) {
@@ -1915,9 +1910,6 @@ func TestV140_Layer2_FailClosedPolicyErrorsAndGracefulSubcallDegradation(t *test
 				if len(req.Messages) > 0 {
 					last, _ = req.Messages[len(req.Messages)-1]["content"].(string)
 				}
-				if strings.Contains(last, "Recall synthesis request over archived messages") {
-					return v140FailStream(solarisagent.NewModelError("transport", true, "recall-err", nil), "", 10, 0), nil
-				}
 				if strings.Contains(last, "CompactionPlanSchema") {
 					if compactShouldFail.Load() {
 						return v140FailStream(solarisagent.NewModelError("transport", true, "compact-err", nil), "", 10, 0), nil
@@ -1934,7 +1926,7 @@ func TestV140_Layer2_FailClosedPolicyErrorsAndGracefulSubcallDegradation(t *test
 								ToolCall: &solarisagent.ModelToolCall{
 									ID:        "tc-recall-deg",
 									Name:      "recall_context",
-									Arguments: `{"startUnitId":"u_1","endUnitId":"u_1","question":"what was archived?"}`,
+									Arguments: `{"startUnitId":"u_1","endUnitId":"u_1"}`,
 								},
 							},
 							{
@@ -1950,17 +1942,16 @@ func TestV140_Layer2_FailClosedPolicyErrorsAndGracefulSubcallDegradation(t *test
 			},
 		}
 
-		// Policy panics specifically on recall & compaction purposes!
+		// Policy panics specifically on compaction purpose (recall_context makes 0 LLM calls in v2.0.0)!
 		pol := solarisagent.CustomModelErrorPolicy(func(mctx solarisagent.ModelErrorContext) (solarisagent.ModelErrorDecision, error) {
-			if mctx.Purpose == solarisagent.ModelErrorPurposeRecall || mctx.Purpose == solarisagent.ModelErrorPurposeCompaction {
+			if mctx.Purpose == solarisagent.ModelErrorPurposeCompaction {
 				panic("subcall policy boom")
 			}
 			return solarisagent.DefaultErrorDecision(), nil
 		})
 		profile := v140Profile(t, func(o *solarisagent.ProfileOptions) {
 			o.Context = &solarisagent.ContextOptions{
-				RecallSynthesis: boolp(true),
-				Compaction:      &solarisagent.CompactionOptions{},
+				Compaction: &solarisagent.CompactionOptions{},
 			}
 		})
 		srv, _ := solarisagent.CreateAgentServer(ctx, solarisagent.AgentServerOptions{
@@ -2004,27 +1995,27 @@ func TestV140_Layer2_FailClosedPolicyErrorsAndGracefulSubcallDegradation(t *test
 			t.Fatalf("sess.ToolValue(%q): %v", callRef, err)
 		}
 		valMap, ok := valRaw.(map[string]any)
-		if !ok || valMap["mode"] != "verbatim" || valMap["synthesized"] != false || valMap["synthesisStatus"] != "unavailable" {
-			t.Fatalf("recall_context degraded ToolValue mismatch: got %#v, want mode=verbatim synthesized=false synthesisStatus=unavailable", valRaw)
+		if !ok || valMap["mode"] != "range" {
+			t.Fatalf("recall_context pure local ToolValue mismatch: got %#v, want mode=range", valRaw)
 		}
 		msgs, _ := fg.Messages()
-		foundVerbatim := false
+		foundRange := false
 		for _, m := range msgs {
 			if m["role"] == "tool" {
-				if c, _ := m["content"].(string); strings.Contains(c, `"mode":"verbatim"`) {
+				if c, _ := m["content"].(string); strings.Contains(c, `"mode":"range"`) {
 					var receipt map[string]any
 					if err := json.Unmarshal([]byte(c), &receipt); err != nil {
 						t.Fatalf("recall tool receipt not valid JSON: %v", err)
 					}
-					if receipt["mode"] != "verbatim" || receipt["synthesisStatus"] != "unavailable" {
-						t.Fatalf("expected verbatim tool receipt with synthesisStatus=unavailable, got %#v", receipt)
+					if receipt["mode"] != "range" {
+						t.Fatalf("expected range tool receipt, got %#v", receipt)
 					}
-					foundVerbatim = true
+					foundRange = true
 				}
 			}
 		}
-		if !foundVerbatim {
-			t.Fatalf("expected verbatim tool receipt in conversation messages, got %+v", msgs)
+		if !foundRange {
+			t.Fatalf("expected range tool receipt in conversation messages, got %+v", msgs)
 		}
 
 		// Compaction encounters policy panic -> emits compaction_settled(status: "failed", reason: "invalid-model-error-policy") without crashing!

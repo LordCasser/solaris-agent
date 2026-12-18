@@ -180,7 +180,7 @@ fn append_raw_journal_line(jpath: &std::path::Path, changes: Vec<Value>) {
 
 #[tokio::test]
 async fn v0190_pillar1_schema_v7_rejection_record_event_whitelist_staged_invariant_and_reads() {
-    assert_eq!(SESSION_SCHEMA_VERSION, 7);
+    assert_eq!(SESSION_SCHEMA_VERSION, 8);
     assert_eq!(RUNTIME_EVENT_KINDS.len(), 12);
     assert_eq!(PERSISTENT_RUNTIME_EVENT_KINDS.len(), 9);
     assert_eq!(TRANSIENT_RUNTIME_EVENT_KINDS.len(), 3);
@@ -294,8 +294,8 @@ async fn v0190_pillar1_schema_v7_rejection_record_event_whitelist_staged_invaria
     s_opts.protocol = Some(proto);
     let srv = create_agent_server(s_opts).unwrap();
 
-    // 1. Schema v6 and v8 volumes rejected BEFORE conversation parsing + `list_session_summaries` -> UnsupportedSchema!
-    for (sid, bad_ver) in [("vol-v6", 6u64), ("vol-v8", 8u64)] {
+    // 1. Schema v7 and v9 volumes rejected BEFORE conversation parsing + `list_session_summaries` -> UnsupportedSchema!
+    for (sid, bad_ver) in [("vol-v7", 7u64), ("vol-v9", 9u64)] {
         let mut cs = CreateSessionOptions::new("main");
         cs.session_id = Some(sid.into());
         let s = srv.create_session(cs).await.unwrap();
@@ -328,12 +328,12 @@ async fn v0190_pillar1_schema_v7_rejection_record_event_whitelist_staged_invaria
         ] {
             assert_eq!(err.code, "session-schema-unsupported");
             assert_eq!(err.status, 409);
-            assert_eq!(err.details, Some(json!({"found": bad_ver, "supported": 7})));
+            assert_eq!(err.details, Some(json!({"found": bad_ver, "supported": 8})));
         }
     }
 
     let summaries = srv.list_session_summaries().await.unwrap();
-    for sid in ["vol-v6", "vol-v8"] {
+    for sid in ["vol-v7", "vol-v9"] {
         let item = summaries.iter().find(|s| s.session_id == sid).unwrap();
         assert_eq!(item.status, SessionSummaryStatus::UnsupportedSchema);
         assert_eq!(item.error_code.as_deref(), Some("session-schema-unsupported"));

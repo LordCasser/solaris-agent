@@ -10,15 +10,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/collaboration"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/execution"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/host"
-	"github.com/LordCasser/solaris-agent/go/internal/storage"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/collaboration"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/execution"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/host"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/storage"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // Minimal valid 1x1 RGBA PNG for multimodal preflight tests.
@@ -50,15 +50,19 @@ func TestWave3C_C_P1_2_VersionedCompactionViewLoadAndRewind(t *testing.T) {
 			ConversationID: "main",
 			Entries: []records.CompactionViewEntry{
 				{
-					Action:        "compact",
-					SummaryUnitID: "sum_1",
+					Kind:          "compact",
+					SummaryID:     "c_1",
+					StartUnitID:   "u_1",
+					EndUnitID:     "u_2",
 					Summary:       "Summary of msgs 0..1",
 					StartMsgIndex: 0,
 					EndMsgIndex:   1,
 				},
 				{
-					Action:        "compact",
-					SummaryUnitID: "sum_2",
+					Kind:          "compact",
+					SummaryID:     "c_2",
+					StartUnitID:   "u_3",
+					EndUnitID:     "u_4",
 					Summary:       "Summary of msgs 2..3",
 					StartMsgIndex: 2,
 					EndMsgIndex:   3,
@@ -92,8 +96,10 @@ func TestWave3C_C_P1_2_VersionedCompactionViewLoadAndRewind(t *testing.T) {
 			ConversationID: "main",
 			Entries: []records.CompactionViewEntry{
 				{
-					Action:        "compact",
-					SummaryUnitID: "sum_all",
+					Kind:          "compact",
+					SummaryID:     "c_3",
+					StartUnitID:   "u_1",
+					EndUnitID:     "u_4",
 					Summary:       "Summary of 0..3",
 					StartMsgIndex: 0,
 					EndMsgIndex:   3,
@@ -149,8 +155,8 @@ func TestWave3C_C_P1_2_VersionedCompactionViewLoadAndRewind(t *testing.T) {
 			t.Fatalf("expected cv_v3 tombstoned after rewind")
 		}
 		rec, _, key := loadActiveCompactionView(ws, "main")
-		if key != records.CompactionViewKey("main", "cv_v2") || rec == nil || len(rec.Entries) != 1 || rec.Entries[0].SummaryUnitID != "sum_1" {
-			t.Fatalf("expected trimmed cv_v2 with only sum_1, got key=%q rec=%+v", key, rec)
+		if key != records.CompactionViewKey("main", "cv_v2") || rec == nil || len(rec.Entries) != 1 || rec.Entries[0].SummaryID != "c_1" {
+			t.Fatalf("expected trimmed cv_v2 with only c_1, got key=%q rec=%+v", key, rec)
 		}
 		return nil
 	}); err != nil {

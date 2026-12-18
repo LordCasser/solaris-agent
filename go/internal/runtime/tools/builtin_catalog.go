@@ -4,11 +4,11 @@ import (
 	"context"
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/definitions"
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // Canonical reserved names for all 17 built-in system runtime tools.
@@ -86,18 +86,65 @@ func BuildReadArtifactTool() *definitions.ToolDefinition {
 }
 
 // BuildRecallContextTool constructs the built-in `recall_context` definition aligned with the
-// canonical coordinate recall schema (`required: ["startUnitId", "endUnitId"]`, optional `question`).
+// flat 3-mode deterministic recall schema (Search / Range / MessageSlice, additionalProperties: false,
+// zero top-level oneOf/anyOf).
 func BuildRecallContextTool() *definitions.ToolDefinition {
 	return builtinSystemStub(
 		RecallContextToolName,
-		"Recover verbatim or synthesized details from previously compacted context units.",
+		"Deterministically inspect compacted conversation history with zero extra model calls. "+
+			"Choose one of three mutually exclusive modes: "+
+			"(1) Search compacted units: { query, cursor?, limit? }; "+
+			"(2) Read closed unit range: { startUnitId, endUnitId?, detail?, limit? }; "+
+			"(3) Slice a message or assistant tool-call arguments by UTF-8 byte offset: { messageIndex, callId?, offset?, limit? }.",
 		map[string]any{
-			"type":     "object",
-			"required": []any{"startUnitId", "endUnitId"},
+			"type":                 "object",
+			"additionalProperties": false,
 			"properties": map[string]any{
-				"startUnitId": map[string]any{"type": "string", "minLength": 1},
-				"endUnitId":   map[string]any{"type": "string", "minLength": 1},
-				"question":    map[string]any{"type": "string"},
+				"query": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Search mode: keywords, identifiers, or '*' to list compacted units.",
+				},
+				"cursor": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Search mode pagination cursor from a previous search call.",
+				},
+				"startUnitId": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Range mode: starting unit ID (u_<N> or c_<N>).",
+				},
+				"endUnitId": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "Range mode: inclusive ending unit ID (defaults to startUnitId).",
+				},
+				"detail": map[string]any{
+					"type":        "string",
+					"enum":        []any{"compact", "full"},
+					"description": "Range mode: 'compact' (default) folds large tool payloads with resumeOffset; 'full' maximizes inline text within page budget.",
+				},
+				"messageIndex": map[string]any{
+					"type":        "integer",
+					"minimum":     0,
+					"description": "MessageSlice mode: 0-based physical message index to slice losslessly by UTF-8 bytes.",
+				},
+				"callId": map[string]any{
+					"type":        "string",
+					"minLength":   1,
+					"description": "MessageSlice mode: optional assistant tool-call ID to slice authoritative raw arguments.",
+				},
+				"offset": map[string]any{
+					"type":        "integer",
+					"minimum":     0,
+					"description": "MessageSlice mode: 0-based UTF-8 byte offset (default 0).",
+				},
+				"limit": map[string]any{
+					"type":        "integer",
+					"minimum":     1,
+					"description": "Page size limit (units for Search/Range, UTF-8 bytes for MessageSlice).",
+				},
 			},
 		},
 		"recall",

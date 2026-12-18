@@ -8,10 +8,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/LordCasser/solaris-agent/go/internal/llm/estimate"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/projection"
-	"github.com/LordCasser/solaris-agent/go/internal/records"
-	"github.com/LordCasser/solaris-agent/go/internal/util"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/definitions"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/estimate"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/projection"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/records"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/util"
 )
 
 // ContextUnitKind is the closed 5-kind classification of self-contained ContextUnits.
@@ -43,14 +44,31 @@ type ContextUnit struct {
 	EndSeq          uint64
 	EstimatedTokens uint64
 	Messages        []IndexedMessage
-	// UnitRanges maps unitId -> [startMsgIndex, endMsgIndex] (including nested historical units for compaction anchors).
-	UnitRanges     map[string][2]uint64
+	// UnitRanges maps unitId -> [startMsgIndex, endMsgIndex] (including nested historical units and summary IDs for lookup).
+	UnitRanges map[string][2]uint64
+	// LeafUnitRanges holds strictly leaf atomic `u_<N>` ranges sorted ascending by StartMsgIndex.
+	LeafUnitRanges []records.CompactionUnitRange
+	// SummaryRanges holds absorbed ancestor `c_<N>` summary ranges from multi-generation compaction.
+	SummaryRanges  []records.CompactionUnitRange
 	SummaryID      string
 	StartUnitID    string
 	EndUnitID      string
 	CoveredUnitIDs []string
 	Summary        string
 	PreservedRefs  []string
+}
+
+// HasCompactEntry reports whether view contains at least one `"compact"` span.
+func HasCompactEntry(view *records.CompactionViewRecord) bool {
+	if view == nil {
+		return false
+	}
+	for _, entry := range view.Entries {
+		if entry.Kind == "compact" {
+			return true
+		}
+	}
+	return false
 }
 
 func msgIndexOf(im IndexedMessage) uint64 {
@@ -238,6 +256,7 @@ func segmentRawUnits(messages []IndexedMessage, startUnitOrdinal, startSummaryOr
 						EstimatedTokens: EstimateMessagesTokens(rawMessagesFromIndexed(group)),
 						Messages:        group,
 						UnitRanges:      map[string][2]uint64{uid: {sIdx, eIdx}},
+						LeafUnitRanges:  []records.CompactionUnitRange{{UnitID: uid, StartMsgIndex: sIdx, EndMsgIndex: eIdx}},
 					})
 					i = j
 					continue
@@ -307,6 +326,7 @@ func segmentRawUnits(messages []IndexedMessage, startUnitOrdinal, startSummaryOr
 			EstimatedTokens: EstimateMessagesTokens([]map[string]any{msg}),
 			Messages:        []IndexedMessage{im},
 			UnitRanges:      map[string][2]uint64{uid: {idx, idx}},
+			LeafUnitRanges:  []records.CompactionUnitRange{{UnitID: uid, StartMsgIndex: idx, EndMsgIndex: idx}},
 		})
 		i++
 	}
@@ -332,64 +352,397 @@ func extractStringSliceAny(raw any) []string {
 
 func extractCompactionSummaryText(msg map[string]any) string {
 	content := projection.StringField(msg, "content")
-	if decoded, err := util.DecodeStrictJSON([]byte(content)); err == nil {
-		if obj, ok := decoded.(map[string]any); ok {
-			if s, ok := obj["summary"].(string); ok {
-				return s
-			}
+	if start := strings.Index(content, "<summary>\n"); start >= 0 {
+		rest := content[start+len("<summary>\n"):]
+		if end := strings.Index(rest, "\n</summary>"); end >= 0 {
+			return xmlUnescapeText(rest[:end])
 		}
 	}
 	return content
 }
 
-// BuildCompactedContextAnchorEvent constructs the transient `role: "event"`
-// (`event: "compacted_context_anchor"`) message for one compacted summary span.
-// Never carries legacy fields (`synthetic`, `toolCalls`, `callId`, `callRef`, `name`, `isError`).
+var (
+	xmlTextEscaper   = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	xmlAttrEscaper   = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
+	xmlTextUnescaper = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
+)
+
+func xmlEscapeText(s string) string {
+	return xmlTextEscaper.Replace(s)
+}
+
+func xmlEscapeAttr(s string) string {
+	return xmlAttrEscaper.Replace(s)
+}
+
+func xmlUnescapeText(s string) string {
+	return xmlTextUnescaper.Replace(s)
+}
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+}
+
+// collapseASCIIWhitespace collapses runs of ASCII whitespace into a single ASCII space and trims
+// leading/trailing ASCII whitespace without splitting multi-byte UTF-8 sequences.
+func collapseASCIIWhitespace(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inSpace := true // trim leading whitespace
+	for i := range len(s) {
+		ch := s[i]
+		if isASCIIWhitespace(ch) {
+			if !inSpace {
+				b.WriteByte(' ')
+				inSpace = true
+			}
+			continue
+		}
+		b.WriteByte(ch)
+		inSpace = false
+	}
+	out := b.String()
+	if strings.HasSuffix(out, " ") {
+		out = out[:len(out)-1]
+	}
+	return out
+}
+
+// truncateUTF8WithEllipsis returns s unchanged when len(s) <= maxBytes; otherwise truncates to
+// a valid UTF-8 prefix of at most maxBytes-3 bytes and appends "...".
+func truncateUTF8WithEllipsis(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 3 {
+		return util.TruncateUTF8Bytes(s, maxBytes)
+	}
+	return util.TruncateUTF8Bytes(s, maxBytes-3) + "..."
+}
+
+func messageTextForDisplay(msg map[string]any) string {
+	if msg == nil {
+		return ""
+	}
+	if c := projection.StringField(msg, "content"); c != "" {
+		return c
+	}
+	parts := projection.ExtractParts(msg)
+	if len(parts) == 0 {
+		return ""
+	}
+	var segs []string
+	hasImage := false
+	for _, p := range parts {
+		switch projection.StringField(p, "type") {
+		case "text":
+			if t := projection.StringField(p, "text"); t != "" {
+				segs = append(segs, t)
+			}
+		case "image":
+			hasImage = true
+		}
+	}
+	if len(segs) > 0 {
+		return strings.Join(segs, "\n")
+	}
+	if hasImage {
+		return "[image]"
+	}
+	return ""
+}
+
+func formatLeafUnitSpineLine(ur records.CompactionUnitRange, msgByIdx map[uint64]map[string]any) (string, bool) {
+	if ur.EndMsgIndex < ur.StartMsgIndex || len(msgByIdx) == 0 {
+		return "", false
+	}
+	uMsgs := make([]map[string]any, 0, ur.EndMsgIndex-ur.StartMsgIndex+1)
+	for idx := ur.StartMsgIndex; idx <= ur.EndMsgIndex; idx++ {
+		if m, ok := msgByIdx[idx]; ok && m != nil {
+			uMsgs = append(uMsgs, m)
+		}
+	}
+	if len(uMsgs) == 0 {
+		return "", false
+	}
+
+	first := uMsgs[0]
+	role := projection.StringField(first, "role")
+	uidEsc := xmlEscapeText(ur.UnitID)
+
+	if role == "assistant" {
+		if tcs := projection.MapSlice(first["toolCalls"]); len(tcs) > 0 {
+			errByKey := make(map[string]bool, len(uMsgs))
+			for _, tm := range uMsgs[1:] {
+				if projection.StringField(tm, "role") != "tool" {
+					continue
+				}
+				isErr, _ := projection.BoolField(tm, "isError")
+				if ref := projection.StringField(tm, "callRef"); ref != "" {
+					errByKey[ref] = isErr
+				}
+				if cid := projection.StringField(tm, "callId"); cid != "" {
+					errByKey[cid] = isErr
+				}
+			}
+
+			type sigRun struct {
+				sig   string
+				count int
+			}
+			runs := make([]sigRun, 0, len(tcs))
+			for _, tc := range tcs {
+				name := cmp.Or(projection.StringField(tc, "name"), "tool")
+				ref := projection.StringField(tc, "callRef")
+				cid := projection.StringField(tc, "id")
+				failed := (ref != "" && errByKey[ref]) || (cid != "" && errByKey[cid])
+				sig := name
+				if failed {
+					sig = name + "(err)"
+				}
+				if n := len(runs); n > 0 && runs[n-1].sig == sig {
+					runs[n-1].count++
+				} else {
+					runs = append(runs, sigRun{sig: sig, count: 1})
+				}
+			}
+			formatted := make([]string, len(runs))
+			for i, r := range runs {
+				if r.count > 1 {
+					formatted[i] = fmt.Sprintf("%sx%d", r.sig, r.count)
+				} else {
+					formatted[i] = r.sig
+				}
+			}
+			toolsStr := truncateUTF8WithEllipsis(strings.Join(formatted, ", "), 80)
+			line := fmt.Sprintf("%s [tools: %s]", uidEsc, xmlEscapeText(toolsStr))
+			if lead := collapseASCIIWhitespace(messageTextForDisplay(first)); lead != "" {
+				line += fmt.Sprintf(` "%s"`, xmlEscapeText(truncateUTF8WithEllipsis(lead, 48)))
+			}
+			return line, true
+		}
+
+		text := collapseASCIIWhitespace(messageTextForDisplay(first))
+		return fmt.Sprintf(`%s [assistant] "%s"`, uidEsc, xmlEscapeText(truncateUTF8WithEllipsis(text, 96))), true
+	}
+
+	switch role {
+	case "user":
+		text := collapseASCIIWhitespace(messageTextForDisplay(first))
+		return fmt.Sprintf(`%s [user] "%s"`, uidEsc, xmlEscapeText(truncateUTF8WithEllipsis(text, 96))), true
+	case "event":
+		ev := cmp.Or(projection.StringField(first, "event"), "runtime_event")
+		line := fmt.Sprintf("%s [event:%s]", uidEsc, xmlEscapeText(ev))
+		if text := collapseASCIIWhitespace(messageTextForDisplay(first)); text != "" {
+			line += fmt.Sprintf(` "%s"`, xmlEscapeText(truncateUTF8WithEllipsis(text, 72)))
+		}
+		return line, true
+	case "tool":
+		name := cmp.Or(projection.StringField(first, "name"), "tool")
+		if isErr, _ := projection.BoolField(first, "isError"); isErr {
+			name += "(err)"
+		}
+		return fmt.Sprintf("%s [tools: %s]", uidEsc, xmlEscapeText(truncateUTF8WithEllipsis(name, 80))), true
+	default:
+		text := collapseASCIIWhitespace(messageTextForDisplay(first))
+		return fmt.Sprintf(`%s [%s] "%s"`, uidEsc, xmlEscapeText(cmp.Or(role, "message")), xmlEscapeText(truncateUTF8WithEllipsis(text, 96))), true
+	}
+}
+
+func buildUnitSpineBlock(lines []string, effectiveSpineBytes int) string {
+	n := len(lines)
+	if n == 0 || effectiveSpineBytes < 160 {
+		return ""
+	}
+	openTag := fmt.Sprintf("<unit_spine count=\"%d\">\n", n)
+	const closeTag = "</unit_spine>\n"
+
+	totalAll := len(openTag) + len(closeTag)
+	for _, l := range lines {
+		totalAll += len(l) + 1
+	}
+	if totalAll <= effectiveSpineBytes {
+		var b strings.Builder
+		b.Grow(totalAll)
+		b.WriteString(openTag)
+		for _, l := range lines {
+			b.WriteString(l)
+			b.WriteByte('\n')
+		}
+		b.WriteString(closeTag)
+		return b.String()
+	}
+
+	omissionLine := func(omitted int) string {
+		return fmt.Sprintf("... (%d units omitted; use recall_context({ query }) to search) ...\n", omitted)
+	}
+	fits := func(hc, tc, hb, tb int) bool {
+		omitted := n - hc - tc
+		total := len(openTag) + hb + tb + len(closeTag)
+		if omitted > 0 {
+			total += len(omissionLine(omitted))
+		}
+		return total <= effectiveSpineBytes
+	}
+
+	headCount, tailCount := 0, 0
+	headBytes, tailBytes := 0, 0
+	for headCount+tailCount < n {
+		preferTail := tailCount*2 <= headCount*3
+		tryTail := func() bool {
+			nextIdx := n - 1 - tailCount
+			candBytes := tailBytes + len(lines[nextIdx]) + 1
+			if fits(headCount, tailCount+1, headBytes, candBytes) {
+				tailCount++
+				tailBytes = candBytes
+				return true
+			}
+			return false
+		}
+		tryHead := func() bool {
+			nextIdx := headCount
+			candBytes := headBytes + len(lines[nextIdx]) + 1
+			if fits(headCount+1, tailCount, candBytes, tailBytes) {
+				headCount++
+				headBytes = candBytes
+				return true
+			}
+			return false
+		}
+		if preferTail {
+			if !tryTail() && !tryHead() {
+				break
+			}
+		} else {
+			if !tryHead() && !tryTail() {
+				break
+			}
+		}
+	}
+	if headCount == 0 && tailCount == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+	b.Grow(effectiveSpineBytes)
+	b.WriteString(openTag)
+	for i := range headCount {
+		b.WriteString(lines[i])
+		b.WriteByte('\n')
+	}
+	if omitted := n - headCount - tailCount; omitted > 0 {
+		b.WriteString(omissionLine(omitted))
+	}
+	for i := n - tailCount; i < n; i++ {
+		b.WriteString(lines[i])
+		b.WriteByte('\n')
+	}
+	b.WriteString(closeTag)
+	return b.String()
+}
+
+// BuildCompactedContextAnchorEvent renders a Schema v8 `compact` entry into its single transient
+// `role: "event"` (`event: "compacted_context_anchor"`) XML anchor message, dynamically projecting
+// a proportionally capped `<unit_spine>` from rawMessages with full XML escaping.
 func BuildCompactedContextAnchorEvent(
-	summaryID string,
-	startUnitID string,
-	endUnitID string,
-	summary string,
-	preservedRefs []string,
-	coveredUnitIDs []string,
+	entry records.CompactionViewEntry,
+	rawMessages []map[string]any,
+	spineMaxBytes int,
 ) map[string]any {
-	refs := preservedRefs
+	msgByIdx := make(map[uint64]map[string]any, len(rawMessages))
+	for _, m := range rawMessages {
+		if m == nil {
+			continue
+		}
+		if idx, ok := util.ParseSafeNonNegInt(m["index"]); ok {
+			msgByIdx[idx] = m
+		}
+	}
+	return BuildCompactedContextAnchorEventIndexed(entry, msgByIdx, spineMaxBytes)
+}
+
+// BuildCompactedContextAnchorEventIndexed renders a Schema v8 `compact` entry using a pre-indexed
+// message map `msgByIdx[index]`, shared by both ProjectEffectiveMessages and compaction validation.
+func BuildCompactedContextAnchorEventIndexed(
+	entry records.CompactionViewEntry,
+	msgByIdx map[uint64]map[string]any,
+	spineMaxBytes int,
+) map[string]any {
+	summaryID := cmp.Or(entry.SummaryID, entry.StartUnitID+".."+entry.EndUnitID)
+	refs := slices.Clone(entry.PreservedRefs)
 	if refs == nil {
 		refs = []string{}
 	}
-	covered := coveredUnitIDs
-	if covered == nil {
-		covered = []string{}
+	covered := make([]string, len(entry.UnitRanges))
+	for i, ur := range entry.UnitRanges {
+		covered[i] = ur.UnitID
 	}
-	body := map[string]any{
-		"scope":     "replaced_history_only",
-		"summaryId": summaryID,
-		"coveredRange": map[string]any{
-			"startUnitId":  startUnitID,
-			"endUnitId":    endUnitID,
-			"coveredUnits": covered,
-		},
-		"preservedRefs":    refs,
-		"summary":          summary,
-		"continuationNote": "Continue from this compacted summary. Call recall_context with summaryId/unitId if exact verbatim historical details are needed.",
-		"recallHint": map[string]any{
-			"tool":         "recall_context",
-			"summaryId":    summaryID,
-			"coveredUnits": covered,
-		},
+
+	var headBuf strings.Builder
+	fmt.Fprintf(&headBuf,
+		"<compacted_context unit=\"%s\" units=\"%s..%s\" messages=\"%d..%d\" scope=\"replaced_history_only\">\n",
+		xmlEscapeAttr(summaryID),
+		xmlEscapeAttr(entry.StartUnitID),
+		xmlEscapeAttr(entry.EndUnitID),
+		entry.StartMsgIndex,
+		entry.EndMsgIndex,
+	)
+	headBuf.WriteString("<summary>\n")
+	headBuf.WriteString(xmlEscapeText(entry.Summary))
+	headBuf.WriteString("\n</summary>\n")
+	if len(refs) > 0 {
+		headBuf.WriteString("<preserved_refs>")
+		headBuf.WriteString(xmlEscapeText(strings.Join(refs, ", ")))
+		headBuf.WriteString("</preserved_refs>\n")
 	}
-	contentBytes, _ := util.MarshalNoEscape(body)
+
+	const footer = "Use recall_context({ query }) to search compacted history, or recall_context({ startUnitId, endUnitId? }) to inspect specific units.\n</compacted_context>"
+	baseAnchor := headBuf.String() + footer
+
+	content := baseAnchor
+	if spineMaxBytes > 0 && len(entry.UnitRanges) > 0 && len(msgByIdx) > 0 {
+		rawSlice := make([]map[string]any, 0, entry.EndMsgIndex-entry.StartMsgIndex+1)
+		for idx := entry.StartMsgIndex; idx <= entry.EndMsgIndex; idx++ {
+			if m, ok := msgByIdx[idx]; ok && m != nil {
+				rawSlice = append(rawSlice, m)
+			}
+		}
+		if len(rawSlice) > 0 {
+			rawJSON, _ := util.MarshalNoEscape(rawSlice)
+			replacedRawBytes := len(rawJSON)
+			baseAnchorBytes := len(baseAnchor)
+			netSaved := max(0, replacedRawBytes-baseAnchorBytes)
+			effectiveSpineBytes := min(spineMaxBytes, (netSaved*30)/100)
+			if effectiveSpineBytes >= 160 {
+				lines := make([]string, 0, len(entry.UnitRanges))
+				for _, ur := range entry.UnitRanges {
+					if line, ok := formatLeafUnitSpineLine(ur, msgByIdx); ok {
+						lines = append(lines, line)
+					}
+				}
+				if spine := buildUnitSpineBlock(lines, effectiveSpineBytes); spine != "" {
+					content = headBuf.String() + spine + footer
+				}
+			}
+		}
+	}
+
 	return map[string]any{
 		"role":    "event",
 		"event":   records.EventCompactedContextAnchor,
-		"content": string(contentBytes),
+		"content": content,
 		"meta": map[string]any{
 			"scope":         "replaced_history_only",
 			"summaryId":     summaryID,
-			"startUnitId":   startUnitID,
-			"endUnitId":     endUnitID,
-			"coveredUnits":  slices.Clone(covered),
-			"preservedRefs": slices.Clone(refs),
+			"startUnitId":   entry.StartUnitID,
+			"endUnitId":     entry.EndUnitID,
+			"startMsgIndex": entry.StartMsgIndex,
+			"endMsgIndex":   entry.EndMsgIndex,
+			"coveredUnits":  covered,
+			"preservedRefs": refs,
 		},
 	}
 }
@@ -421,18 +774,33 @@ func classifyUnitMessages(group []IndexedMessage) ContextUnitKind {
 
 // BuildLogicalUnits reconstructs the ordered ContextUnit list across an existing CompactionViewRecord
 // (preserving historical `keep` unit IDs and `compact` summary anchors `c_N`) plus newly partitioned
-// tail units beyond `CoveredThroughMsgIndex`.
+// tail units beyond `CoveredThroughMsgIndex`, using DefaultRecallSpineMaxBytes for anchor spines.
 func BuildLogicalUnits(
 	messages []IndexedMessage,
 	compactionView *records.CompactionViewRecord,
+) (units []ContextUnit, nextUnitOrdinal uint64, nextSummaryOrdinal uint64) {
+	return BuildLogicalUnitsWithSpine(messages, compactionView, definitions.DefaultRecallSpineMaxBytes)
+}
+
+// BuildLogicalUnitsWithSpine reconstructs the ordered ContextUnit list across an existing
+// Schema v8 CompactionViewRecord using spineMaxBytes for `<unit_spine>` anchor projection.
+func BuildLogicalUnitsWithSpine(
+	messages []IndexedMessage,
+	compactionView *records.CompactionViewRecord,
+	spineMaxBytes int,
 ) (units []ContextUnit, nextUnitOrdinal uint64, nextSummaryOrdinal uint64) {
 	if compactionView == nil {
 		return segmentRawUnits(messages, 1, 1)
 	}
 
 	msgByIdx := make(map[uint64]IndexedMessage, len(messages))
+	rawByIdx := make(map[uint64]map[string]any, len(messages))
 	for _, im := range messages {
-		msgByIdx[msgIndexOf(im)] = im
+		idx := msgIndexOf(im)
+		msgByIdx[idx] = im
+		if im.Message != nil {
+			rawByIdx[idx] = im.Message
+		}
 	}
 
 	nextU := uint64(1)
@@ -446,7 +814,7 @@ func BuildLogicalUnits(
 
 	units = make([]ContextUnit, 0, len(compactionView.Entries)+len(messages))
 	for _, entry := range compactionView.Entries {
-		switch entry.Action {
+		switch entry.Kind {
 		case "keep":
 			if len(entry.UnitRanges) > 0 {
 				for _, ur := range entry.UnitRanges {
@@ -468,12 +836,13 @@ func BuildLogicalUnits(
 						EstimatedTokens: EstimateMessagesTokens(rawMessagesFromIndexed(grp)),
 						Messages:        grp,
 						UnitRanges:      map[string][2]uint64{ur.UnitID: {ur.StartMsgIndex, ur.EndMsgIndex}},
+						LeafUnitRanges:  []records.CompactionUnitRange{ur},
 					})
 				}
 			} else {
 				grp := collectIndexedRange(msgByIdx, entry.StartMsgIndex, entry.EndMsgIndex)
 				if len(grp) > 0 {
-					uid := cmp.Or(entry.FromUnitID, fmt.Sprintf("u_%d", nextU))
+					uid := cmp.Or(entry.StartUnitID, fmt.Sprintf("u_%d", nextU))
 					if ord, ok := ParseUnitOrdinal(uid); ok && ord >= nextU {
 						nextU = ord + 1
 					}
@@ -488,19 +857,20 @@ func BuildLogicalUnits(
 						EstimatedTokens: EstimateMessagesTokens(rawMessagesFromIndexed(grp)),
 						Messages:        grp,
 						UnitRanges:      map[string][2]uint64{uid: {entry.StartMsgIndex, entry.EndMsgIndex}},
+						LeafUnitRanges:  []records.CompactionUnitRange{{UnitID: uid, StartMsgIndex: entry.StartMsgIndex, EndMsgIndex: entry.EndMsgIndex}},
 					})
 				}
 			}
 
 		case "compact":
-			sid := entry.SummaryUnitID
+			sid := entry.SummaryID
 			if sid == "" {
 				sid = fmt.Sprintf("c_%d", nextC)
 				nextC++
 			} else if ord, ok := ParseSummaryOrdinal(sid); ok && ord >= nextC {
 				nextC = ord + 1
 			}
-			ranges := make(map[string][2]uint64, len(entry.UnitRanges)+1)
+			ranges := make(map[string][2]uint64, len(entry.UnitRanges)+len(entry.SummaryRanges)+1)
 			covered := make([]string, 0, len(entry.UnitRanges))
 			for _, ur := range entry.UnitRanges {
 				ranges[ur.UnitID] = [2]uint64{ur.StartMsgIndex, ur.EndMsgIndex}
@@ -510,19 +880,17 @@ func BuildLogicalUnits(
 				if ord, ok := ParseUnitOrdinal(ur.UnitID); ok && ord >= nextU {
 					nextU = ord + 1
 				}
-				if ord, ok := ParseSummaryOrdinal(ur.UnitID); ok && ord >= nextC {
+			}
+			for _, sr := range entry.SummaryRanges {
+				ranges[sr.UnitID] = [2]uint64{sr.StartMsgIndex, sr.EndMsgIndex}
+				if ord, ok := ParseSummaryOrdinal(sr.UnitID); ok && ord >= nextC {
 					nextC = ord + 1
 				}
 			}
 			ranges[sid] = [2]uint64{entry.StartMsgIndex, entry.EndMsgIndex}
-			anchor := BuildCompactedContextAnchorEvent(
-				sid,
-				entry.FromUnitID,
-				entry.ToUnitID,
-				entry.Summary,
-				entry.PreservedRefs,
-				covered,
-			)
+			entryCopy := entry
+			entryCopy.SummaryID = sid
+			anchor := BuildCompactedContextAnchorEventIndexed(entryCopy, rawByIdx, spineMaxBytes)
 			sSeq, eSeq := compactionEntrySeqBounds(msgByIdx, entry.StartMsgIndex, entry.EndMsgIndex, compactionView.CoveredThroughSeq)
 			units = append(units, ContextUnit{
 				UnitID:          sid,
@@ -534,9 +902,11 @@ func BuildLogicalUnits(
 				EstimatedTokens: EstimateMessagesTokens([]map[string]any{anchor}),
 				Messages:        []IndexedMessage{{Index: entry.EndMsgIndex, CommitSeq: eSeq, Message: anchor}},
 				UnitRanges:      ranges,
+				LeafUnitRanges:  slices.Clone(entry.UnitRanges),
+				SummaryRanges:   slices.Clone(entry.SummaryRanges),
 				SummaryID:       sid,
-				StartUnitID:     entry.FromUnitID,
-				EndUnitID:       entry.ToUnitID,
+				StartUnitID:     entry.StartUnitID,
+				EndUnitID:       entry.EndUnitID,
 				CoveredUnitIDs:  covered,
 				Summary:         entry.Summary,
 				PreservedRefs:   slices.Clone(entry.PreservedRefs),
@@ -654,12 +1024,23 @@ func storedPartToMap(p records.StoredMessagePart) map[string]any {
 }
 
 // ProjectEffectiveMessages projects raw active-window messages through an optional active
-// CompactionViewRecord (emitted keep ranges + transient compacted_context_anchor events + raw tail)
-// followed by any staged runtime events.
+// CompactionViewRecord (emitted keep ranges + transient compacted_context_anchor events with
+// default `<unit_spine>` budget + raw tail) followed by any staged runtime events.
 func ProjectEffectiveMessages(
 	messages []map[string]any,
 	compactionView *records.CompactionViewRecord,
 	stagedEvents []records.RuntimeEventRecord,
+) []map[string]any {
+	return ProjectEffectiveMessagesWithSpine(messages, compactionView, stagedEvents, definitions.DefaultRecallSpineMaxBytes)
+}
+
+// ProjectEffectiveMessagesWithSpine projects raw messages through an optional Schema v8
+// CompactionViewRecord using spineMaxBytes for `<unit_spine>` generation on `compact` anchors.
+func ProjectEffectiveMessagesWithSpine(
+	messages []map[string]any,
+	compactionView *records.CompactionViewRecord,
+	stagedEvents []records.RuntimeEventRecord,
+	spineMaxBytes int,
 ) []map[string]any {
 	out := make([]map[string]any, 0, len(messages)+len(stagedEvents))
 	if compactionView != nil {
@@ -673,7 +1054,7 @@ func ProjectEffectiveMessages(
 			}
 		}
 		for _, entry := range compactionView.Entries {
-			switch entry.Action {
+			switch entry.Kind {
 			case "keep":
 				for idx := entry.StartMsgIndex; idx <= entry.EndMsgIndex; idx++ {
 					if m, ok := msgByIdx[idx]; ok {
@@ -682,20 +1063,7 @@ func ProjectEffectiveMessages(
 					}
 				}
 			case "compact":
-				covered := make([]string, 0, len(entry.UnitRanges))
-				for _, ur := range entry.UnitRanges {
-					if ur.UnitID != entry.SummaryUnitID {
-						covered = append(covered, ur.UnitID)
-					}
-				}
-				out = append(out, BuildCompactedContextAnchorEvent(
-					cmp.Or(entry.SummaryUnitID, entry.FromUnitID+".."+entry.ToUnitID),
-					entry.FromUnitID,
-					entry.ToUnitID,
-					entry.Summary,
-					entry.PreservedRefs,
-					covered,
-				))
+				out = append(out, BuildCompactedContextAnchorEventIndexed(entry, msgByIdx, spineMaxBytes))
 			}
 		}
 		for _, m := range messages {
@@ -738,7 +1106,7 @@ func TrimCompactionViewToMessages(view *records.CompactionViewRecord, maxMsgInde
 			if entry.EndMsgIndex > highest {
 				highest = entry.EndMsgIndex
 			}
-			if entry.Action == "compact" {
+			if entry.Kind == "compact" {
 				hasCompact = true
 			}
 		} else {

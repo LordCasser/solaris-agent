@@ -253,9 +253,12 @@ export type CompactionOptions = {
   readonly effort?: ReasoningEffort;
 };
 
-/** Recall synthesis options. */
+/** Bounded local recall pagination and projection-time `<unit_spine>` options (Layer 4). */
 export type RecallOptions = {
-  readonly synthesis?: boolean;
+  /** Max UTF-8 serialized JSON bytes per `recall_context` response page. Default: `16_384`. Range: `[2_048, 65_536]`. */
+  readonly maxPageBytes?: number;
+  /** Max UTF-8 bytes allocated to `<unit_spine>` per compacted anchor (`0` disables `<unit_spine>`). Default: `2_048`. Range: `[0, 8_192]`. */
+  readonly spineMaxBytes?: number;
 };
 
 /** Context budget, compaction, recall, and dynamic tool output limit options. */
@@ -388,6 +391,12 @@ export const DEFAULT_FALLBACK_TOOL_OUTPUT_BYTES = 65_536;
 export const BATCH_TOOL_OUTPUT_TOTAL_CAP_BYTES = 393_216;
 export const MIN_BATCH_PER_CALL_OUTPUT_BYTES = 1_024;
 export const ERROR_CONTENT_MAX_BYTES = 8_192;
+
+export const DEFAULT_RECALL_MAX_PAGE_BYTES = 16_384;
+export const MIN_RECALL_MAX_PAGE_BYTES = 2_048;
+export const MAX_RECALL_MAX_PAGE_BYTES = 65_536;
+export const DEFAULT_RECALL_SPINE_MAX_BYTES = 2_048;
+export const MAX_RECALL_SPINE_MAX_BYTES = 8_192;
 
 const BATCH_FLOOR_MAX_BYTES = 16_384;
 const MAX_BATCH_CONTEXT_RATIO = 0.30;
@@ -876,9 +885,37 @@ export function validateProfileContext(value: unknown): ContextOptions | undefin
   if (value.recall !== undefined) {
     const raw = value.recall;
     if (!isJsonObject(raw)) throw invalidProfile({ field: 'context.recall' });
-    onlyKeys(raw, ['synthesis'], 'invalid-profile');
-    if (raw.synthesis !== undefined && typeof raw.synthesis !== 'boolean') throw invalidProfile({ field: 'context.recall.synthesis' });
-    recall = { ...(raw.synthesis === undefined ? {} : { synthesis: raw.synthesis as boolean }) };
+    onlyKeys(raw, ['maxPageBytes', 'spineMaxBytes'], 'invalid-profile');
+    let maxPageBytes: number | undefined;
+    if (raw.maxPageBytes !== undefined) {
+      const m = raw.maxPageBytes;
+      if (
+        typeof m !== 'number'
+        || !Number.isSafeInteger(m)
+        || m < MIN_RECALL_MAX_PAGE_BYTES
+        || m > MAX_RECALL_MAX_PAGE_BYTES
+      ) {
+        throw invalidProfile({ field: 'context.recall.maxPageBytes' });
+      }
+      maxPageBytes = m;
+    }
+    let spineMaxBytes: number | undefined;
+    if (raw.spineMaxBytes !== undefined) {
+      const s = raw.spineMaxBytes;
+      if (
+        typeof s !== 'number'
+        || !Number.isSafeInteger(s)
+        || s < 0
+        || s > MAX_RECALL_SPINE_MAX_BYTES
+      ) {
+        throw invalidProfile({ field: 'context.recall.spineMaxBytes' });
+      }
+      spineMaxBytes = s;
+    }
+    recall = {
+      ...(maxPageBytes === undefined ? {} : { maxPageBytes }),
+      ...(spineMaxBytes === undefined ? {} : { spineMaxBytes }),
+    };
   }
   let toolOutputContextRatio: number | undefined;
   if (value.toolOutputContextRatio !== undefined) {

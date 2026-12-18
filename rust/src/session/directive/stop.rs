@@ -288,7 +288,7 @@ impl Session {
         phase3_settlements.extend(h_ch);
         cancelled_hitl.extend(h_recs);
 
-        // Settle orphaned `pending` `attempt:*` ONLY for `purpose ∈ {"turn", "compaction", "recall"}`
+        // Settle orphaned `pending` `attempt:*` ONLY for `purpose ∈ {"turn", "compaction"}`
         // (NEVER touch valid concurrent read-only `"sideband"` / `"probe"` attempts!).
         let attempt_err_code = if close_permanently {
             "conversation-closed"
@@ -300,10 +300,7 @@ impl Session {
                 && val.is_object()
                 && val["conversationId"].as_str() == Some(tid)
                 && val["status"].as_str() == Some("pending")
-                && matches!(
-                    val["purpose"].as_str(),
-                    Some("turn" | "compaction" | "recall")
-                )
+                && matches!(val["purpose"].as_str(), Some("turn" | "compaction"))
             {
                 let mut upd_att = val.clone();
                 upd_att["status"] = json!("cancelled");

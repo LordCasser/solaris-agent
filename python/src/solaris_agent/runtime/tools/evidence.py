@@ -107,7 +107,8 @@ def address_display(
     return continuation, raw
 
 
-def _read_verified_artifact_bytes(artifacts_dir: Path, digest: str) -> bytes:
+def read_verified_artifact_bytes(artifacts_dir: Path, digest: str) -> bytes:
+    """Confirm regular non-symlink artifact file (lstat + O_NOFOLLOW + fstat) and verify full-file SHA-256."""
     if not isinstance(digest, str) or _HEX64_RE.fullmatch(digest) is None:
         raise ServiceError("artifact-unavailable", 503)
     target = artifacts_dir / f"{digest}.json"
@@ -117,13 +118,36 @@ def _read_verified_artifact_bytes(artifacts_dir: Path, digest: str) -> bytes:
         raise ServiceError("artifact-unavailable", 503, {"digest": digest}) from None
     if stat_mod.S_ISLNK(st.st_mode) or not stat_mod.S_ISREG(st.st_mode):
         raise ServiceError("artifact-unavailable", 503, {"digest": digest})
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd: int | None = None
     try:
-        raw = target.read_bytes()
+        fd = os.open(target, flags)
+        fst = os.fstat(fd)
+        if not stat_mod.S_ISREG(fst.st_mode):
+            raise ServiceError("artifact-unavailable", 503, {"digest": digest})
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        raw = b"".join(chunks)
+    except ServiceError:
+        raise
     except OSError:
         raise ServiceError("artifact-unavailable", 503, {"digest": digest}) from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if hashlib.sha256(raw).hexdigest() != digest:
         raise ServiceError("artifact-unavailable", 503, {"digest": digest, "reason": "checksum-mismatch"})
     return raw
+
+
+_read_verified_artifact_bytes = read_verified_artifact_bytes
 
 
 def load_evidence_value(evidence: dict[str, Any] | None, artifacts_dir: Path) -> Any:

@@ -3,7 +3,7 @@
 //
 // This example is non-normative and sits outside the public SDK contract. It
 // imports only the Go standard library and the public root package
-// `github.com/LordCasser/solaris-agent/go` (zero `go/internal/...` imports).
+// `github.com/LordCasser/solaris-agent/go/v2` (zero `go/internal/...` imports).
 package main
 
 import (
@@ -23,7 +23,7 @@ import (
 	"syscall"
 	"time"
 
-	solarisagent "github.com/LordCasser/solaris-agent/go"
+	solarisagent "github.com/LordCasser/solaris-agent/go/v2"
 )
 
 const (

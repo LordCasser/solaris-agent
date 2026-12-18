@@ -3,7 +3,7 @@ package records
 import (
 	"slices"
 
-	"github.com/LordCasser/solaris-agent/go/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/errors"
 )
 
 // ImageMediaTypes is the closed list of supported multimodal image MIME types.

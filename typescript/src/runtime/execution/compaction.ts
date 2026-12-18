@@ -542,6 +542,8 @@ export class CompactionCoordinator {
             ...(options.toolsMode === undefined ? {} : { toolsMode: options.toolsMode }),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             onComplete: (plan, commit) => {
+              const spineMaxBytes = port.getSpineMaxBytes?.();
+              const spineSource = port.getSpineSource?.();
               const validated = validateAndMaterializePlan({
                 conversationId: commit.snapshot.conversationId,
                 branchId: commit.snapshot.branchId,
@@ -551,6 +553,8 @@ export class CompactionCoordinator {
                 parentViewId: commit.snapshot.activeCompactionView?.viewId ?? null,
                 nextUnitOrdinal: commit.snapshot.nextUnitOrdinal,
                 nextSummaryOrdinal: commit.snapshot.nextSummaryOrdinal,
+                ...(spineSource === undefined ? {} : { spineSource }),
+                ...(spineMaxBytes === undefined ? {} : { spineMaxBytes }),
               });
               if (!validated.ok) {
                 outcome = { compacted: false, reason: validated.reason };

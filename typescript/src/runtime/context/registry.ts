@@ -34,25 +34,28 @@ export const READ_ARTIFACT_TOOL: ToolDefinition = {
   idempotent: true,
 };
 
-/** Built-in `recall_context`: search or coordinate-read compacted ContextUnits from underlying journal history. */
+/** Built-in `recall_context`: 100% local deterministic 3-mode compacted-history recall (Search | Range | MessageSlice). */
 export const RECALL_CONTEXT_TOOL: ToolDefinition = {
   name: 'recall_context',
   description:
-    'Inspect compacted historical context without losing fidelity. '
-    + 'Use {query, cursor?} for lexical search, {startUnitId, endUnitId} (or {unitIds}) for exact compacted unit reading, '
-    + 'or {ref, offset?, limit?} for byte-paged reading of a specific returned reference.',
+    'Inspect compacted historical context locally across 3 mutually exclusive modes: '
+    + 'Search {query, cursor?, limit?}, '
+    + 'Range {startUnitId, endUnitId?, detail?, limit?}, '
+    + 'or MessageSlice {messageIndex, callId?, offset?, limit?}.',
   parameters: {
     type: 'object',
     properties: {
-      query: { type: 'string' },
-      cursor: { type: 'string' },
-      startUnitId: { type: 'string' },
-      endUnitId: { type: 'string' },
-      unitIds: { type: 'array', items: { type: 'string' } },
-      ref: { type: 'string' },
-      offset: { type: 'integer' },
-      limit: { type: 'integer' },
+      query: { type: 'string', minLength: 1 },
+      cursor: { type: 'string', minLength: 1 },
+      startUnitId: { type: 'string', minLength: 1 },
+      endUnitId: { type: 'string', minLength: 1 },
+      detail: { type: 'string', enum: ['compact', 'full'] },
+      messageIndex: { type: 'integer', minimum: 0 },
+      callId: { type: 'string', minLength: 1 },
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1 },
     },
+    additionalProperties: false,
   },
   system: 'recall',
   execute: () => {

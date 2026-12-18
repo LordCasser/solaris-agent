@@ -283,7 +283,7 @@ def test_tool_taxonomy_partition_conflicts_and_startup_mcp_preservation(tmp_path
 
 def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
     async def run():
-        assert SESSION_SCHEMA_VERSION == 7
+        assert SESSION_SCHEMA_VERSION == 8
         p = define_profile(id="p", instructions="I", models={"default": "prov/fast"})
         srv = create_agent_server(
             data_dir=tmp_path,
@@ -296,8 +296,8 @@ def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
             paths = session_paths_of(tmp_path, StorageOptions(), "s-v7")
             orig_text = paths.journal_path.read_text(encoding="utf-8")
 
-            # Mutate schemaVersion -> 4, 5, 6, 8, None AND inject legacy birthTools to prove schema check runs BEFORE conv parsing!
-            for bad_ver in (4, 5, 6, 8, None):
+            # Mutate schemaVersion -> 4, 5, 6, 7, 9, None AND inject legacy birthTools to prove schema check runs BEFORE conv parsing!
+            for bad_ver in (4, 5, 6, 7, 9, None):
                 sid = f"s-bad-{bad_ver}"
                 bad_paths = session_paths_of(tmp_path, StorageOptions(), sid)
                 bad_paths.journal_path.parent.mkdir(parents=True, exist_ok=True)
@@ -322,7 +322,7 @@ def test_schema_v5_rejection_across_open_fork_and_delete(tmp_path: Path):
                     await srv.open_session(sid)
                 assert exc_open.value.code == "session-schema-unsupported"
                 assert exc_open.value.status == 409
-                assert exc_open.value.details == {"found": bad_ver, "supported": 7}
+                assert exc_open.value.details == {"found": bad_ver, "supported": 8}
 
                 # fork_session -> 409 session-schema-unsupported
                 with pytest.raises(ServiceError) as exc_fork:
@@ -2554,8 +2554,8 @@ def test_r1_p1_4_and_p2_regressions(tmp_path: Path):
             await sess_a.close()
             await sess_b.close()
 
-            # P2-4: Rejected v5/v6/v8 journal with incomplete trailing bytes -> 409 with ZERO bytes modified!
-            for bad_ver, sid in ((5, "legacy-v5-tail"), (6, "legacy-v6-tail"), (8, "future-v8-tail")):
+            # P2-4: Rejected v5/v6/v7/v9 journal with incomplete trailing bytes -> 409 with ZERO bytes modified!
+            for bad_ver, sid in ((5, "legacy-v5-tail"), (6, "legacy-v6-tail"), (7, "legacy-v7-tail"), (9, "future-v9-tail")):
                 paths = session_paths_of(tmp_path / "srv", srv.storage, sid)
                 paths.journal_path.parent.mkdir(parents=True, exist_ok=True)
                 line1 = json.dumps({
@@ -2580,7 +2580,7 @@ def test_r1_p1_4_and_p2_regressions(tmp_path: Path):
                     await srv.open_session(sid)
                 assert ei_open.value.status == 409
                 assert ei_open.value.code == "session-schema-unsupported"
-                assert ei_open.value.details == {"found": bad_ver, "supported": 7}
+                assert ei_open.value.details == {"found": bad_ver, "supported": 8}
                 assert paths.journal_path.read_bytes() == raw_payload
                 assert not paths.index_dir.exists()
 

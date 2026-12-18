@@ -5,9 +5,9 @@ import (
 	"io"
 	"iter"
 
-	internalerrors "github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/observation"
-	"github.com/LordCasser/solaris-agent/go/internal/runtime/interaction"
+	internalerrors "github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/observation"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/runtime/interaction"
 )
 
 // ==================== WatchStream (Handle 9/11) ====================

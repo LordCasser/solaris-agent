@@ -3,11 +3,11 @@ package solarisagent
 import (
 	"context"
 
-	internalerrors "github.com/LordCasser/solaris-agent/go/internal/errors"
-	"github.com/LordCasser/solaris-agent/go/internal/llm"
-	"github.com/LordCasser/solaris-agent/go/internal/llm/wire"
-	"github.com/LordCasser/solaris-agent/go/internal/server"
-	"github.com/LordCasser/solaris-agent/go/internal/surface"
+	internalerrors "github.com/LordCasser/solaris-agent/go/v2/internal/errors"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/llm/wire"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/server"
+	"github.com/LordCasser/solaris-agent/go/v2/internal/surface"
 )
 
 // ==================== AgentServer (Handle 1/11) ====================

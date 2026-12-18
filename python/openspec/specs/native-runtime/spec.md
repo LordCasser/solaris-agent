@@ -175,3 +175,13 @@ Python SHALL 在严格 6 层 AST 无环 DAG、核心 `dependencies = []`、封�
 #### Scenario: SSE provider_protocol_error、UpstreamRawError 全路径直传与 model_error_policy 硬边界端到端验证
 - **WHEN** 在真实本地三协议 HTTP/SSE 服务与自定义 `Protocol` 下触发 SSE `provider_protocol_error`、OpenRouter `metadata`/FastAPI `detail`/HTML 502/畸形 SSE/HTTP 407/代理凭据脱敏异常，并装配自定义 `model_error_policy` 覆盖 5 类采样用途、自定义 `delay_ms`、各类硬安全上限与 3 类 fail-closed 违规回调
 - **THEN** SSE `provider_protocol_error` 归类为可重试 `transport`（`sse-error-token`）并自动退避重试，全路径 `ModelError.raw` 与未裁剪只读 `ModelErrorSnapshot.details` 零壁垒透传且 407 零体读取、代理凭据零泄漏，策略严格受控于不可绕过安全上限且 3 类违规回调均保留原始 `attempt` 并 fail-closed 报 `400 invalid-model-error-policy`（零 `RuntimeWarning`、零 `implementationHash` v7 漂移）
+
+### Requirement: Schema v8 统一压缩视图、投影期 `<unit_spine>` 与纯本地确定性三模态 `recall_context`（v2.0.0）
+Python 实现 SHALL 在 `records/conversation.py`、`records/runtime_event.py`、`storage/journal_index.py`、`surface/{implementation,snapshot}.py`、`definitions/profile.py`、`runtime/context/{units,compaction_plan,recall,tool_assembly,messages}.py`、`runtime/execution/{recall,builtins}.py`、`runtime/model_error_policy.py` 与包根 `__init__.py` 中兑现 `v2.0.0` 根合同（链接根 [optimize-recall-context-and-pagination](../../../../openspec/changes/optimize-recall-context-and-pagination/design.md)，维持 `dependencies = []` 与严格 6 层无环 DAG）：
+1. **Schema v8 与 `implementationHash` v8**：`SESSION_SCHEMA_VERSION = 8`、`INDEX_VERSION = 10`、`implementationHash` 描述符升级至 `version: 8`（`delegation.maxOpenChildren`）；`CompactionViewEntry` 统一使用有序叶数组 `unitRanges` 与可选 `summaryRanges`；
+2. **移除内部 LLM 召回合成与统一 `context.recall`**：移除 `'recall'` 采样用途、`call.recallRequestRef` 及 `recall.synthesis`；`context.recall` 仅接受 `maxPageBytes`/`max_page_bytes`（`2048..=65536`，显式拒绝 `bool`）与 `spineMaxBytes`/`spine_max_bytes`（`0..=8192`，显式拒绝 `bool`），包根导出 5 个 Recall 预算常量；
+3. **投影期 `<compacted_context>` + `<unit_spine>`、Layer 4a `<recall_context>` 与纯整数三模态召回引擎**：纯标准库码点表分词、64 位整数定点 4 域 BM25F、`watermarkMsgIndex` 游标、批次感知终态页预算、统一原始 UTF-8 坐标系与 4 级单步保底阀。
+
+#### Scenario: Python v2.0.0 黄金向量、对抗回归与源码外消费校验全通过
+- **WHEN** 运行 `tests/test_v2_0_0_recall_spine_and_pagination.py`、全套 `pytest -q tests` 与 `scripts/check-package.py`（含 `--mcp`）
+- **THEN** 全部测试与消费校验零告警通过且 `dependencies = []` 维持不变

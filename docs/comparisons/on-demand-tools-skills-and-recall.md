@@ -1,5 +1,7 @@
 # Solaris 的按需工具、技能和历史召回
 
+> **演进说明（`v2.0.0`）**：本文记录 `v1.x` 早期对按需工具、技能与历史召回（含辅助合成方案）的调研对照。自 **`v2.0.0`** 起，Solaris Agent 在跨语言架构清理中已将 `recall_context` 收口为 **100% 纯本地、零 LLM 调用的三模式确定性终态分页原语**（移除 `question` 参数、`Profile.context.recall.synthesis` 及 `ModelErrorPurpose` `"recall"`），并在压缩锚点投影期引入受比例预算保护的 `<unit_spine>` 索引；现行规范以 [context-compaction@2.0.0](../../openspec/specs/context-compaction/spec.md)、[tool-conversations@2.0.0](../../openspec/specs/tool-conversations/spec.md) 与 [Layer 4 手册](../manual/06-layer4-context-compaction-and-recall.md) 为准。
+
 架构建议。依据 Solaris 工作树 `1a3446d`、Grow 工作树 `db3c9bb80`、此前对 DeepSeek Harness 和 Pi 的定版调查，以及 Grok 4.7 和 GPT-6.2 Sol 上轮的两份独立方案。下文的 Solaris 接口属于目标设计。本文直接验证了 Python 读页故障，检索质量、真实模型行为和账单收益仍需对照评测。
 
 对应的待实施 OpenSpec 已按能力分别立项，实施者以各项 delta 的字段、错误和恢复合同为准。[提案与详细设计总入口](../../openspec/README.md#按需工具技能与历史召回提案)

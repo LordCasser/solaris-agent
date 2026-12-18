@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from ..definitions.profile import resolve_recall_options
 from ..definitions.provider import model_binding_hash, model_supports_image, resolve_effective_provider
 from ..errors import ServiceError
 from ..llm.estimate import estimate_input_tokens
@@ -419,10 +420,16 @@ def project_live_conversation_budget_and_context(
     raw_budget = resolve_context_budget(profile, model_entry, resolved_max_out)
 
     comp_view = load_compaction_view(session._journal.records, conversation_id)
-    raw_msgs = load_active_window_messages(session._journal.records, conversation_id, comp_view)
+    _, spine_max_bytes = resolve_recall_options(getattr(profile, "context", None))
     has_compacted_span = bool(
         isinstance(comp_view, dict)
         and any(e.get("kind") == "compact" for e in comp_view.get("entries") or ())
+    )
+    raw_msgs = load_active_window_messages(
+        session._journal.records,
+        conversation_id,
+        comp_view,
+        include_compacted=has_compacted_span and spine_max_bytes > 0,
     )
     assembled = assemble_conversation_tools(
         profile=profile,
@@ -457,6 +464,7 @@ def project_live_conversation_budget_and_context(
         has_submit_output=assembled["flags"]["has_submit_output"],
         has_ask_user=assembled["flags"]["has_ask_user"],
         has_task_board=assembled["flags"]["has_task_board"],
+        has_recall_context=assembled["flags"]["has_recall_context"],
         deferred_catalog_text=assembled["deferred_catalog_text"],
         scheduling_limit=assembled["flags"]["scheduling_limit"],
     )
@@ -471,6 +479,7 @@ def project_live_conversation_budget_and_context(
         hydrate_artifacts=False,
         target_model_key=model_key,
         target_model_binding_hash=active_binding_hash,
+        spine_max_bytes=spine_max_bytes,
     )
     layer7_notices = collect_layer7_notices(
         records=session._journal.records,
@@ -522,7 +531,7 @@ def project_live_conversation_budget_and_context(
         session._journal.records, conversation_id, raw_msgs, compaction_view=comp_view
     )
     closed_msgs = [m for m in raw_msgs if m["index"] < closed_end]
-    units, _, _ = build_logical_units(closed_msgs, comp_view)
+    units, _, _ = build_logical_units(closed_msgs, comp_view, spine_max_bytes=spine_max_bytes)
     closed_units_view = [
         {
             "unitId": u["unitId"],
