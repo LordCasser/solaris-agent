@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（TypeScript，`2.0.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
+`solaris-agent`（TypeScript，`2.0.1`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Node.js 原生进程内 SDK**，要求 **Node.js `>= 24.0.0`**，采用原生 ESM，零必选第三方运行时依赖。
 
 宿主通过包根入口声明模型目录、领域工具、`Agent Skills` 与 `Profile` 策略，即可在进程内自由装配单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不捆绑 HTTP 服务器或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，TypeScript 原生约束见 [typescript/openspec/](openspec/README.md)。
 
@@ -138,5 +138,5 @@ try {
 
 ## 版本与许可证
 
-- **当前版本**：`2.0.0`（兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **当前版本**：`2.0.1`（兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
 - **许可证**：Apache License 2.0，详见 [LICENSE](LICENSE)。

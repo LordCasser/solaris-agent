@@ -89,6 +89,7 @@ class VolumeLock:
 
             lock_path = Path(real_dir) / lock_file
             handle = None
+            acquired = False
             try:
                 try:
                     handle = lock_path.open("a+b", buffering=0)
@@ -102,6 +103,7 @@ class VolumeLock:
 
                 try:
                     _acquire(handle)
+                    acquired = True
                 except ServiceError:
                     raise
                 except (OSError, ImportError) as error:
@@ -126,7 +128,11 @@ class VolumeLock:
                         raise ServiceError("storage-failed", 503) from None
 
                     if not same_inode:
-                        # Stale/unlinked/renamed inode: close handle WITHOUT deleting lock_path.
+                        # Stale/unlinked/renamed inode: explicitly unlock open file description
+                        # BEFORE closing so a concurrent fork()..execve() child sharing struct file
+                        # never retains flock, and close handle WITHOUT deleting lock_path.
+                        _unlock_best_effort(handle)
+                        acquired = False
                         try:
                             handle.close()
                         except OSError:
@@ -141,6 +147,8 @@ class VolumeLock:
                         continue
             except Exception:
                 if handle is not None:
+                    if acquired:
+                        _unlock_best_effort(handle)
                     try:
                         handle.close()
                     except OSError:
@@ -164,6 +172,8 @@ class VolumeLock:
         try:
             if _WINDOWS:
                 _unlock_windows(handle)
+            else:
+                _unlock_posix(handle)
         finally:
             try:
                 handle.close()
@@ -186,6 +196,14 @@ def _acquire(handle) -> None:
     fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def _unlock_posix(handle) -> None:
+    try:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except (OSError, ImportError, ValueError):
+        raise ServiceError("storage-failed", 503) from None
+
+
 def _unlock_windows(handle) -> None:
     try:
         _position(handle)
@@ -193,6 +211,16 @@ def _unlock_windows(handle) -> None:
         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
     except (OSError, ImportError):
         raise ServiceError("storage-failed", 503) from None
+
+
+def _unlock_best_effort(handle) -> None:
+    try:
+        if _WINDOWS:
+            _unlock_windows(handle)
+        else:
+            _unlock_posix(handle)
+    except Exception:
+        pass
 
 
 def _position(handle) -> None:

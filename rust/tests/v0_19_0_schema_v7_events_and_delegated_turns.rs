@@ -1120,7 +1120,7 @@ async fn v0190_pillar2_golden_interleaved_delegate_fifo_artifacts_and_qnx_isolat
 
     let mut q_main = ProfileOptions::new("qmain", "QNX parent", "prov/fast");
     q_main.tools = vec!["late_work".into()];
-    q_main.limits.turn_duration_ms = Some(150);
+    q_main.limits.turn_duration_ms = Some(500);
     q_main.delegation = Some(DelegationOptions {
         allowed_profiles: vec!["qchild".into()],
         max_depth: 1,

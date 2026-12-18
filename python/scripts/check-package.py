@@ -322,7 +322,7 @@ async def main():
         # WatchEvents, modelRetry, lazy index v9, list_session_summaries, inspect_session, multi-protocol provider overrides,
         # tool arguments integrity, context-aware output limits, conversation_terminate, conversation_configure,
         # conversation_delegate, route_handoff, Schema v7 & usage-statistics@0.4.0, Pre-1.0 API Freeze
-        assert __version__ == "2.0.0"
+        assert __version__ == "2.0.1"
         assert DEFAULT_RECALL_MAX_PAGE_BYTES == 16_384
         assert MIN_RECALL_MAX_PAGE_BYTES == 2_048
         assert MAX_RECALL_MAX_PAGE_BYTES == 65_536

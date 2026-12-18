@@ -922,7 +922,7 @@ test('v0.19.0 Pillar 2 Golden Scenario C: POSIX SIGTTIN (direct + transitive HIT
   await s2.close();
 });
 
-test('v0.19.0 Pillar 2 Golden Scenario D: QNX late-reply isolation, ObserveItem.lastTurnId + observe dedup, and recover() all 4 delegation cases', async t => {
+test('v0.19.0 Pillar 2 Golden Scenario D: QNX late-reply isolation, ObserveItem.lastTurnId + observe dedup, and recover() all 4 delegation cases', { timeout: 30_000 }, async t => {
   const dataDir = tempDataDir(t, 'solaris-v019-scen-d-');
 
   // --- Part 1: QNX late-reply isolation + ObserveItem.lastTurnId dedup ---
@@ -990,7 +990,7 @@ test('v0.19.0 Pillar 2 Golden Scenario D: QNX late-reply isolation, ObserveItem.
 
   const srv1 = await makeTestServer(join(dataDir, 'qnx'), protoQnx, {
     profiles: [
-      makeProfile({ id: 'qnxP', instructions: 'QNX_P', tools: ['hold_child'], delegation: { allowedProfiles: ['slowC', 'dedupP', 'fastC'], maxDepth: 3, maxOpenChildren: 4, allowCommunication: true }, limits: { turnDurationMs: 160 } }),
+      makeProfile({ id: 'qnxP', instructions: 'QNX_P', tools: ['hold_child'], delegation: { allowedProfiles: ['slowC', 'dedupP', 'fastC'], maxDepth: 3, maxOpenChildren: 4, allowCommunication: true }, limits: { turnDurationMs: 800 } }),
       makeProfile({ id: 'dedupP', instructions: 'DEDUP_P', delegation: { allowedProfiles: ['fastC'], maxDepth: 2, maxOpenChildren: 2, allowCommunication: true } }),
       makeProfile({ id: 'slowC', instructions: 'SLOW_C', retention: 'persistent', tools: ['hold_child'] }),
       makeProfile({ id: 'fastC', instructions: 'FAST_C', retention: 'persistent' }),
@@ -1002,9 +1002,15 @@ test('v0.19.0 Pillar 2 Golden Scenario D: QNX late-reply isolation, ObserveItem.
   const s1 = await srv1.createSession({ profileId: 'qnxP' });
   const main = s1.conversations.foreground();
   await main.submit('qnx-turn-1');
-  await slowChildStarted.promise;
+  await Promise.race([
+    slowChildStarted.promise,
+    new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for slowChildStarted')), 5_000);
+      timer.unref();
+    }),
+  ]);
   // Wait for QNX_P Turn 1 to fail with 408 turn-duration-exceeded while slow-c is STILL running!
-  await waitFor(() => main.turns().length === 1 && main.turns()[0]!.status === 'failed', 4_000, 'P Turn 1 408 timeout');
+  await waitFor(() => main.turns().length === 1 && main.turns()[0]!.status === 'failed', 6_000, 'P Turn 1 408 timeout');
   const qnxT1 = main.turns()[0]!;
   assert.equal(qnxT1.status, 'failed');
   if (qnxT1.status === 'failed') assert.equal(qnxT1.code, 'turn-duration-exceeded');

@@ -29,6 +29,25 @@ func tryLockFile(f *os.File) (bool, error) {
 	return true, nil
 }
 
+func unlockFile(f *os.File) error {
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var flockErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		for {
+			flockErr = unix.Flock(int(fd), unix.LOCK_UN)
+			if !stderrors.Is(flockErr, unix.EINTR) {
+				break
+			}
+		}
+	}); err != nil {
+		return err
+	}
+	return flockErr
+}
+
 func verifyLockedInode(f *os.File, lockPath string) bool {
 	fdInfo, err1 := f.Stat()
 	pathInfo, err2 := os.Stat(lockPath)

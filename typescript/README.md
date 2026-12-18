@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`solaris-agent` (`2.0.0`) is the native Node.js in-process SDK for the **Solaris Agent** runtime substrate. It targets **Node.js `>= 24.0.0`** using native ESM with zero required third-party runtime dependencies.
+`solaris-agent` (`2.0.1`) is the native Node.js in-process SDK for the **Solaris Agent** runtime substrate. It targets **Node.js `>= 24.0.0`** using native ESM with zero required third-party runtime dependencies.
 
 Host applications declare their own model catalog, domain tools, `Agent Skills`, and `Profile` policies through the package root, then assemble any agent pattern (single-shot structured workers, interactive assistants, autonomous coding terminals, deterministic multi-stage pipelines, multi-specialist swarms, event-driven daemons, or human-in-the-loop approval flows) without embedding an opinionated HTTP server or IAM layer. See the [root README](../README.md) for architecture diagrams and domain fit, the [Kernel Reference Manual (v1.0.0)](../docs/manual/README.md) for layer-by-layer usage, [root OpenSpec](../openspec/README.md) for cross-language contracts, and [typescript/openspec/](openspec/README.md) for TypeScript-specific implementation rules.
 
@@ -138,5 +138,5 @@ Supporting directories:
 
 ## Versioning & License
 
-- **Version**: `2.0.0` (SemVer compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **Version**: `2.0.1` (SemVer compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
 - **License**: Apache License 2.0. See [LICENSE](LICENSE).

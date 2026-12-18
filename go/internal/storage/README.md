@@ -24,10 +24,11 @@
 | [stat_other.go](stat_other.go) | 非 Unix 平台 `ModTime` 提取辅助（`ctime` 为 `nil`） |
 | [open_unix.go](open_unix.go) | 非 Windows 平台共享只读句柄打开辅助 `OpenReadOnlyShared`（及包内委托） |
 | [open_windows.go](open_windows.go) | Windows 平台 `FILE_SHARE_READ \| WRITE \| DELETE` 共享只读句柄打开辅助 `OpenReadOnlyShared`（及包内委托） |
-| [lock.go](lock.go) | `VolumeLock`、`AcquireLock`（双粒度 + 进程全局规范所有者表 + 8 次过期 inode 重试 + `createDir=false` 返 404）、幂等 `Release` 与持锁原子删目录 `RemoveDirUnderLock` |
-| [lock_unix.go](lock_unix.go) | Unix 平台 `SyscallConn()` + `unix.Flock(LOCK_EX\|LOCK_NB)`、`os.SameFile` 校验（POSIX 永不删活锁路径）与原子空目录删除 `RemoveEmptyDirOnly`（`unix.Rmdir` 绝不误删常规文件或符号链接） |
-| [lock_windows.go](lock_windows.go) | Windows 平台 `SyscallConn()` + `windows.LockFileEx` 非阻塞排他锁与仅删空目录 `RemoveEmptyDirOnly`（`os.Lstat` + `windows.RemoveDirectory`） |
-| [lock_other.go](lock_other.go) | 兜底非 Unix/非 Windows 平台锁实现与仅删空目录 `RemoveEmptyDirOnly` |
+| [lock.go](lock.go) | `VolumeLock`、`AcquireLock`（双粒度 + 进程全局规范所有者表 + 8 次过期 inode 重试［重试前显式解锁防 `fork..execve` `flock` 残留］ + `createDir=false` 返 404）、幂等 `Release`（关闭 fd 前显式调用平台 `unlockFile`）与持锁原子删目录 `RemoveDirUnderLock` |
+| [lock_unix.go](lock_unix.go) | Unix 平台 `SyscallConn()` + `unix.Flock(LOCK_EX\|LOCK_NB)` / `EINTR` 安全 `unlockFile(LOCK_UN)`、`os.SameFile` 校验（POSIX 永不删活锁路径）与原子空目录删除 `RemoveEmptyDirOnly`（`unix.Rmdir` 绝不误删常规文件或符号链接） |
+| [lock_windows.go](lock_windows.go) | Windows 平台 `SyscallConn()` + `windows.LockFileEx` 非阻塞排他锁 / `windows.UnlockFileEx` 显式解锁与仅删空目录 `RemoveEmptyDirOnly`（`os.Lstat` + `windows.RemoveDirectory`） |
+| [lock_other.go](lock_other.go) | 兜底非 Unix/非 Windows 平台锁实现（含 `unlockFile` 空实现）与仅删空目录 `RemoveEmptyDirOnly` |
+| [lock_unix_test.go](lock_unix_test.go) | Unix 平台 `unix.Dup` 模拟并发 `fork..execve` 打开文件描述共享（`f_count = 2`）下 `VolumeLock.Release()` 显式 `LOCK_UN` 立即释锁回归测试 |
 | [response.go](response.go) | 内容寻址附件原子写与防符号链接 SHA-256 验签读（`WriteVerifiedArtifact`/`ReadVerifiedArtifact`/`ReadVerifiedArtifactFile`）、`ValidateContentBlock`、响应去重编解码与 O(1) 浅水合 `ReadRequestResult` |
 | [journal_codec.go](journal_codec.go) | `MaxRecordBytes`（1 MiB）、`Change`/`JournalLine`/`CommitBatch`、变更校验与值规范化、单行编码/严格解码、v8 首行资格判定及响应引用闭包提取 |
 | [journal_index.go](journal_index.go) | 可重建 v10 侧车索引（`IndexVersion = 10`、`ValidationFamily = "journal-v10"`、`RetainGenerations = 2`）、`RowMeta` 抽取与序列化（含 `CallMeta` 的 `continuationBytes`/`argumentsBytes`/`hasArgumentsBytes`/`argumentsOversized`）、延迟准入仅读取搜索回执的 `admitted`、`manifest.json` 与 `g/<sha256>.idx` 分类/校验/发布/轮换清理及定位 `ReadAt` 辅助 |

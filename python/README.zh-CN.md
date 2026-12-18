@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-`solaris-agent`（Python 导入名 `solaris_agent`，`2.0.0`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
+`solaris-agent`（Python 导入名 `solaris_agent`，`2.0.1`）是 **Solaris Agent** 通用 Agent 运行时底座的 **Python 原生异步进程内 SDK**，要求 **Python `>= 3.12`**，核心包 `dependencies = []`，仅依赖标准库。
 
 业务应用通过 `solaris_agent` 公开根入口装配声明式 `Profile`、模型目录、领域工具与宿主回调，即可在进程内自由组合单次结构化生成、多轮交互助手、自主编码终端、确定性多阶段流水线、多专家蜂群、事件驱动守护或人机协同审批 Agent；SDK 不内置 Web 框架或业务 IAM。整体分层与架构图见 [根 README](../README.zh-CN.md)，逐层用法见 [内核参考手册（v1.0.0）](../docs/manual/README.md)，跨语言共同合同见 [根 OpenSpec](../openspec/README.md)，Python 原生实现约束见 [python/openspec/](openspec/README.md)。
 
@@ -149,5 +149,5 @@ asyncio.run(main())
 
 ## 版本与许可证
 
-- **当前版本**：`2.0.0`（兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
+- **当前版本**：`2.0.1`（兼容政策见 [根 README](../README.zh-CN.md#版本与兼容性)，完整发布历史见 [CHANGELOG.md](../CHANGELOG.md)）。
 - **许可证**：Apache License 2.0，详见 [LICENSE](LICENSE)。

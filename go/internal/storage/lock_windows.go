@@ -37,6 +37,21 @@ func tryLockFile(f *os.File) (bool, error) {
 	return true, nil
 }
 
+func unlockFile(f *os.File) error {
+	rawConn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var unlockErr error
+	if err := rawConn.Control(func(fd uintptr) {
+		var ol windows.Overlapped
+		unlockErr = windows.UnlockFileEx(windows.Handle(fd), 0, 1, 0, &ol)
+	}); err != nil {
+		return err
+	}
+	return unlockErr
+}
+
 func verifyLockedInode(_ *os.File, _ string) bool {
 	return true
 }

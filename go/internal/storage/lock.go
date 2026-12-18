@@ -130,7 +130,10 @@ func AcquireLock(dir, lockFile string, scope StorageLockScope, sessionID string,
 		}
 
 		if !verifyLockedInode(f, lockPath) {
-			// Stale inode (concurrently renamed/unlinked): close FD WITHOUT unlinking lockPath.
+			// Stale inode (concurrently renamed/unlinked): explicitly unlock open file description
+			// BEFORE closing so any sibling fork()..execve() child sharing struct file never
+			// retains flock, and close FD WITHOUT unlinking lockPath.
+			_ = unlockFile(f)
 			_ = f.Close()
 			releaseOwnerKey(ownerKey)
 			if !createDir {
@@ -175,9 +178,10 @@ func (l *VolumeLock) Release() error {
 	if f == nil {
 		return nil
 	}
-	err := f.Close()
+	unlockErr := unlockFile(f)
+	closeErr := f.Close()
 	releaseOwnerKey(key)
-	return err
+	return cmp.Or(unlockErr, closeErr)
 }
 
 // LockPath returns the canonical filesystem path of the held lock file.

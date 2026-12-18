@@ -52,8 +52,10 @@ pub(crate) fn cleanup_lock_file(lock_path: &Path) {
 ///
 /// 用 `std::fs::File::try_lock`（Rust 1.89+ 稳定；`OpenOptions` 在 Unix 恒带 `O_CLOEXEC`，
 /// Windows 句柄默认不可继承）搭配进程内规范化真实路径集合 `OWNERS`，并在 Unix 上加锁后
-/// 严格核对打开句柄与当前路径的 `(dev, ino)` 防止过期 inode 脑裂：
-/// 所有权由打开的文件描述与进程内登记共同界定——显式 [`close`](Self::close)、
+/// 严格核对打开句柄与当前路径的 `(dev, ino)` 防止过期 inode 脑裂；释锁时先显式调用
+/// `File::unlock`（`flock(LOCK_UN)` / `UnlockFileEx`）再关闭句柄，避免同进程并发
+/// `fork()..execve()` 子进程在 `O_CLOEXEC` 生效前短暂共享同一打开文件描述（`f_count > 1`）
+/// 导致内核锁残留：所有权由打开的文件描述与进程内登记共同界定——显式 [`close`](Self::close)、
 /// 持有方被 drop 或进程异常退出（含 `SIGKILL`）均自动释放。
 /// 锁只约束同一操作系统内的协作进程，不构成跨主机或分布式锁承诺。
 pub struct VolumeLock {
@@ -145,8 +147,11 @@ impl VolumeLock {
                             _ => false,
                         };
                         if !same_inode {
-                            // Stale inode (concurrently renamed/unlinked): drop handle WITHOUT deleting
-                            // `lock_path`, remove owner_key, and either report 404 or retry.
+                            // Stale inode (concurrently renamed/unlinked): explicitly unlock the
+                            // open file description BEFORE dropping `handle` so any sibling
+                            // `fork()..execve()` child sharing `struct file` never retains flock,
+                            // drop WITHOUT deleting `lock_path`, remove owner_key, and retry.
+                            let _ = handle.unlock();
                             drop(handle);
                             owners()
                                 .lock()
@@ -188,9 +193,11 @@ impl VolumeLock {
         Err(storage_failed())
     }
 
-    /// 释放所有权并从进程内 `OWNERS` 移出；常规关闭保留锁文件本身。
+    /// 显式解除 OS 文件锁（`flock(LOCK_UN)` / `UnlockFileEx`）后关闭句柄并移出 `OWNERS`；
+    /// 常规关闭保留锁文件本身。
     pub fn close(&mut self) {
         if let Some(handle) = self.handle.take() {
+            let _ = handle.unlock();
             drop(handle);
             owners()
                 .lock()
@@ -267,5 +274,23 @@ mod tests {
         assert_eq!(err.code, "session-not-found");
         assert_eq!(err.status, 404);
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn close_explicitly_unlocks_even_while_duplicated_fd_simulates_concurrent_fork_pre_exec() {
+        let base = tempfile::tempdir().unwrap();
+        let mut lk = VolumeLock::acquire_with(base.path(), ".lock", None, true).unwrap();
+        // `try_clone()` duplicates the descriptor pointing to the exact same kernel open file
+        // description (`f_count == 2`), deterministically reproducing a sibling thread's child
+        // process between `fork()` and `execve()` (`O_CLOEXEC` teardown).
+        let pre_exec_dup = lk.handle.as_ref().unwrap().try_clone().unwrap();
+        lk.close();
+
+        // While `pre_exec_dup` is STILL open, explicit `handle.unlock()` MUST have released the
+        // OS lock so immediate re-acquisition succeeds instead of failing with 409.
+        let mut lk2 = VolumeLock::acquire_with(base.path(), ".lock", None, true)
+            .expect("VolumeLock::close MUST explicitly unlock OS lock before closing fd");
+        lk2.close();
+        drop(pre_exec_dup);
     }
 }

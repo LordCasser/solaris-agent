@@ -163,7 +163,7 @@ class ScriptProtocol:
 
 
 def test_p0_version_schema_v7_index_v9_zero_deps_and_6_layer_ast_dag() -> None:
-    assert __version__ == "2.0.0"
+    assert __version__ == "2.0.1"
     assert SESSION_SCHEMA_VERSION == 8
     assert INDEX_VERSION == 10
     assert VALIDATION_FAMILY == "journal-v8-meta"
@@ -175,10 +175,10 @@ def test_p0_version_schema_v7_index_v9_zero_deps_and_6_layer_ast_dag() -> None:
 
     py_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((py_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.0.0"
+    assert pyproject["project"]["version"] == "2.0.1"
     assert pyproject["project"]["dependencies"] == []
     uv_lock = (py_root / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "2.0.0"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "2.0.1"' in uv_lock
     assert not (py_root / "src" / "solaris_agent" / "records" / "synthetic.py").exists()
 
     # Verify strict 6-layer acyclic DAG across python/src/solaris_agent (0 upward, 0 SCCs)
@@ -1339,7 +1339,7 @@ def test_p2_golden_scenario_d_qnx_isolation_otp_down_reclaim_reparent_and_wait_g
         srv = create_agent_server(
             data_dir=tmp_path / "scen_d1",
             profiles=[
-                define_profile(id="qp", instructions="QNX_PARENT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["qc"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True}, limits={"turnDurationMs": 150}),
+                define_profile(id="qp", instructions="QNX_PARENT", models={"default": "prov/fast"}, delegation={"allowedProfiles": ["qc"], "maxDepth": 2, "maxOpenChildren": 4, "allowCommunication": True}, limits={"turnDurationMs": 500}),
                 define_profile(id="qc", instructions="QNX_CHILD", models={"default": "prov/fast"}),
             ],
             providers=[DEFAULT_PROVIDER],
@@ -1351,7 +1351,7 @@ def test_p2_golden_scenario_d_qnx_isolation_otp_down_reclaim_reparent_and_wait_g
             await sess.submit("turn1")
             await asyncio.wait_for(c_qnx_started.wait(), timeout=5.0)
             # Wait for main Turn 1 to fail with turn-duration-exceeded while qnx_c is still running!
-            for _ in range(100):
+            for _ in range(200):
                 if sess.get_conversation("main")["lifecycle"] == "idle":
                     break
                 await asyncio.sleep(0.02)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1542,26 +1543,46 @@ func TestP1_2_CompletionGateDrainsLiveScheduledParallelToolWithoutCancelling(t *
 }
 
 type chanModelStream struct {
-	ch <-chan wire.ModelEvent
+	ch            <-chan wire.ModelEvent
+	onWaitResult  func()
+	waitSignaled  bool
+	eventsRead    int
+	closed        chan struct{}
+	closeOnce     sync.Once
 }
 
 func (s *chanModelStream) Next(ctx context.Context) (wire.ModelEvent, error) {
+	// Once both deltas (reasoning + text) have been returned AND their synchronous onDelta
+	// callbacks (including EmitTransientIfOpen -> SessionCore.mu) have completed, RunModelAttempt
+	// enters this 3rd Next() call. Signaling here guarantees zero deadlock when the test locks
+	// SessionCore.mu to park Commit 1.
+	if s.eventsRead == 2 && !s.waitSignaled && s.onWaitResult != nil {
+		s.waitSignaled = true
+		s.onWaitResult()
+	}
 	select {
 	case ev, ok := <-s.ch:
 		if !ok {
 			return wire.ModelEvent{}, io.EOF
 		}
+		s.eventsRead++
 		return ev, nil
 	case <-ctx.Done():
 		return wire.ModelEvent{}, ctx.Err()
 	}
 }
 
-func (s *chanModelStream) Close() error { return nil }
+func (s *chanModelStream) Close() error {
+	if s.closed != nil {
+		s.closeOnce.Do(func() { close(s.closed) })
+	}
+	return nil
+}
 
 func TestV150_ReviewP1_2_Commit1CancelRacePreservesPartialOutputAndUsage(t *testing.T) {
 	deltaReady := make(chan struct{})
 	releaseResult := make(chan struct{})
+	streamClosed := make(chan struct{})
 
 	h := newTestHarness(t, testHarnessOpts{
 		handlers: []streamHandler{
@@ -1571,7 +1592,6 @@ func TestV150_ReviewP1_2_Commit1CancelRacePreservesPartialOutputAndUsage(t *test
 					defer close(ch)
 					ch <- wire.ModelEvent{Kind: wire.EventReasoningDelta, BlockIndex: 0, Text: "Pre-commit reasoning."}
 					ch <- wire.ModelEvent{Kind: wire.EventTextDelta, BlockIndex: 1, Text: "Commit1 race draft."}
-					close(deltaReady)
 					<-releaseResult
 					inTok := uint64(41)
 					outTok := uint64(19)
@@ -1584,7 +1604,11 @@ func TestV150_ReviewP1_2_Commit1CancelRacePreservesPartialOutputAndUsage(t *test
 						FinalFields: []string{"input", "output"},
 					}
 				}()
-				return &chanModelStream{ch: ch}, nil
+				return &chanModelStream{
+					ch:           ch,
+					onWaitResult: func() { close(deltaReady) },
+					closed:       streamClosed,
+				}, nil
 			},
 		},
 	})
@@ -1610,9 +1634,17 @@ func TestV150_ReviewP1_2_Commit1CancelRacePreservesPartialOutputAndUsage(t *test
 	}()
 	<-lockHeld
 
-	// Release model stream result -> RunModelAttempt returns cleanly and sampling parks on Commit 1 lock.
+	// Release model stream result and wait deterministically until RunModelAttempt has consumed
+	// EventDone + io.EOF and closed the stream (guarantees confirmed usage {41, 19} is captured
+	// before SubmitCancel arms cancelCh, while sampling remains parked on the held SessionCore lock).
 	close(releaseResult)
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-streamClosed:
+	case <-time.After(5 * time.Second):
+		close(releaseLock)
+		t.Fatal("timed out waiting for RunModelAttempt stream close")
+	}
+	time.Sleep(5 * time.Millisecond)
 
 	// Arm cancel via SubmitCancel (sets pendingCancel + closes cancelCh BEFORE waiting for loopDone).
 	drv := h.DriverFor("main")

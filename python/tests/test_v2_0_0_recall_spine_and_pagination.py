@@ -79,7 +79,7 @@ from .helpers import DEFAULT_PROVIDER, MockProtocol
 
 
 def test_v2_0_0_version_constants_profile_recall_hash_v8_and_ast_invariants(tmp_path: Path) -> None:
-    assert __version__ == "2.0.0"
+    assert __version__ == "2.0.1"
     assert SESSION_SCHEMA_VERSION == 8
     assert INDEX_VERSION == 10
     assert VALIDATION_FAMILY == "journal-v8-meta"
@@ -106,10 +106,10 @@ def test_v2_0_0_version_constants_profile_recall_hash_v8_and_ast_invariants(tmp_
 
     py_root = Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((py_root / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.0.0"
+    assert pyproject["project"]["version"] == "2.0.1"
     assert pyproject["project"]["dependencies"] == []
     uv_lock = (py_root / "uv.lock").read_text(encoding="utf-8")
-    assert 'name = "solaris-agent"\nversion = "2.0.0"' in uv_lock
+    assert 'name = "solaris-agent"\nversion = "2.0.1"' in uv_lock
 
     # Zero regex imports & zero .isalnum() calls in runtime/context/recall.py
     recall_src = (py_root / "src" / "solaris_agent" / "runtime" / "context" / "recall.py").read_text(encoding="utf-8")

@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-`github.com/LordCasser/solaris-agent/go/v2` (`package solarisagent`, `v2.0.0`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
+`github.com/LordCasser/solaris-agent/go/v2` (`package solarisagent`, `v2.0.1`, Go `>= 1.24.0`) is the native Go in-process SDK for the **Solaris Agent** runtime substrate. It runs on standard Go concurrency (`context.Context`, short `sync.Mutex` guards, deterministic `sync.WaitGroup` shutdown), uses zero `unsafe`, and keeps core third-party dependencies minimal (`github.com/google/uuid`, `golang.org/x/sys`, `github.com/santhosh-tekuri/jsonschema/v6`, `gopkg.in/yaml.v3`).
 
 Optional stdio MCP server connectivity lives in the standalone sub-module `github.com/LordCasser/solaris-agent/go/mcp/v2` (`package solarismcp`, built on the official `github.com/modelcontextprotocol/go-sdk`), so callers that do not use MCP take zero MCP dependency.
 
@@ -13,9 +13,9 @@ Host applications declare their own model catalog, domain tools, `Agent Skills`,
 ## Installation, Requirements & Verification
 
 ```sh
-go get github.com/LordCasser/solaris-agent/go/v2@v2.0.0
+go get github.com/LordCasser/solaris-agent/go/v2@v2.0.1
 # Optional standalone stdio MCP sub-module:
-go get github.com/LordCasser/solaris-agent/go/mcp/v2@v2.0.0
+go get github.com/LordCasser/solaris-agent/go/mcp/v2@v2.0.1
 ```
 
 - **Go toolchain**: `>= 1.24.0` (uses `json:",omitzero"` for tri-state `Override[T]`, `iter.Seq2` streams, and `testing.T.Context`).
@@ -226,5 +226,5 @@ All internal packages live under [internal/](internal/README.md), where the Go c
 
 ## Versioning & License
 
-- **Version**: `2.0.0` (Go `/v2` SIV sub-module tags follow `go/v2.0.0` and `go/mcp/v2.0.0`; SemVer compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
+- **Version**: `2.0.1` (Go `/v2` SIV sub-module tags follow `go/v2.0.1` and `go/mcp/v2.0.1`; SemVer compatibility policy and release history live in [root README](../README.md#versioning-and-compatibility) and [CHANGELOG.md](../CHANGELOG.md)).
 - **License**: Apache License 2.0. See [LICENSE](LICENSE).

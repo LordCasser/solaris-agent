@@ -1940,3 +1940,22 @@ def test_v0_7_0_cross_language_audit_p1_2_p1_3_p1_4_p2_3(tmp_path: Path):
                 await srv_ci.close()
 
     asyncio.run(run())
+
+
+def test_volume_lock_close_explicitly_unlocks_under_duplicated_fd(tmp_path: Path) -> None:
+    """Explicit flock(LOCK_UN) before close() prevents 409 when a concurrent fork..execve holds f_count=2."""
+    if os.name == "nt":
+        pytest.skip("POSIX flock open-file-description duplication test")
+    from solaris_agent.storage.lock import VolumeLock
+
+    lk = VolumeLock(tmp_path)
+    assert lk._handle is not None
+    dup_fd = os.dup(lk._handle.fileno())
+    try:
+        lk.close()
+        # Even while dup_fd still holds the old open file description (f_count == 1),
+        # explicit LOCK_UN must have released the kernel flock immediately.
+        lk2 = VolumeLock(tmp_path)
+        lk2.close()
+    finally:
+        os.close(dup_fd)

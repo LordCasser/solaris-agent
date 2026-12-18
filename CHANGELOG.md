@@ -2,6 +2,17 @@
 
 本文件记录 Solaris Agent 的本地交付和正式发布。版本规则见 [根 README](README.zh-CN.md#版本与兼容性)，发布检查与产物记录见 [发布流程](docs/release.md)。
 
+## 2.0.1 — POSIX `VolumeLock` 并发 `fork/exec` 显式解锁修复与并发竞态测试加固（2026-12-19）
+
+本版本为 `2.0.0` 根规格基线下的完全后向兼容四语言对齐补丁版本（根规格基线保持 `2.0.0`，全部 12 项共同 Schema、`SESSION_SCHEMA_VERSION = 8` 与 `implementationHash` v8 均无变更；对齐标签 `v2.0.1`、`go/v2.0.1`、`go/mcp/v2.0.1`）：
+
+- **FIXED · Rust / Python / Go `VolumeLock` 关闭与过期 inode 回滚显式解锁（消除并发 `fork/exec` `flock` 残留导致的虚假 `409`）**：
+  - 在 POSIX 系统中，`flock(2)` 绑定于内核打开文件描述（`struct file`）且会被 `fork(2)` 继承；即使描述符带有 `O_CLOEXEC`，同进程其他线程并发拉起子进程（如 stdio MCP 或命令工具）时，在 `fork()/clone()` 至 `execve()` 关闭 `O_CLOEXEC` 句柄的窗口内该 `struct file` 引用计数 `f_count > 1`。此前仅调用 `close(fd)` 会导致父进程释锁返回后内核 `flock` 短暂未释放，紧接着重开同一卷或会话时偶发虚假 `409 volume-already-open` / `409 session-already-open`。
+  - Rust（`rust/src/storage/lock.rs` `File::unlock`）、Python（`python/src/solaris_agent/storage/lock.py` `fcntl.flock(..., LOCK_UN)`）与 Go（`go/internal/storage/lock*.go` `EINTR` 安全 `unix.Flock(LOCK_UN)` / `windows.UnlockFileEx`）现均在 `close` / `Release` 及 stale-inode 重试回滚关闭描述符前显式解除 OS 锁，并补充 `dup` 模拟 `f_count = 2` 的三端确定性单元测试。
+- **FIXED · 并发竞态测试确定性加固**：
+  - Go `TestV150_ReviewP1_2_Commit1CancelRacePreservesPartialOutputAndUsage` 以 `chanModelStream.Close()` 信号通道替换易在高负载 `-race` 下失效的 `time.Sleep(40ms)`；
+  - TypeScript / Python / Rust `v0.19.0` QNX 迟到回复隔离测试放宽父轮 `turnDurationMs` 窗口（TS `800ms` 并补齐单测 30s 与 `slowChildStarted` 5s 有界超时，消除无超时死锁；Python / Rust `500ms`）。
+
 ## 2.0.0 — 纯本地三模式确定性历史召回、压缩锚点 `<unit_spine>` 索引、Schema v8 统一与 Go `/v2` 主版本升级（2026-12-19）
 
 本版本为 Solaris Agent **首个 `2.x` 主版本发布**，围绕「架构最简、边界最清晰、零历史包袱」对压缩锚点、`recall_context` 召回引擎、存储记录模型与 Go 模块路径进行彻底重构，将根规格基线与 TypeScript、Python、Rust、Go（含 `go/mcp/v2`）四语言包同步对齐至 **`2.0.0`**（对齐标签 `v2.0.0`、`go/v2.0.0`、`go/mcp/v2.0.0`；升版 9 项共同 Schema 至 **`2.0.0`**：`context-compaction`、`tool-conversations`、`session-configuration`、`timeline-branches`、`async-execution-engine`、`session-service`、`usage-statistics`、`conversation-runtime`、`model-catalog`，其余 3 项 `conversation-delegation`、`human-interaction`、`sideband-and-collaboration` 维持 `1.0.0`）：

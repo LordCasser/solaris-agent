@@ -112,7 +112,7 @@ async def _drain_watch(stream: Any) -> list[dict[str, Any]]:
 
 
 def test_v0_12_0_version_and_unchanged_schema_and_index() -> None:
-    assert __version__ == "2.0.0"
+    assert __version__ == "2.0.1"
     assert SESSION_SCHEMA_VERSION == 8
     assert INDEX_VERSION == 10
 
